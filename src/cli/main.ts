@@ -10,6 +10,7 @@ import { runConfigCommand } from "./config-cmd.js";
 import { runDoctorCommand } from "./doctor.js";
 import { runMcpCommand, runSetupCommand } from "./mcp-cmd.js";
 import { CLI_NAME } from "./name.js";
+import { runRunsCommand, runStatsCommand, runWorktreesCommand } from "./runs-cmd.js";
 import { runSkillCommand } from "./skill-cmd.js";
 import { runWaitCommand } from "./wait-cmd.js";
 
@@ -28,6 +29,11 @@ const HELP = `Usage: ${CLI_NAME} <command> [options]
   skill print|path|install [--target <cli>|all] [--dir <dir>]
                                            Read or install the orchestration skill
   wait --job <id> [--until any|all]        Wait for jobs to finish (see ${CLI_NAME} wait --help)
+  runs [--plan <id>] [--active] [--plans] [--limit <N>] [--json]
+                                           List recent runs or plans (see ${CLI_NAME} runs --help)
+  stats [--days <N>] [--json]              Token, cost and outcome totals (default: last 7 days)
+  worktrees [list|clean] [--force] [--dry-run] [--json]
+                                           List or clean up job worktrees (see ${CLI_NAME} worktrees --help)
 
 Options: -h, --help, -v, --version`;
 
@@ -109,6 +115,15 @@ export async function runCli(rawArgs: string[], forcedCommand?: string): Promise
         break;
       case "wait":
         process.exitCode = await runWaitCommand(args);
+        break;
+      case "runs":
+        process.exitCode = await runRunsCommand(args);
+        break;
+      case "stats":
+        process.exitCode = await runStatsCommand(args);
+        break;
+      case "worktrees":
+        process.exitCode = await runWorktreesCommand(args);
         break;
       case "-v":
       case "--version": {

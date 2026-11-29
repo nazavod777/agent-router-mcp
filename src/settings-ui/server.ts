@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { connect } from "node:net";
@@ -22,7 +23,9 @@ import type { DiscoverModelsOptions, DiscoveryCandidate, DiscoveryPreviewResult 
 import type { DiscoveryConfig } from "../discovery/service.js";
 import type { ImportModelBatch } from "../config/writer.js";
 import { inferVendorFamily } from "../roles/registry.js";
+import { JobStore } from "../runtime/job-store.js";
 import { resolveWindowsSystemBinary } from "../runtime/process-tree.js";
+import { collectPlans, collectRuns, collectStats, collectWorktrees, redactRunLogChunk } from "../runtime/telemetry.js";
 import { logger, redactSecrets } from "../logging.js";
 import type { HarnessHealth } from "../types.js";
 
@@ -43,6 +46,10 @@ export interface SettingsUiOptions {
   previewTtlMs?: number;
   /** How long the one-time URL token stays usable if it is never opened; default 5 minutes. */
   bootstrapTtlMs?: number;
+  /** Run store read by the Runs & Plans endpoints; default the standard state directory. */
+  runsDir?: string;
+  /** Worktree storage read by GET /api/worktrees; default the standard state directory. */
+  worktreesDir?: string;
 }
 
 export interface SettingsUiHandle {
@@ -86,6 +93,29 @@ const MAX_HARNESS_ID_LENGTH = 256;
 const DISCOVERY_MODES = ["offline", "on_demand"] as const;
 const DISCOVERY_PROVIDER_SCOPES = ["configured", "all"] as const;
 const PREVIEW_EXPIRED_MESSAGE = "Preview expired; run discovery again.";
+const DEFAULT_RUN_ROWS = 50;
+const MAX_RUN_ROWS = 200;
+const DEFAULT_PLAN_ROWS = 20;
+const MAX_PLAN_ROWS = 100;
+const DEFAULT_STATS_DAYS = 7;
+const MAX_STATS_DAYS = 365;
+/** The `JobStore` page ceiling; a larger `limit` is clamped to it. */
+const MAX_LOG_PAGE_BYTES = 24_000;
+const RUN_LOG_PARTS = ["summary", "diff", "stderr", "checkpoint"] as const;
+type RunLogPart = (typeof RUN_LOG_PARTS)[number];
+/** Mirrors the job directory names `JobStore` accepts; `plans` is the reserved plan-ledger directory, never a job. */
+const JOB_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+const MAX_JOB_ID_LENGTH = 128;
+const RESERVED_RUNS_ENTRY = "plans";
+/** Mirrors the plan IDs the plan ledger accepts. */
+const PLAN_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+const RUN_LOG_ROUTE = /^\/api\/runs\/([^/]+)\/log$/;
+const INTEGER_PARAM = /^-?\d{1,16}$/;
+const UNREADABLE_LOG_CODES = new Set(["ELOOP", "ENOTREG", "EFBIG", "EISDIR"]);
+/** At most this many telemetry reads run at once; the rest get 429. */
+const MAX_CONCURRENT_TELEMETRY_READS = 8;
+/** Telemetry records nest a few levels deep; anything deeper is dropped rather than sent unscrubbed. */
+const MAX_SCRUB_DEPTH = 12;
 
 const BASE_SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
@@ -861,6 +891,74 @@ function publicHealth(health: HarnessHealth): HarnessHealth {
 }
 
 /**
+ * Defense in depth for telemetry responses: `telemetry.ts` redacts every string it returns, and every string is scrubbed again
+ * here (URL credentials, query strings, token-shaped secrets). Values nested deeper than MAX_SCRUB_DEPTH are dropped, never sent raw.
+ */
+function scrubDeep(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return scrubText(value);
+  if (value === null || typeof value !== "object") return value;
+  if (depth >= MAX_SCRUB_DEPTH) return null;
+  if (Array.isArray(value)) return value.map((item) => scrubDeep(item, depth + 1));
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, scrubDeep(item, depth + 1)]));
+}
+
+/** The single value of a query parameter, or undefined when it is absent; a repeated parameter is refused. */
+function singleParam(url: URL, name: string): string | undefined {
+  const values = url.searchParams.getAll(name);
+  if (values.length > 1) throw new HttpError(400, `Query parameter '${name}' must not repeat`);
+  return values[0];
+}
+
+/** An integer query parameter clamped to [min, max]; absent means `fallback`, anything that is not an integer is refused. */
+function integerParam(url: URL, name: string, { min, max, fallback }: { min: number; max: number; fallback: number }): number {
+  const raw = singleParam(url, name);
+  if (raw === undefined) return fallback;
+  if (!INTEGER_PARAM.test(raw)) throw new HttpError(400, `Query parameter '${name}' must be an integer`);
+  return Math.min(max, Math.max(min, Number(raw)));
+}
+
+function flagParam(url: URL, name: string): boolean {
+  const raw = singleParam(url, name);
+  if (raw === undefined || raw === "0" || raw === "false") return false;
+  if (raw === "1" || raw === "true") return true;
+  throw new HttpError(400, `Query parameter '${name}' must be 1 or 0`);
+}
+
+function planIdParam(url: URL): string | undefined {
+  const raw = singleParam(url, "plan_id");
+  if (raw === undefined || raw === "") return undefined;
+  if (!PLAN_ID_PATTERN.test(raw)) throw new HttpError(400, "Query parameter 'plan_id' must be a plan ID");
+  return raw;
+}
+
+function logPartParam(url: URL): RunLogPart {
+  const raw = singleParam(url, "part");
+  if (raw === undefined) return "summary";
+  if (!RUN_LOG_PARTS.includes(raw as RunLogPart)) {
+    throw new HttpError(400, `Query parameter 'part' must be one of: ${RUN_LOG_PARTS.join(", ")}`);
+  }
+  return raw as RunLogPart;
+}
+
+/** The job ID of a log URL, checked on the raw path segment: percent-encoded or dotted input never matches. */
+function requireJobId(raw: string): string {
+  if (raw.length > MAX_JOB_ID_LENGTH || !JOB_ID_PATTERN.test(raw) || raw === RESERVED_RUNS_ENTRY) {
+    throw new HttpError(400, "Invalid job ID");
+  }
+  return raw;
+}
+
+/** A real job directory (not a symbolic link); any state other than "missing" that cannot be read is an error. */
+async function isJobDirectory(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isDirectory();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+/**
  * The slice of a preview the page needs: no proposed model payloads, no probe command lines. Every string is scrubbed again
  * here, so even a custom discovery provider cannot leak a credential through this response.
  */
@@ -929,6 +1027,7 @@ export async function startSettingsUi(options: SettingsUiOptions = {}): Promise<
   /** Config writes (and the responses that report them) still running; shutdown waits for them before it releases the instance lock. */
   const activeWrites = new Set<Promise<unknown>>();
   let activeBodyReads = 0;
+  let activeTelemetryReads = 0;
   const appHtml = loadAppHtml();
   // Fail fast on a broken built-in catalog instead of serving a half-working page.
   configManager.load();
@@ -1212,6 +1311,66 @@ export async function startSettingsUi(options: SettingsUiOptions = {}): Promise<
     });
   };
 
+  // -------------------------------------------------------------------------
+  // Runs & Plans dashboard: read-only views over the persisted run store (src/runtime/telemetry.ts)
+  // -------------------------------------------------------------------------
+  const telemetryOptions = { runsDir: options.runsDir, worktreesDir: options.worktreesDir };
+  const runStore = new JobStore(options.runsDir);
+
+  /**
+   * Runs one telemetry read, with at most MAX_CONCURRENT_TELEMETRY_READS in flight (the rest are refused with 429). A failure
+   * that is not a request problem is a server-side read error (500), never a 400.
+   */
+  const readTelemetry = async (read: () => Promise<Json>): Promise<Json> => {
+    if (activeTelemetryReads >= MAX_CONCURRENT_TELEMETRY_READS) throw new HttpError(429, SERVER_BUSY_MESSAGE);
+    activeTelemetryReads++;
+    try {
+      return await read();
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(500, `Could not read the run store: ${publicErrorMessage(error)}`);
+    } finally {
+      activeTelemetryReads--;
+    }
+  };
+
+  const telemetryRoutes = new Map<string, (url: URL) => Promise<Json>>([
+    ["/api/runs", async (url) => {
+      const query = {
+        planId: planIdParam(url),
+        activeOnly: flagParam(url, "active"),
+        limit: integerParam(url, "limit", { min: 1, max: MAX_RUN_ROWS, fallback: DEFAULT_RUN_ROWS }),
+      };
+      return { runs: scrubDeep(await collectRuns({ ...telemetryOptions, ...query })) };
+    }],
+    ["/api/plans", async (url) => {
+      const limit = integerParam(url, "limit", { min: 1, max: MAX_PLAN_ROWS, fallback: DEFAULT_PLAN_ROWS });
+      return { plans: scrubDeep(await collectPlans({ ...telemetryOptions, limit })) };
+    }],
+    ["/api/stats", async (url) => {
+      const days = integerParam(url, "days", { min: 0, max: MAX_STATS_DAYS, fallback: DEFAULT_STATS_DAYS });
+      return { stats: scrubDeep(await collectStats({ ...telemetryOptions, days })) };
+    }],
+    ["/api/worktrees", async () => ({ worktrees: scrubDeep(await collectWorktrees(telemetryOptions)) })],
+  ]);
+
+  /** One page of a run's stored summary, diff, stderr, or checkpoint; 400 for a malformed ID or part, 404 for an unknown run. */
+  const readRunLog = async (rawId: string, url: URL): Promise<Json> => {
+    const jobId = requireJobId(rawId);
+    const part = logPartParam(url);
+    const offsetBytes = integerParam(url, "offset", { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+    const limitBytes = integerParam(url, "limit", { min: 1, max: MAX_LOG_PAGE_BYTES, fallback: MAX_LOG_PAGE_BYTES });
+    if (!await isJobDirectory(runStore.getJobDir(jobId))) throw new HttpError(404, "Run not found");
+    try {
+      const chunk = await runStore.readLogChunk(jobId, part, offsetBytes, limitBytes);
+      return { ...await redactRunLogChunk(runStore, chunk, scrubText) };
+    } catch (error) {
+      // A log replaced by a link, a FIFO, or a directory is refused by the store; the page only needs to know it cannot be shown.
+      if (UNREADABLE_LOG_CODES.has(String((error as NodeJS.ErrnoException).code))) throw new HttpError(404, "Run log is not readable");
+      throw error;
+    }
+  };
+
   const discoveryRoutes = new Map<string, (body: Json, response: ServerResponse) => Promise<void>>([
     ["/api/discover", handleDiscover],
     ["/api/models/import", handleImport],
@@ -1302,6 +1461,16 @@ export async function startSettingsUi(options: SettingsUiOptions = {}): Promise<
       }
       if (url.pathname === "/api/health") {
         sendJson(response, 200, { harnesses: await probeAll(url.searchParams.get("refresh") === "1") });
+        return;
+      }
+      const telemetryRoute = telemetryRoutes.get(url.pathname);
+      if (telemetryRoute) {
+        sendJson(response, 200, await readTelemetry(() => telemetryRoute(url)));
+        return;
+      }
+      const logRoute = RUN_LOG_ROUTE.exec(url.pathname);
+      if (logRoute) {
+        sendJson(response, 200, await readTelemetry(() => readRunLog(logRoute[1], url)));
         return;
       }
     }

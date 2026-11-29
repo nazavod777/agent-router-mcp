@@ -1,8 +1,8 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, realpath, stat, unlink } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import { lstat, mkdir, open, realpath, rename, stat, unlink } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type {
@@ -15,25 +15,45 @@ import { resolveModelAlias, type ConfigManager, type ConfigSnapshot } from "../c
 import type { DefaultsConfig, HarnessConfig, ModelConfig } from "../config/schema.js";
 import { logger, redactSecrets, registerSecretValues } from "../logging.js";
 import { invalidInputError } from "../mcp/input.js";
+import {
+  delegationAvailability, findScopeViolations, suggestRuntimeAlternatives, validateScopePatterns, type ArtifactInputEdge, type PlanPreviewResult,
+  type PlanTournamentGroup,
+} from "../planner/preview.js";
+import type { WorkflowKind } from "../planner/workflows.js";
+import { getRoleDefinition } from "../roles/registry.js";
 import type {
-  ErrorCode, FailureScope, HarnessConcurrencyInfo, IsolationMode, JobProgressSummary, JobRecord, JobTimeoutInfo, ProgressCheckpoint,
-  RunMode, StructuredError, TimeoutKind, WorktreeInfo,
+  ContractKind, ErrorCode, FailureScope, HarnessConcurrencyInfo, HarnessHealth, IsolationMode, JobPhase, JobProgressSummary, JobRecord,
+  JobTimeoutInfo, ProgressCheckpoint, ProgressToolStep, RunMode, StallSignal, StructuredError, TimeoutKind, WorktreeInfo,
 } from "../types.js";
 import {
   allowedRootsFromEnv, buildChildEnv, checkRecursionLimit, getCurrentOrchDepth, IGNORE_SUBMODULES, isInsidePath, revalidateCwd, runFilterFreeGit,
   deleteEnvValue, getEnvValue, setEnvValue, validateCwd, type ValidatedCwd,
 } from "./guard.js";
-import { formatCheckpointForHandoff, MAX_DIFF_EXCERPT_BYTES, neutralizeTags, sanitizeCheckpoint } from "./checkpoint.js";
+import {
+  formatCheckpointForHandoff, MAX_DIFF_EXCERPT_BYTES, MAX_LIVE_TARGET_BYTES, neutralizeTags, sanitizeCheckpoint, sanitizeProgressStep,
+} from "./checkpoint.js";
+import { buildContractRepairPrompt, buildContractSystemContext, contractJsonSchema, extractAndValidateContract } from "./contracts.js";
+import {
+  applyIntegration, buildBlindJudgeBundle, checkIntegration, discardCandidates, stageIntegration, type IntegrationApplyResult,
+  type IntegrationCandidate, type IntegrationCheckResult, type IntegrationStageResult,
+} from "./integrate.js";
+import {
+  buildPersistedPlanRecord, computePlanProgress, evaluateNodePrerequisite, PlanLedger, validateSerializedPlanSize,
+  type PersistedPlanNode, type PersistedPlanRecord, type PlanNodeState, type PlanProgressSummary, type ReviewedUpstream,
+} from "./plan-ledger.js";
+import { SemanticStuckDetector, type StuckSignalResult } from "./stuck-detector.js";
 import {
   buildNativeSubagentsControl, ConcurrencyLedger, planAdmissions, resolveHarnessConcurrency, type BlockReason, type QueuedSlotRequest,
 } from "./concurrency.js";
 import { DeadlineTimer, type TimeoutProgress } from "./deadline-timer.js";
 import { maxExtensions } from "./deadline.js";
-import { BoundedLogWriter, JobStore, LogBudget, type LogChunk, type LogPart } from "./job-store.js";
+import { BoundedLogWriter, JobStore, LogBudget, openRegularFile, type LogChunk, type LogPart } from "./job-store.js";
 import { formatMcpSummary, redactionLookahead, truncateUtf8 } from "./output.js";
 import { spawnDetached, terminateProcessTree } from "./process-tree.js";
 import { deriveSessionKey, sessionDisplayId } from "./session-key.js";
-import { createWorktree, inspectWorktree, removeWorktree, verifyWorktreeIdentity } from "./worktree.js";
+import {
+  captureWorktreeArtifact, createWorktree, inspectWorktree, readWorktreeManifest, removeWorktree, verifyWorktreeIdentity,
+} from "./worktree.js";
 
 const PLAN_CACHE_SIZE = 200;
 const MAX_STORED_TERMINAL_JOBS = 500;
@@ -61,6 +81,7 @@ const INTERRUPTED_GOAL_BYTES = 4_000;
 const INTERRUPTED_RESULT_BYTES = 2_000;
 /** The full redacted prompt is kept in RAM (same TTL as excerpts) so a retry never loses the goal's details. */
 const MAX_STORED_PROMPT_BYTES = 16_384;
+const MAX_REROUTE_REQUEST_BYTES = 256 * 1024;
 const PROMPT_EXCERPT_CHARS = 1_500;
 const OLDER_PROMPT_EXCERPT_CHARS = 400;
 const LATEST_STEP_SUMMARY_BYTES = 4_000;
@@ -103,6 +124,27 @@ const MAX_EXTENSION_WARNINGS = 3;
 const LANE_SEPARATOR = "\0";
 const LF = 0x0a;
 const NEWLINE = Buffer.of(LF);
+/** Upstream artifacts handed to a planned subtask through `inputs` share this many bytes in total. */
+const MAX_UPSTREAM_ARTIFACT_BYTES = 16 * 1024;
+const UPSTREAM_OPEN_TAG = '<upstream_artifacts untrusted="true">\n';
+const UPSTREAM_CLOSE_TAG = "\n</upstream_artifacts>";
+const UPSTREAM_TAG = /<(\/?)(upstream_artifacts)/gi;
+/** Used for a blind judge whose plan stored no prompt; the anonymous candidate packet carries the real context. */
+const DEFAULT_JUDGE_PROMPT = "Judge the anonymous candidates in <upstream_artifacts> against the acceptance criteria. Use only " +
+  "the candidate labels, read the patch files if needed, and return the judge contract.";
+/** Largest plan the runner advances on its own (mirrors the planner's limit). */
+const MAX_AUTO_ADVANCE_NODES = 16;
+/** Automatic reroutes of one failed plan node before auto_advance leaves it to the caller. */
+const MAX_AUTO_REROUTES = 2;
+/** Plan ledger files are small; together they may use at most this much disk before the oldest are pruned. */
+const MAX_PLAN_LEDGER_BYTES = 64 * 1024 * 1024;
+const MAX_JUDGE_MAP_BYTES = 16 * 1024;
+const MAX_STAGE_DESCRIPTOR_BYTES = 256 * 1024;
+const MAX_TASK_REQUIREMENTS_BYTES = 4_096;
+const COMMIT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const MAX_SCOPE_WARNING_PATHS = 10;
+/** Smallest move of a plan's in-memory expiry that is also written to its ledger file. */
+const PLAN_LEDGER_EXTEND_STEP_MS = 5 * 60 * 1_000;
 
 export interface RuntimeDegradation {
   harness: string;
@@ -185,7 +227,10 @@ export async function snapshotWorkspace(cwd: string, root: string, scope: string
       if (record.length < 4) continue;
       const status = record.slice(0, 2);
       const path = record.slice(3);
-      if (status[0] === "R" || status[0] === "C") index++; // The next record is the rename source.
+      if (/[RC]/.test(status)) {
+        const source = records[++index];
+        if (status.includes("R") && source && isInsideScope(source, scope)) snapshot.set(source, { status: "R " });
+      }
       if (!isInsideScope(path, scope)) continue;
       const entry: WorkspaceEntry = { status };
       const isUntracked = status === "??";
@@ -215,7 +260,7 @@ function workspaceDelta(before: WorkspaceSnapshot, after: WorkspaceSnapshot): { 
     if (!old || old.status !== entry.status || old.size !== entry.size || old.mtimeNs !== entry.mtimeNs) changed.push(path);
   }
   for (const path of before.keys()) if (!after.has(path)) changed.push(path);
-  return { changed: changed.slice(0, MAX_CHECKPOINT_FILES), preExistingDirty: changed.some((path) => before.has(path)) };
+  return { changed, preExistingDirty: changed.some((path) => before.has(path)) };
 }
 
 /** A bounded git diff of the changed paths; untracked files are listed by name since git cannot diff them. */
@@ -265,6 +310,12 @@ export interface RunJobRequest {
   async?: boolean;
   wait_ms?: number;
   signal?: AbortSignal;
+  /** Structured output contract the worker must return; a plan subtask's own `output` takes precedence. */
+  output?: ContractKind;
+  /** Repo-relative paths or globs a write job may change; a plan subtask's own `scope` takes precedence. */
+  scope?: string[];
+  /** Acceptance criteria; informational for the worker's prompt and reviewers. */
+  acceptance?: string[];
 }
 
 type ResolvedRunRequest = RunJobRequest & { model: string; mode: RunMode; cwd: string; prompt: string };
@@ -280,6 +331,19 @@ export interface StoredPlanItem {
   effort: string;
   mode: RunMode;
   isolation: IsolationMode;
+  wave?: number;
+  depends_on?: string[];
+  scope?: string[];
+  acceptance?: string[];
+  output?: ContractKind;
+  inputs?: ArtifactInputEdge[];
+  cwd_from?: string;
+  prompt?: string;
+  tournament_group?: string;
+  candidate_index?: number;
+  is_judge?: boolean;
+  judge_candidates?: string[];
+  judge_permutation?: number;
 }
 
 export interface StoredPlan {
@@ -303,13 +367,71 @@ export interface StoredPlan {
   intent?: string;
   /** Vendor family of the host CLI; failover alternatives keep the cross-vendor constraint relative to it. */
   host_vendor?: string;
+  preset?: string;
+  created_at?: string;
+  /** Subtask IDs per topological wave. */
+  waves?: string[][];
+  workflow_kind?: WorkflowKind;
+  /** Opt-in: the runner launches newly unblocked subtasks itself (bounded, never integrates). */
+  auto_advance?: boolean;
+  auto_advance_paused?: boolean;
+  tournament_groups?: Record<string, PlanTournamentGroup>;
+}
+
+export interface IntegrateRequest {
+  action: "check" | "stage" | "apply" | "discard";
+  plan_id?: string;
+  job_ids?: string[];
+  /** For `apply` (and `discard`): a previously staged integration. */
+  integration_id?: string;
+  /** Checkout to integrate into; defaults to the plan's or the first candidate's directory. */
+  target_cwd?: string;
+  /** For `apply`: remove the candidate and staging worktrees once the change is applied. */
+  cleanup?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface IntegrateResponse {
+  action: IntegrateRequest["action"];
+  plan_id?: string;
+  integration_id?: string;
+  /** Candidate jobs, in DAG wave order. */
+  job_ids: string[];
+  check?: IntegrationCheckResult;
+  stage?: IntegrationStageResult;
+  apply?: IntegrationApplyResult;
+  discard?: { results: { job_id: string; removed: boolean; reason?: string }[] };
+  /** True when every candidate was already integrated, so nothing was applied again. */
+  already_integrated?: boolean;
+  warnings: string[];
+}
+
+export interface LaunchReadyResult {
+  plan_id: string;
+  launched: JobRecord[];
+  skipped: Array<{ subtask_id: string; reason: string }>;
+}
+
+export interface CancelPlanResult {
+  plan_id: string;
+  cancelled_job_ids: string[];
+  paused_auto_advance: boolean;
 }
 
 export type WaitWakeReason = "terminal" | "all_terminal" | "change" | "deadline" | "cancelled";
 
+export type { JobPhase };
+
 export interface JobActivity {
   last_output_ms_ago?: number;
   output_bytes: number;
+  /** In-memory lifecycle phase; present only while the job is queued or running. */
+  phase?: JobPhase;
+  /** Live counters from a streaming parser; never include assistant text or a provider session id. */
+  turns?: number;
+  tool_calls?: number;
+  /** Latest tool step, redacted, relativized and clipped to `MAX_LIVE_TARGET_BYTES`. */
+  last_tool?: ProgressToolStep;
 }
 
 export interface WaitForStatusResult {
@@ -362,6 +484,8 @@ export interface RunnerOptions {
   maxTotalQueued?: number;
   /** Test seam: platform whose command-line length limit is enforced before a CLI starts; defaults to the running one. */
   platform?: NodeJS.Platform;
+  /** Test seam: persistent plan store; defaults to one under `<runsDir>/plans`. */
+  planLedger?: PlanLedger;
 }
 
 interface Execution {
@@ -377,6 +501,8 @@ interface Execution {
   harnessCap: number;
   /** Concurrency session (repository, context or host) this job counts against. */
   sessionKey: string;
+  /** Plan subtask this job runs, with the contract and scope it must honour. */
+  plan?: { item?: StoredPlanItem; output?: ContractKind; scope?: string[]; acceptance?: string[] };
 }
 
 /** Why a queued job is still waiting, for `orch_status`. */
@@ -428,6 +554,8 @@ interface JobState {
   abort: AbortController;
   /** A worktree this job created: reserved in `activeWorktrees` before it exists, released once its diff is collected. */
   ownedWorktreePath?: string;
+  /** Checkout evidence retained if execution fails before it can build the final record. */
+  workingTree?: WorktreeInfo;
   /** Registered by `invoke`; called once the process-tree termination settled, whether it succeeded or failed. */
   afterTermination?: () => void;
   cleanup?: Promise<void>;
@@ -442,10 +570,53 @@ interface JobState {
   lastOutputAt?: number;
   /** In-memory only: total stdout + stderr bytes received. Does not bump `version`. */
   outputBytes: number;
+  /** In-memory only: lifecycle phase for status reads; never persisted, never bumps `version` or `changeSeq`. */
+  livePhase?: JobPhase;
+  /** In-memory only: the running job's stream parser, read through `liveProgress()`; cleared when the job is terminal. */
+  liveParser?: AdapterStreamParser;
+  /** In-memory only: what `getJobActivity` needs to sanitize the live tool step. */
+  liveCtx?: { extraSecrets: string[]; cwd: string };
+  /** In-memory only: last sanitized live stats, keyed by the parser's `progressEvents()` counter. */
+  liveActivityCache?: { events: number; turns: number; tool_calls: number; last_tool?: ProgressToolStep };
   /** In-memory only: the running job's activity-aware deadline; frozen the moment its process exits. */
   deadline?: DeadlineTimer;
   /** In-memory only: tail of fire-and-forget meta.json writes, awaited before the final write so a stale one cannot win. */
   metaWrite?: Promise<void>;
+  /** A finished upstream worktree this readonly job inspects (`cwd_from`); held as a reader lease until finalize. */
+  readerWorktree?: WorktreeInfo;
+  /** Set when auto_advance started this job as a reroute of a failed node. */
+  rerouted?: boolean;
+  /** Blind-judge label -> candidate job ID; never shown to the judge. */
+  judgeLabelMap?: Record<string, string>;
+  reviewedUpstream?: Record<string, ReviewedUpstream>;
+}
+
+/** A staged integration: the staging worktree and the candidate jobs it combines. */
+interface StagedIntegration {
+  plan_id?: string;
+  worktree: WorktreeInfo;
+  job_ids: string[];
+  candidate_sha: string;
+  status: "staged" | "applied" | "discarded";
+  commonDir?: string;
+  created_at: string;
+  cleaned_job_ids?: string[];
+}
+
+type RecordedWorktree = WorktreeInfo & { cleaned?: boolean };
+interface CandidateEntry {
+  record: JobRecord;
+  candidate: IntegrationCandidate;
+  commonDir?: string;
+  integrated: boolean;
+  order: number;
+}
+
+/** Internal-only switches of `run()`. */
+interface RunInternalOptions {
+  /** auto_advance reroute: the plan's harness/model/effort may be replaced by a suggested alternative. */
+  reroute?: boolean;
+  planCancelGen?: number;
 }
 
 function failure<Code extends ErrorCode>(code: Code, message: string, retryable = false) {
@@ -582,6 +753,7 @@ async function requestFingerprint(request: ResolvedRunRequest): Promise<string> 
     request.isolation ?? "shared", request.base_ref || "HEAD", request.inherit_mcp, request.system_context,
     request.role, request.label, request.plan_id, request.subtask_id, request.timeout_sec,
     request.continue_from_job_id, request.context_id, Boolean(request.fresh), Boolean(request.strict_timeout),
+    request.output, request.scope, request.acceptance,
   ];
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
@@ -646,7 +818,7 @@ function continuesRecentJobOfPlan(plan: StoredPlan, parent: JobRecord | undefine
 }
 
 function resolveRunRequest(
-  request: RunJobRequest, plan: StoredPlan | undefined, config: ConfigSnapshot, parent?: JobRecord,
+  request: RunJobRequest, plan: StoredPlan | undefined, config: ConfigSnapshot, parent?: JobRecord, reroute = false,
 ): PreparedRunRequest {
   if (request.plan_id && !plan) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
   if (plan?.expires_at !== undefined && !(Date.parse(plan.expires_at) > Date.now()) && !continuesRecentJobOfPlan(plan, parent)) {
@@ -666,8 +838,13 @@ function resolveRunRequest(
     }
     // Fingerprint an explicit alias and its equivalent planned model identically.
     if (request.model !== undefined) request = { ...request, model: canonicalModel(request.model, config) };
-    assertPlanMatches(plan.plan_id, item, request);
-    request = { ...request, ...plannedSelection(item), role: request.role ?? item.role ?? item.task_type,
+    // An auto_advance reroute replaces only the planned harness, model and effort; mode and isolation stay planned.
+    const selection = reroute
+      ? { ...plannedSelection(item), harness: request.harness ?? item.harness, model: request.model ?? item.model,
+        effort: request.effort ?? (request.model === undefined ? item.effort : undefined) }
+      : plannedSelection(item);
+    if (!reroute) assertPlanMatches(plan.plan_id, item, request);
+    request = { ...request, ...selection, role: request.role ?? item.role ?? item.task_type,
       label: request.label ?? item.title };
   }
   request = inheritFromParent(request, parent);
@@ -793,14 +970,14 @@ export function applyEnvOverrides(
 }
 
 /** Applies the job's secrets to every free-text field of an adapter result. */
-export function redactParsedResult(parsed: ParsedAdapterResult, extraSecrets: readonly string[]): ParsedAdapterResult {
+export function redactParsedResult(parsed: ParsedAdapterResult, extraSecrets: readonly string[], preserveSummary = false): ParsedAdapterResult {
   if (extraSecrets.length === 0) return parsed;
   const secrets = [...extraSecrets];
   const redact = (text: string): string => redactSecrets(text, secrets);
   const error = parsed.error;
   return {
     ...parsed,
-    summary: redact(parsed.summary),
+    summary: preserveSummary ? parsed.summary : redact(parsed.summary),
     ...(parsed.warnings ? { warnings: parsed.warnings.map(redact) } : {}),
     ...(error ? {
       error: {
@@ -1062,6 +1239,243 @@ export async function readOutputFile(path: string, maxBytes: number, extraSecret
   }
 }
 
+/** Topological waves from `depends_on` when a stored plan carries none; unknown or cyclic edges land in the last wave. */
+function computeWaves(items: readonly StoredPlanItem[]): string[][] {
+  const ids = new Set(items.map((item) => item.id));
+  const wave = new Map<string, number>();
+  const visit = (item: StoredPlanItem, seen: Set<string>): number => {
+    const known = wave.get(item.id) ?? item.wave;
+    if (known !== undefined) return known;
+    if (seen.has(item.id)) return items.length;
+    seen.add(item.id);
+    const deps = (item.depends_on ?? []).filter((id) => ids.has(id));
+    const value = 1 + Math.max(0, ...deps.map((id) => visit(items.find((candidate) => candidate.id === id)!, seen)));
+    wave.set(item.id, value);
+    return value;
+  };
+  const waves: string[][] = [];
+  for (const item of items) {
+    const index = Math.max(1, visit(item, new Set())) - 1;
+    (waves[index] ??= []).push(item.id);
+  }
+  return waves.filter((entry) => entry !== undefined && entry.length > 0);
+}
+
+/** The persisted ledger form of a stored plan, which may be a full plan preview or a minimal caller-built plan. */
+function persistedRecordOf(plan: StoredPlan): PersistedPlanRecord {
+  const items = plan.items ?? [];
+  const waves = plan.waves ?? computeWaves(items);
+  const waveOf = new Map(waves.flatMap((ids, index) => ids.map((id) => [id, index + 1] as const)));
+  const preview = {
+    ...plan,
+    preset: plan.preset ?? "custom",
+    created_at: plan.created_at ?? new Date().toISOString(),
+    waves,
+    items: items.map((item) => ({
+      ...item, title: item.title ?? item.id, task_type: item.task_type ?? item.role ?? "general",
+      wave: item.wave ?? waveOf.get(item.id) ?? 1,
+    })),
+  } as unknown as PlanPreviewResult;
+  const record = buildPersistedPlanRecord(preview, {
+    ...(plan.cwd ? { cwd: plan.cwd } : {}),
+    ...(plan.context_id ? { context_id: plan.context_id } : {}),
+    ...(plan.expires_at ? { expires_at: plan.expires_at } : {}),
+  });
+  return plan.auto_advance_paused ? { ...record, auto_advance_paused: true } : record;
+}
+
+/** The in-memory plan rebuilt from its ledger record, so runs keep working after eviction or a server restart. */
+function storedPlanOf(record: PersistedPlanRecord): StoredPlan {
+  return {
+    plan_id: record.plan_id, context_id: record.context_id, cwd: record.cwd, expires_at: record.expires_at,
+    // Older persisted records without a recorded revision stay distinguishable from synthetic in-memory test plans.
+    config_revision: record.config_revision ?? "",
+    exclude_harnesses: record.exclude_harnesses, exclude_models: record.exclude_models,
+    explicit_harnesses: record.explicit_harnesses, explicit_models: record.explicit_models,
+    intent: record.intent, host_vendor: record.host_vendor, preset: record.preset, created_at: record.created_at,
+    waves: record.waves, workflow_kind: record.workflow_kind, auto_advance: record.auto_advance,
+    auto_advance_paused: record.auto_advance_paused, tournament_groups: record.tournament_groups,
+    items: record.node_order.map((id) => {
+      const { state: _state, ...node } = record.nodes[id];
+      return { ...node };
+    }),
+  };
+}
+
+function neutralizeUpstreamTags(text: string): string {
+  return text.replace(UPSTREAM_TAG, "&lt;$1$2");
+}
+
+function dependenciesOf(item: Pick<StoredPlanItem, "depends_on" | "inputs" | "cwd_from" | "judge_candidates">): string[] {
+  return [...new Set([
+    ...(item.depends_on ?? []), ...(item.inputs ?? []).map(({ from }) => from),
+    ...(item.cwd_from ? [item.cwd_from] : []), ...(item.judge_candidates ?? []),
+  ])];
+}
+
+function hasUpstream(nodes: Record<string, PersistedPlanNode>, start: string, target: string): boolean {
+  const pending = [start];
+  const visited = new Set<string>();
+  while (pending.length > 0) {
+    const id = pending.pop()!;
+    if (id === target) return true;
+    if (visited.has(id) || !Object.hasOwn(nodes, id)) continue;
+    visited.add(id);
+    pending.push(...dependenciesOf(nodes[id]));
+  }
+  return false;
+}
+
+function taskRequirements(scope?: readonly string[], acceptance?: readonly string[]): string | undefined {
+  if (!scope?.length && !acceptance?.length) return undefined;
+  const sections = [
+    { heading: "Scope (allowed paths)", entries: scope },
+    { heading: "Acceptance criteria", entries: acceptance },
+  ].filter(({ entries }) => entries?.length);
+  const open = "<task_requirements>\n";
+  const close = "\n</task_requirements>";
+  const budget = Math.floor((MAX_TASK_REQUIREMENTS_BYTES - Buffer.byteLength(open + close) - sections.length + 1) / sections.length);
+  const body = sections.map(({ heading, entries }) => {
+    const lines = [heading];
+    let remaining = budget - Buffer.byteLength(heading);
+    for (const entry of entries!) {
+      const line = "\n- " + entry.replace(/<(\/?task_requirements)/gi, "&lt;$1");
+      if (Buffer.byteLength(line) > remaining) {
+        const marker = truncateUtf8(TRUNCATION_MARKER, remaining).text;
+        lines.push(truncateUtf8(line, remaining - Buffer.byteLength(marker)).text + marker);
+        break;
+      }
+      lines.push(line);
+      remaining -= Buffer.byteLength(line);
+    }
+    return lines.join("");
+  });
+  return open + body.join("\n") + close;
+}
+
+function validPrivateId(id: unknown): id is string {
+  return typeof id === "string" && id.length <= 128 && SAFE_JOB_ID.test(id);
+}
+
+function asJsonObject(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+/** Host-only metadata uses bounded regular files and never follows a replaced directory or file. */
+async function readPrivateJson(directory: string, id: string, maxBytes: number): Promise<unknown> {
+  const path = join(directory, `${id}.json`);
+  try {
+    const { handle, size } = await openRegularFile(path, directory);
+    try {
+      if (size > maxBytes) return undefined;
+      const bytes = Buffer.alloc(size);
+      let offset = 0;
+      while (offset < size) {
+        const { bytesRead } = await handle.read(bytes, offset, size - offset, offset);
+        if (bytesRead === 0) return undefined;
+        offset += bytesRead;
+      }
+      return JSON.parse(bytes.toString("utf8"));
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+async function writePrivateJson(directory: string, id: string, value: unknown, maxBytes: number): Promise<void> {
+  const content = JSON.stringify(value) + "\n";
+  if (Buffer.byteLength(content) > maxBytes) throw new Error("Host metadata exceeds its storage limit.");
+  const plans = dirname(directory);
+  try {
+    await mkdir(plans, { mode: 0o700 });
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
+  }
+  if (await realpath(plans) !== plans) throw new Error("Plans directory is not canonical.");
+  try {
+    await mkdir(directory, { mode: 0o700 });
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
+  }
+  if (await realpath(directory) !== directory) throw new Error("Host metadata directory is not canonical.");
+  const temp = join(directory, `.${id}.${randomUUID()}.tmp`);
+  try {
+    const handle = await open(temp, "wx", 0o600);
+    try {
+      await handle.writeFile(content, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temp, join(directory, `${id}.json`));
+  } finally {
+    await unlink(temp).catch(() => undefined);
+  }
+}
+
+/** The verdict a completed `verdict` job returned, when its contract was valid. */
+function verdictOf(record: Pick<JobRecord, "contract_kind" | "result">): PlanNodeState["verdict_decision"] {
+  if (record.contract_kind !== "verdict" || record.result?.contract !== "valid") return undefined;
+  const structured = record.result.structured;
+  const decision = typeof structured === "object" && structured !== null ? (structured as { decision?: unknown }).decision : undefined;
+  return decision === "approve" || decision === "request_changes" || decision === "block" ? decision : undefined;
+}
+
+/** A detected high-confidence stall loop ends the job like a timeout, so it keeps its checkpoint and gets `error.resume`. */
+function loopFailure(signal: StuckSignalResult): StructuredError {
+  return {
+    code: "TIMEOUT",
+    message: `The job was stopped early because it was stuck in a loop: ${signal.summary} Resume the same harness/model from ` +
+      "the saved progress (error.resume) with a narrower or clarified prompt; do not fail over to another model.",
+    retryable: true,
+    failure_scope: "job",
+    retry_same_model: true,
+    timeout_kind: "loop",
+    details: { timeout_kind: "loop", stall_pattern: signal.pattern, stall_count: signal.count },
+  };
+}
+
+function scopeWarning(violations: readonly string[]): string {
+  const shown = violations.slice(0, MAX_SCOPE_WARNING_PATHS).join(", ");
+  const more = violations.length > MAX_SCOPE_WARNING_PATHS ? ` (+${violations.length - MAX_SCOPE_WARNING_PATHS} more)` : "";
+  return `The job changed ${violations.length} path(s) outside its declared scope: ${shown}${more}.`;
+}
+
+/**
+ * A worktree record without the capture and integration state of the job that wrote it. A continuation that reuses the
+ * checkout starts from this, so it can never inherit `integrated: true` and have its own new work treated as applied.
+ */
+function continuationWorktree(worktree: WorktreeInfo): WorktreeInfo {
+  const fresh: RecordedWorktree = { ...worktree };
+  delete fresh.integrated;
+  delete fresh.cleaned;
+  delete fresh.result_commit;
+  delete fresh.artifact_digest;
+  delete fresh.artifact_status;
+  return fresh;
+}
+
+function worktreeCwd(worktree: WorktreeInfo): string {
+  return worktree.relative_cwd ? join(worktree.path, worktree.relative_cwd) : worktree.path;
+}
+
+/** A remembered prompt: redacted, clipped, and whether either changed it (then it is no longer the caller's full task). */
+interface PromptExcerpt {
+  excerpt: string;
+  truncated: boolean;
+  redacted: boolean;
+  createdAt: number;
+}
+
+interface RememberedRequest {
+  prompt: string;
+  system_context?: string;
+  truncated: boolean;
+  redacted: boolean;
+}
+
 export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private readonly store: JobStore;
   private readonly plans = new Map<string, Plan>();
@@ -1084,9 +1498,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   /** Latest per-session cap on running jobs; like the host cap it only follows the newest config read. */
   private readonly sessionCaps = new Map<string, { cap: number; configRead: number }>();
   /** RAM only, never written to disk: redacted prompt excerpts used as the "goal" of portable handoffs. */
-  private readonly promptExcerpts = new Map<string, { excerpt: string; createdAt: number }>();
+  private readonly promptExcerpts = new Map<string, PromptExcerpt>();
   /** Worktree paths currently held by a queued or running continuation job. */
   private readonly activeWorktrees = new Set<string>();
+  private readonly deletingWorktrees = new Set<string>();
   /** Worktree paths where some job's process tree could not be terminated; never reused by a continuation. */
   private readonly poisonedWorktrees = new Set<string>();
   private lastPruneAt = 0;
@@ -1097,9 +1512,29 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private readonly bootId = randomUUID().slice(0, BOOT_ID_LENGTH);
   private seq = 0;
   private accepting = true;
+  private readonly planLedger: PlanLedger;
+  /** Tail of the ledger writes per plan, so reads and shutdown can wait for every pending write. */
+  private readonly ledgerWrites = new Map<string, Promise<void>>();
+  /** Finished worktrees inspected by readonly `cwd_from` jobs: path -> reader job IDs. Writers and cleanup wait for them. */
+  private readonly activeWorktreeReaders = new Map<string, Set<string>>();
+  /** Staged integrations of this process, by integration ID. */
+  private readonly stagedIntegrations = new Map<string, StagedIntegration>();
+  private readonly mutatingStages = new Set<string>();
+  private readonly inFlightIntegrations = new Set<Promise<IntegrateResponse>>();
+  private readonly integrationAbort = new AbortController();
+  /** Plans whose auto_advance was paused by `cancelPlan` in this process (also persisted). */
+  private readonly pausedPlans = new Set<string>();
+  /** One `launchReady` at a time per plan, so two finishing jobs cannot launch the same ready subtask twice. */
+  private readonly launchChains = new Map<string, Promise<unknown>>();
+  private readonly planCancelGen = new Map<string, number>();
+  private readonly cancellingPlans = new Map<string, number>();
+  private readonly inFlightPlanAdmissions = new Map<string, Set<Promise<unknown>>>();
+  /** Expiry last written to each plan's ledger file by `extendPlanLifetime`. */
+  private readonly persistedExpiry = new Map<string, number>();
 
   constructor(private readonly options: RunnerOptions) {
     this.store = new JobStore(options.runsDir);
+    this.planLedger = options.planLedger ?? new PlanLedger(this.store.getPlansDir());
   }
 
   getRuntimeDegradations(): RuntimeDegradation[] {
@@ -1150,9 +1585,92 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   savePlan<T extends Plan>(plan: T): void {
+    this.cachePlan(structuredClone(plan));
+    // Persisted in the background; `getPersistedPlan` and `shutdown` wait for the write.
+    let record: PersistedPlanRecord;
+    try {
+      record = persistedRecordOf(plan);
+    } catch (cause) {
+      logger.warn("Could not build the persistent plan record.", { error: asStructuredError(cause, []) });
+      return;
+    }
+    this.trackLedger(plan.plan_id, () => this.planLedger.savePlan(record, this.envSecrets()));
+  }
+
+  async savePlanDurable<T extends Plan>(plan: T): Promise<void> {
+    const snapshot = structuredClone(plan);
+    const record = persistedRecordOf(snapshot);
+    validateSerializedPlanSize(record);
+    await this.writeLedger(plan.plan_id, async () => {
+      await this.planLedger.savePlan(record, this.envSecrets());
+      this.cachePlan(snapshot);
+    });
+  }
+
+  private cachePlan(plan: Plan): void {
     this.plans.delete(plan.plan_id);
-    this.plans.set(plan.plan_id, structuredClone(plan));
+    this.plans.set(plan.plan_id, plan);
     if (this.plans.size > PLAN_CACHE_SIZE) this.plans.delete(this.plans.keys().next().value!);
+  }
+
+  private envSecrets(): string[] {
+    return getSecrets(this.options.env ?? process.env);
+  }
+
+  /** Queues a ledger operation behind earlier ones for the same plan; a failure is logged and never reaches a job. */
+  private trackLedger(planId: string, operation: () => Promise<unknown>): Promise<void> {
+    return this.writeLedger(planId, operation).catch(() => undefined);
+  }
+
+  private writeLedger(planId: string, operation: () => Promise<unknown>): Promise<void> {
+    const previous = this.ledgerWrites.get(planId) ?? Promise.resolve();
+    const result = previous.then(operation).then(() => undefined);
+    const next = result.catch((cause: unknown) => {
+      logger.warn("Could not update the plan ledger.", { planId, error: asStructuredError(cause, []) });
+    });
+    this.ledgerWrites.set(planId, next);
+    void next.finally(() => {
+      if (this.ledgerWrites.get(planId) === next) this.ledgerWrites.delete(planId);
+    });
+    return result;
+  }
+
+  /** The plan as stored on disk (after pending writes); hydrates the in-memory cache so runs work after a restart. */
+  async getPersistedPlan(planId: string): Promise<PersistedPlanRecord | undefined> {
+    if (typeof planId !== "string") return undefined;
+    await this.ledgerWrites.get(planId);
+    let record: PersistedPlanRecord | undefined;
+    try {
+      record = await this.planLedger.loadPlan(planId);
+    } catch {
+      return undefined; // An ID the ledger cannot name is simply not stored.
+    }
+    if (record && !this.plans.has(planId)) this.cachePlan(storedPlanOf(record) as Plan);
+    return record;
+  }
+
+  /** Progress of a stored plan, computed from its ledger record and the live jobs of this process. */
+  async getPlanProgress(planId: string): Promise<PlanProgressSummary | undefined> {
+    const plan = await this.getPersistedPlan(planId);
+    if (!plan) return undefined;
+    return computePlanProgress(plan, this.liveJobsOf(planId));
+  }
+
+  private liveJobsOf(planId: string): Map<string, JobRecord> {
+    const jobs = new Map<string, JobRecord>();
+    for (const state of this.jobs.values()) {
+      if (state.record.plan_id === planId) jobs.set(state.record.job_id, state.record);
+    }
+    return jobs;
+  }
+
+  /** Applies `update` to one plan node's state through the ledger queue. */
+  private trackNode(planId: string, subtaskId: string, update: (state: PlanNodeState) => PlanNodeState | undefined): Promise<void> {
+    return this.trackLedger(planId, () => this.planLedger.updatePlan(planId, (plan) => {
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      const next = node && update(node.state);
+      if (node && next) node.state = { ...next, updated_at: new Date().toISOString() };
+    }, this.envSecrets()));
   }
 
   getPlan(planId: string): Plan | undefined {
@@ -1164,6 +1682,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   async run(input: RunJobRequest): Promise<JobRecord> {
+    return this.runInternal(input, {});
+  }
+
+  private async runInternal(input: RunJobRequest, internal: RunInternalOptions): Promise<JobRecord> {
     const config = this.options.configManager.reloadIfChanged();
     if (config.cold_start_fallback) throw configInvalidError(this.options.configManager.userPath, config.config_warnings);
     const configRead = ++this.configReads;
@@ -1174,21 +1696,30 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const contextId = normalizeContextId(input.context_id);
     assertClientRequestId(input.client_request_id);
     let normalizedInput = contextId === undefined ? input : { ...input, context_id: contextId };
-    const storedPlan = input.plan_id ? this.getPlan(input.plan_id) : undefined;
-    // A replay is answered before the plan is looked up: the plan may have been evicted since the original call.
-    const replayedWithoutPlan = input.plan_id !== undefined && storedPlan === undefined
+    const cachedPlan = input.plan_id ? this.getPlan(input.plan_id) : undefined;
+    // A replay is answered before the plan is read back: the plan may have been evicted since the original call.
+    const replayedWithoutPlan = input.plan_id !== undefined && cachedPlan === undefined
       ? this.replayOfEvictedPlan(normalizedInput) : undefined;
     if (replayedWithoutPlan) {
       await replayedWithoutPlan.admission;
       if (input.async !== true) await this.waitForCompletion(replayedWithoutPlan, input.wait_ms, input.signal);
       return structuredClone(replayedWithoutPlan.record);
     }
+    // A plan evicted from memory, or saved by an earlier server process, is read back from the plan ledger.
+    const storedPlan = cachedPlan ?? (input.plan_id && await this.getPersistedPlan(input.plan_id) ? this.getPlan(input.plan_id) : undefined);
+    const storedItem = storedPlan?.items?.find(({ id }) => id === normalizedInput.subtask_id);
+    if (storedItem && !normalizedInput.prompt?.trim()) {
+      // A planned subtask may carry its own prompt; a blind judge's real context is assembled from the candidates.
+      const storedPrompt = storedItem.prompt?.trim() ? storedItem.prompt
+        : storedItem.is_judge && storedItem.judge_candidates?.length ? DEFAULT_JUDGE_PROMPT : undefined;
+      if (storedPrompt) normalizedInput = { ...normalizedInput, prompt: storedPrompt };
+    }
     const autoParent = await this.findTimedOutParent(normalizedInput, storedPlan, env);
     if (autoParent) normalizedInput = { ...normalizedInput, continue_from_job_id: autoParent.record.job_id };
     const parentState = this.lookupJob(normalizedInput.continue_from_job_id);
     // cwd and prompt are hydrated before the fingerprint so explicit and omitted equivalents deduplicate identically.
     const request = this.hydrateRequest(
-      resolveRunRequest(normalizedInput, storedPlan, config, parentState?.record), storedPlan, parentState?.record,
+      resolveRunRequest(normalizedInput, storedPlan, config, parentState?.record, internal.reroute === true), storedPlan, parentState?.record,
       config.defaults.require_plan_id,
     );
     await assertPlanCwdMatches(storedPlan, request);
@@ -1199,13 +1730,24 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       if (request.async !== true) await this.waitForCompletion(existing, request.wait_ms, request.signal);
       return structuredClone(existing.record);
     }
+    const plannedItem = storedItem ?? (config.defaults.require_plan_id && storedPlan?.items?.length === 1 ? storedPlan.items[0] : undefined);
+    if (config.defaults.require_plan_id && !request.plan_id) throw failure("PLAN_REQUIRED", "A plan ID is required.");
+    if (config.defaults.require_plan_id && storedPlan?.config_revision !== undefined && storedPlan.config_revision !== config.revision) {
+      throw failure("PLAN_NOT_FOUND", "The plan has no current config revision; generate a fresh plan before running.");
+    }
+    const output = plannedItem?.output ?? request.output;
+    const scope = plannedItem?.scope ?? request.scope;
+    const acceptance = plannedItem?.acceptance ?? request.acceptance;
+    if (request.scope !== undefined && plannedItem?.scope === undefined) {
+      try {
+        validateScopePatterns(request.scope);
+      } catch (cause) {
+        throw invalidInputError(failureMessage(cause));
+      }
+    }
 
     this.assertAccepting();
     if (request.async !== true) request.signal?.throwIfAborted();
-    if (config.defaults.require_plan_id && !request.plan_id) throw failure("PLAN_REQUIRED", "A plan ID is required.");
-    if (config.defaults.require_plan_id && storedPlan?.config_revision && storedPlan.config_revision !== config.revision) {
-      throw failure("PLAN_NOT_FOUND", "Config changed after the plan preview; generate a fresh plan before running.");
-    }
     const { harnessId, harness, modelId, model, effort } = resolveSelection(request, config);
     const mode = request.mode;
     const isolation = request.isolation ?? "shared";
@@ -1244,6 +1786,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     // All caps follow the newest config read, so an older request that finishes its setup later cannot undo a newer cap.
     const sessionCap = this.adoptSessionCap(sessionKey, Math.floor(config.defaults.max_concurrency), configRead);
     const harnessCap = Math.min(concurrency.effective_cap, this.rememberHarnessConcurrency(sessionKey, harnessId, concurrency, configRead).effective_cap);
+    const upstream = plannedItem && request.plan_id ? await this.assertDependenciesMet(request.plan_id, plannedItem) : undefined;
+    const readerWorktree = plannedItem?.cwd_from !== undefined
+      ? await this.resolveCwdFrom(plannedItem, mode, upstream?.[plannedItem.cwd_from]?.job_id) : undefined;
 
     // Admission and reservations are synchronous after path validation.
     const concurrentReplay = this.getReplay(request.client_request_id, fingerprint);
@@ -1254,6 +1799,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
     this.assertAccepting();
     if (request.async !== true) request.signal?.throwIfAborted();
+    if (request.plan_id && internal.planCancelGen !== undefined) this.assertPlanAdmission(request.plan_id, internal.planCancelGen);
+    if ([...this.deletingWorktrees].some((path) => isInsidePath(path, cwd.realCwd))) {
+      throw failure("CONCURRENCY_LIMIT", "The working directory is inside a worktree being cleaned up.", true);
+    }
     // The earlier check ran before async work; re-check so concurrent retries cannot both continue the same parent.
     if (autoParent && this.hasActiveContinuationOf(autoParent.record.job_id)) {
       throw failure("CONCURRENCY_LIMIT",
@@ -1275,12 +1824,15 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       if (continuation) throw failure("CONCURRENCY_LIMIT", POISONED_CONTINUATION_MESSAGE, false);
       poisonedWarnings.push(POISONED_CHECKOUT_WARNING);
     }
+    // Re-checked synchronously: a writer or a cleanup may have claimed the upstream worktree during the awaits above.
+    if (readerWorktree) this.assertReaderLeaseAvailable(readerWorktree);
     const slots = sessionCap;
     const maxQueued = Math.max(0, Math.floor(config.defaults.max_queue_size));
     const candidate: QueuedSlotRequest = { sessionKey, harnessId, sessionCap: slots, harnessCap, ready: true };
     const saturation = slots < 1 ? this.noSlotsSaturation(candidate) : this.checkCapacity(candidate, hostCap, maxQueued);
     if (saturation) throw this.queueFullError(saturation, candidate, hostCap, maxQueued);
 
+    const borrowedWorktree = readerWorktree ?? continuation?.reusedWorktree;
     const record: JobRecord = {
       job_id: jobId,
       status: "queued",
@@ -1300,13 +1852,15 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       subtask_id: request.subtask_id,
       context_id: request.context_id,
       continued_from: continuation?.parent.record.job_id,
+      ...(output ? { contract_kind: output } : {}),
+      ...(scope?.length ? { scope: [...scope] } : {}),
       exclude_harnesses: storedPlan?.exclude_harnesses?.length ? [...storedPlan.exclude_harnesses] : undefined,
       exclude_models: storedPlan?.exclude_models?.length ? [...storedPlan.exclude_models] : undefined,
       explicit_harnesses: storedPlan?.explicit_harnesses?.length ? [...storedPlan.explicit_harnesses] : undefined,
       explicit_models: storedPlan?.explicit_models?.length ? [...storedPlan.explicit_models] : undefined,
       client_request_id: request.client_request_id,
       cwd: cwd.realCwd,
-      effective_cwd: cwd.realCwd,
+      effective_cwd: borrowedWorktree ? worktreeCwd(borrowedWorktree) : cwd.realCwd,
       session_key: sessionKey,
       session_id: sessionDisplayId(sessionKey),
       created_at: new Date().toISOString(),
@@ -1324,14 +1878,17 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const state: JobState = {
       record, execution: {
         request, cwd, defaults: config.defaults, harness, model, adapter, env, nativeSubagents, harnessCap,
-        sessionKey,
+        sessionKey, plan: { item: plannedItem, output, scope, acceptance },
       },
       gitCommonDir: cwd.gitCommonDir, sharedWrite, sharedWriteKey, ready: false, admission: Promise.resolve(), done, resolveDone,
       abort: new AbortController(),
-      changeSeq: ++this.seq, outputBytes: 0, reservedWorktree: continuation?.reusedWorktree,
+      changeSeq: ++this.seq, outputBytes: 0, livePhase: "queued", reservedWorktree: continuation?.reusedWorktree,
+      readerWorktree, reviewedUpstream: upstream, rerouted: internal.reroute === true,
     };
     this.jobs.set(jobId, state);
     if (continuation?.reusedWorktree) this.activeWorktrees.add(continuation.reusedWorktree.path);
+    if (readerWorktree) this.addReader(readerWorktree.path, jobId);
+    if (record.plan_id !== undefined && record.subtask_id !== undefined) this.recordNodeQueued(record.plan_id, record.subtask_id, jobId, state.rerouted === true);
     this.rememberPrompt(jobId, request.prompt, env);
     this.extendPlanLifetime(request.plan_id);
     this.queue.push(state);
@@ -1357,6 +1914,806 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       }
     }
     return structuredClone(state.record);
+  }
+
+  // --- plan DAG: dependencies, upstream artifacts, reader leases -------------------------------------------------------
+
+  /** The newest job of a plan subtask this process knows (jobs are kept in creation order). */
+  private latestSubtaskState(planId: string, subtaskId: string): JobState | undefined {
+    let latest: JobState | undefined;
+    for (const state of this.jobs.values()) {
+      if (state.record.plan_id === planId && state.record.subtask_id === subtaskId) latest = state;
+    }
+    return latest;
+  }
+
+  /** A job record from memory or, after eviction or a restart, from its stored `meta.json`. */
+  private async storedJob(jobId: string): Promise<JobRecord | undefined> {
+    const live = this.lookupJob(jobId);
+    if (live) return live.record;
+    const meta = await this.store.readStoredJobMeta(jobId).catch(() => undefined);
+    return meta?.job_id === jobId ? meta as JobRecord : undefined;
+  }
+
+  /** Every producer a planned subtask needs (depends_on, inputs, cwd_from) must have completed with a usable result. */
+  private async assertDependenciesMet(planId: string, item: StoredPlanItem): Promise<Record<string, ReviewedUpstream> | undefined> {
+    const dependencies = dependenciesOf(item);
+    if (dependencies.length === 0) return undefined;
+    const ledger = await this.getPersistedPlan(planId);
+    const nodes = ledger?.nodes ?? {};
+    const jobs = this.liveJobsOf(planId);
+    const stale = ledger ? computePlanProgress(ledger, jobs).stale_reviews ?? [] : [];
+    const reviewed: Record<string, ReviewedUpstream> = Object.create(null);
+    const unmet: Array<{ subtask_id: string; reason: string }> = [];
+    for (const dependency of dependencies) {
+      const node = Object.hasOwn(nodes, dependency) ? nodes[dependency] : undefined;
+      const gate = node && evaluateNodePrerequisite(node, nodes, jobs, { planId });
+      if (!node || !gate?.satisfied) {
+        unmet.push({ subtask_id: dependency, reason: gate?.reason ?? `Dependency ${dependency} is missing.` });
+        continue;
+      }
+      const staleAncestor = stale.find((id) => hasUpstream(nodes, dependency, id));
+      if (staleAncestor !== undefined) {
+        const gate = evaluateNodePrerequisite(nodes[staleAncestor], nodes, jobs, { planId });
+        unmet.push({ subtask_id: dependency, reason: gate.reason ?? `Review ${staleAncestor} is stale.` });
+        continue;
+      }
+      const jobId = node.state.latest_job_id ?? node.state.job_ids?.at(-1);
+      const live = jobId ? jobs.get(jobId) : this.latestSubtaskState(planId, dependency)?.record;
+      reviewed[dependency] = {
+        job_id: live?.job_id ?? jobId,
+        result_commit: live?.worktree?.result_commit ?? node.state.captured_commit,
+      };
+    }
+    if (unmet.length === 0) return reviewed;
+    throw {
+      code: "DEPENDENCY_PENDING",
+      message: `Subtask ${JSON.stringify(item.id)} cannot start yet: ` +
+        unmet.map(({ reason }) => reason).join(" "),
+      retryable: true,
+      failure_scope: "job",
+      details: { unmet_dependencies: unmet },
+    } satisfies StructuredError;
+  }
+
+  /**
+   * The finished worktree a readonly subtask inspects through `cwd_from`. It must still be the exact worktree the
+   * upstream job created, and no writer, cleanup or escaped process may be using it.
+   */
+  private async resolveCwdFrom(item: StoredPlanItem, mode: RunMode, jobId: string | undefined): Promise<WorktreeInfo> {
+    if (mode !== "readonly") {
+      throw invalidInputError(`cwd_from requires a readonly subtask; ${JSON.stringify(item.id)} runs in ${mode} mode.`);
+    }
+    const source = item.cwd_from!;
+    const upstream = jobId ? await this.storedJob(jobId) : undefined;
+    const worktree = upstream?.status === "completed" ? upstream.worktree : undefined;
+    if (!worktree || this.lookupJob(jobId)?.worktreeRemoved || (worktree as RecordedWorktree).cleaned) {
+      throw failure("WORKTREE_ERROR", `Upstream subtask ${JSON.stringify(source)} left no worktree to inspect.`);
+    }
+    this.assertReaderLeaseAvailable(worktree);
+    return worktree;
+  }
+
+  private assertReaderLeaseAvailable(worktree: WorktreeInfo): void {
+    if (this.poisonedWorktrees.has(worktree.path)) {
+      throw failure("WORKTREE_ERROR", "The upstream worktree is unsafe: a process tree that used it could not be terminated.");
+    }
+    for (const state of this.jobs.values()) {
+      if (state.worktreeRemoved && state.record.worktree?.path === worktree.path) {
+        throw failure("WORKTREE_ERROR", "The upstream worktree has been removed.");
+      }
+    }
+    if (this.activeWorktrees.has(worktree.path) || this.deletingWorktrees.has(worktree.path) || this.hasSharedWriteInside(worktree.path)) {
+      throw failure("CONCURRENCY_LIMIT", "The upstream worktree is in use by an active writer or cleanup; retry when it is free.", true);
+    }
+  }
+
+  private addReader(path: string, jobId: string): void {
+    const readers = this.activeWorktreeReaders.get(path) ?? new Set<string>();
+    readers.add(jobId);
+    this.activeWorktreeReaders.set(path, readers);
+  }
+
+  private removeReader(path: string, jobId: string): void {
+    const readers = this.activeWorktreeReaders.get(path);
+    readers?.delete(jobId);
+    if (readers?.size === 0) this.activeWorktreeReaders.delete(path);
+  }
+
+  private hasReaders(path: string): boolean {
+    return (this.activeWorktreeReaders.get(path)?.size ?? 0) > 0;
+  }
+
+  /** A new attempt of a node keeps its history and counters but starts with its own outcome. */
+  private recordNodeQueued(planId: string, subtaskId: string, jobId: string, rerouted: boolean): void {
+    void this.trackNode(planId, subtaskId, (state) => {
+      const history = [...new Set([...(state.job_ids ?? []), ...(state.latest_job_id ? [state.latest_job_id] : []), jobId])];
+      return {
+        latest_job_id: jobId, job_ids: history, status: "queued",
+        ...(state.attempts !== undefined ? { attempts: state.attempts } : {}),
+        ...(rerouted || state.reroutes !== undefined ? { reroutes: (state.reroutes ?? 0) + (rerouted ? 1 : 0) } : {}),
+      };
+    });
+  }
+
+  private recordNodeStarted(record: JobRecord): void {
+    if (record.plan_id === undefined || record.subtask_id === undefined) return;
+    const jobId = record.job_id;
+    void this.trackNode(record.plan_id, record.subtask_id, (state) =>
+      state.latest_job_id === jobId ? { ...state, status: "running", attempts: (state.attempts ?? 0) + 1 } : undefined);
+  }
+
+  private recordNodeFinished(record: JobRecord): Promise<void> {
+    if (record.plan_id === undefined || record.subtask_id === undefined) return Promise.resolve();
+    const jobId = record.job_id;
+    const verdict = verdictOf(record);
+    const worktree = record.worktree;
+    const role = record.role ? getRoleDefinition(record.role) : undefined;
+    const isReview = role?.category === "review" || record.role === "judge" ||
+      record.contract_kind === "verdict" || record.contract_kind === "judge";
+    const reviewed = isReview ? this.lookupJob(jobId)?.reviewedUpstream : undefined;
+    return this.trackNode(record.plan_id, record.subtask_id, (state) => {
+      if (state.latest_job_id !== jobId) return undefined;
+      const { blocked_reason: _stall, ...rest } = state;
+      return {
+        ...rest, status: record.status,
+        ...(record.result?.contract ? { contract: record.result.contract } : {}),
+        ...(verdict ? { verdict_decision: verdict } : {}),
+        ...(record.verification ? { verification_status: record.verification.status } : {}),
+        ...(worktree?.result_commit ? { captured_commit: worktree.result_commit } : {}),
+        has_changes: Boolean(worktree?.dirty || worktree?.result_commit),
+        ...(reviewed ? { reviewed_upstream: reviewed } : {}),
+      };
+    });
+  }
+
+  /** Host-only label map for decoding a blind judge's winner. */
+  async getJudgeLabelMap(jobId: string): Promise<Record<string, string> | undefined> {
+    if (!validPrivateId(jobId)) return undefined;
+    const live = this.lookupJob(jobId);
+    const job = live?.record ?? await this.storedJob(jobId);
+    if (job?.role !== "judge" && job?.contract_kind !== "judge") return undefined;
+    if (live?.judgeLabelMap) return { ...live.judgeLabelMap };
+    const directory = await this.privatePlanDirectory(".judge-maps").catch(() => undefined);
+    if (!directory) return undefined;
+    const parsed = asJsonObject(await readPrivateJson(directory, jobId, MAX_JUDGE_MAP_BYTES));
+    if (!parsed) return undefined;
+    const keys = Object.keys(parsed).sort();
+    if (keys.length < 1 || keys.length > 4 || keys.some((key, index) => key !== "ABCD"[index])) return undefined;
+    const ids = Object.values(parsed);
+    if (ids.some((id) => !validPrivateId(id) || id === jobId) || new Set(ids).size !== ids.length) return undefined;
+    return parsed as Record<string, string>;
+  }
+
+  // --- plan batch launch, auto_advance and cancellation -----------------------------------------------------------------
+
+  /** Launches every ready subtask of a stored plan that has a stored prompt (or is a blind judge). Serialized per plan. */
+  async launchReady(planId: string, opts: { cwd?: string; client_request_id_prefix?: string } = {}): Promise<LaunchReadyResult> {
+    return this.enqueueReady(planId, this.planCancelGen.get(planId) ?? 0, opts);
+  }
+
+  private async enqueueReady(planId: string, generation: number, opts: { cwd?: string; client_request_id_prefix?: string }): Promise<LaunchReadyResult> {
+    this.assertPlanAdmission(planId, generation);
+    const previous = this.launchChains.get(planId) ?? Promise.resolve();
+    const launch = previous.catch(() => undefined).then(() => this.launchReadyNow(planId, generation, opts));
+    this.trackPlanAdmission(planId, launch);
+    this.launchChains.set(planId, launch);
+    try {
+      return await launch;
+    } finally {
+      if (this.launchChains.get(planId) === launch) this.launchChains.delete(planId);
+    }
+  }
+
+  private async launchReadyNow(planId: string, generation: number, opts: { cwd?: string; client_request_id_prefix?: string }): Promise<LaunchReadyResult> {
+    const plan = await this.getPersistedPlan(planId);
+    if (!plan) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
+    const progress = computePlanProgress(plan, this.liveJobsOf(planId));
+    const launched: JobRecord[] = [];
+    const skipped: LaunchReadyResult["skipped"] = [];
+    for (const id of progress.ready) {
+      const node = plan.nodes[id];
+      const judge = node.is_judge === true && (node.judge_candidates?.length ?? 0) > 0;
+      const prompt = node.prompt?.trim() ? node.prompt : judge ? DEFAULT_JUDGE_PROMPT : undefined;
+      if (!prompt) {
+        skipped.push({ subtask_id: id, reason: "The subtask has no stored prompt; start it with orch_run and a prompt." });
+        continue;
+      }
+      try {
+        launched.push(await this.runInternal({
+          plan_id: planId, subtask_id: id, prompt, async: true,
+          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          ...(opts.client_request_id_prefix ? { client_request_id: `${opts.client_request_id_prefix}:${id}` } : {}),
+        }, { planCancelGen: generation }));
+      } catch (cause) {
+        skipped.push({ subtask_id: id, reason: redactSecrets(failureMessage(cause), this.envSecrets()) });
+      }
+    }
+    return { plan_id: planId, launched, skipped };
+  }
+
+  /** Pauses the plan's auto_advance (persistently) and cancels its queued and running jobs. */
+  async cancelPlan(planId: string, opts: { cleanup_worktree?: boolean; force_cleanup?: boolean } = {}): Promise<CancelPlanResult> {
+    this.planCancelGen.set(planId, (this.planCancelGen.get(planId) ?? 0) + 1);
+    this.cancellingPlans.set(planId, (this.cancellingPlans.get(planId) ?? 0) + 1);
+    this.pausedPlans.delete(planId);
+    this.pausedPlans.add(planId);
+    if (this.pausedPlans.size > PLAN_CACHE_SIZE * 5) this.pausedPlans.delete(this.pausedPlans.values().next().value!);
+    const cached = this.plans.get(planId);
+    if (cached) cached.auto_advance_paused = true;
+    const persist = this.writeLedger(planId, () => this.planLedger.updatePlan(planId, (plan) => {
+      plan.auto_advance_paused = true;
+    }, this.envSecrets()));
+    const active = [...this.jobs.values()]
+      .filter((state) => state.record.plan_id === planId && !isTerminal(state.record))
+      .map((state) => state.record.job_id);
+    const cancellations = active.map((jobId) => this.cancelJob(jobId, {
+      cleanupWorktree: opts.cleanup_worktree, forceCleanup: opts.force_cleanup,
+    }));
+    try {
+      const results = await Promise.allSettled([persist, ...cancellations, ...(this.inFlightPlanAdmissions.get(planId) ?? [])]);
+      // Jobs and the pause write must settle successfully. Superseded admissions may be rejected by the generation gate.
+      for (const result of results.slice(0, cancellations.length + 1)) {
+        if (result.status === "rejected") throw result.reason;
+      }
+    } finally {
+      const remaining = this.cancellingPlans.get(planId)! - 1;
+      if (remaining > 0) this.cancellingPlans.set(planId, remaining);
+      else this.cancellingPlans.delete(planId);
+      this.releasePlanGeneration(planId);
+    }
+    return { plan_id: planId, cancelled_job_ids: active, paused_auto_advance: true };
+  }
+
+  private assertPlanAdmission(planId: string, generation: number): void {
+    if (this.cancellingPlans.has(planId) || (this.planCancelGen.get(planId) ?? 0) !== generation) {
+      throw failure("CANCELLED", "Plan cancellation superseded this admission.");
+    }
+  }
+
+  private trackPlanAdmission(planId: string, admission: Promise<unknown>): void {
+    const active = this.inFlightPlanAdmissions.get(planId) ?? new Set<Promise<unknown>>();
+    active.add(admission);
+    this.inFlightPlanAdmissions.set(planId, active);
+    const finished = () => {
+      active.delete(admission);
+      if (active.size === 0) this.inFlightPlanAdmissions.delete(planId);
+      this.releasePlanGeneration(planId);
+    };
+    void admission.then(finished, finished);
+  }
+
+  private releasePlanGeneration(planId: string): void {
+    if (!this.cancellingPlans.has(planId) && !this.inFlightPlanAdmissions.has(planId)) this.planCancelGen.delete(planId);
+  }
+
+  private isAdvancePaused(planId: string): boolean {
+    return this.pausedPlans.has(planId) || this.plans.get(planId)?.auto_advance_paused === true;
+  }
+
+  /** Opt-in: after a plan job ends, the runner may launch newly unblocked nodes or reroute a failed one. Never integrates. */
+  private scheduleAutoAdvance(job: JobRecord, written: Promise<void>, remembered: RememberedRequest | undefined): void {
+    const planId = job.plan_id;
+    if (!this.accepting || planId === undefined || job.subtask_id === undefined || this.isAdvancePaused(planId)) return;
+    const cached = this.plans.get(planId);
+    if (cached && cached.auto_advance !== true) return;
+    const generation = this.planCancelGen.get(planId) ?? 0;
+    const step = written.then(() => this.autoAdvance(job, generation, remembered))
+      .catch((cause: unknown) => logger.warn("auto_advance step failed.", { planId, error: asStructuredError(cause, []) }));
+    this.trackPlanAdmission(planId, step);
+  }
+
+  private async autoAdvance(job: JobRecord, generation: number, remembered: RememberedRequest | undefined): Promise<void> {
+    const planId = job.plan_id!;
+    const plan = await this.getPersistedPlan(planId);
+    if (!plan || plan.auto_advance !== true || plan.auto_advance_paused || this.isAdvancePaused(planId) || !this.accepting) return;
+    if (plan.node_order.length > MAX_AUTO_ADVANCE_NODES) return;
+    const node = Object.hasOwn(plan.nodes, job.subtask_id!) ? plan.nodes[job.subtask_id!] : undefined;
+    if (!node || node.state.latest_job_id !== job.job_id) return; // A newer attempt of this node owns the next step.
+    if (job.status === "completed") {
+      if (!evaluateNodePrerequisite(node, plan.nodes, this.liveJobsOf(planId), { planId }).satisfied) return;
+      await this.enqueueReady(planId, generation, {});
+      return;
+    }
+    const error = job.error;
+    if (job.status !== "failed" || !error || error.safe_to_reroute !== true || error.failure_scope === "job" ||
+        error.code === "TIMEOUT" || (node.state.reroutes ?? 0) >= MAX_AUTO_REROUTES) return;
+    if (!remembered || remembered.truncated || remembered.redacted) {
+      // A clipped or redacted copy is not the caller's task: another model must never silently get a cut-down prompt.
+      await this.noteSkippedReroute(job, !remembered ? "is unavailable" : remembered.truncated
+        ? `was cut to ${MAX_REROUTE_REQUEST_BYTES} bytes` : "had secret values redacted");
+      return;
+    }
+    const alternative = this.rerouteAlternative(job, plan);
+    if (!alternative) return;
+    const partial = typeof error.details?.partial_checkpoint_job_id === "string";
+    await this.runInternal({
+      plan_id: planId, subtask_id: job.subtask_id, prompt: remembered.prompt, system_context: remembered.system_context, async: true,
+      harness: alternative.harness, model: alternative.model, effort: alternative.effort,
+      ...(partial ? { continue_from_job_id: job.job_id } : {}),
+    }, { reroute: true, planCancelGen: generation });
+  }
+
+  /** Records on the failed job (and in the log) why auto_advance left it for the caller to rerun. */
+  private async noteSkippedReroute(job: JobRecord, reason: string): Promise<void> {
+    const message = "auto_advance did not reroute this failed job: the exact original prompt and system context could not be reconstructed. " +
+      `The remembered request ${reason}. Rerun the subtask with its full prompt and system context.`;
+    logger.warn(message, { planId: job.plan_id, subtaskId: job.subtask_id, jobId: job.job_id });
+    const live = this.lookupJob(job.job_id);
+    if (!live) return;
+    this.update(live, { warnings: [...live.record.warnings, message] });
+    await this.store.persistJobMeta(live.record);
+  }
+
+  /** Cached health of every configured harness; auto_advance never starts a live probe. */
+  private cachedHealth(config: ConfigSnapshot): Record<string, HarnessHealth> {
+    const health: Record<string, HarnessHealth> = {};
+    for (const [id, harness] of Object.entries(config.harnesses)) {
+      const cached = this.options.adapterRegistry.getCachedHealth?.(id, harness);
+      if (cached) health[id] = cached;
+    }
+    return health;
+  }
+
+  private rerouteAlternative(job: JobRecord, plan: PersistedPlanRecord): { harness: string; model: string; effort?: string } | undefined {
+    const config = this.options.configManager.reloadIfChanged();
+    const error = job.error;
+    if (config.cold_start_fallback || !error) return undefined;
+    const healthByHarness = this.cachedHealth(config);
+    const runtimeDegradations = this.getRuntimeDegradations();
+    const exclusions = {
+      excludeHarnesses: plan.exclude_harnesses ?? job.exclude_harnesses,
+      excludeModels: plan.exclude_models ?? job.exclude_models,
+    };
+    const availability = delegationAvailability({
+      config, healthByHarness, runtimeDegradations, ...exclusions,
+      explicitHarnesses: plan.explicit_harnesses ?? job.explicit_harnesses, explicitModels: plan.explicit_models ?? job.explicit_models,
+      modes: [job.mode],
+    });
+    if (availability.state === "exhausted") return undefined;
+    return suggestRuntimeAlternatives({
+      config, healthByHarness, failedHarness: job.harness, failedModel: job.model, role: job.role, mode: job.mode,
+      failureScope: error.failure_scope ?? defaultFailureScope(error.code), errorCode: error.code, runtimeDegradations,
+      ...exclusions, errorDetails: error.details,
+    })[0];
+  }
+
+  // --- integration ----------------------------------------------------------------------------------------------------
+
+  /**
+   * Checks, stages, applies or discards captured worktree results. Candidates are taken in the plan's wave order; a
+   * poisoned worktree or one an active job still writes to is refused. Apply follows `defaults.allow_integrate_apply`.
+   */
+  async integrate(request: IntegrateRequest): Promise<IntegrateResponse> {
+    this.assertAccepting();
+    const id = request.integration_id;
+    const mutating = id !== undefined && (request.action === "apply" || request.action === "discard");
+    if (mutating && this.mutatingStages.has(id)) {
+      throw failure("CONCURRENCY_LIMIT", "This staged integration already has an apply or discard in progress.", true);
+    }
+    if (mutating) this.mutatingStages.add(id);
+    const cancellable = request.action === "check" || request.action === "stage";
+    const signal = cancellable ? request.signal ? AbortSignal.any([request.signal, this.integrationAbort.signal])
+      : this.integrationAbort.signal : request.signal;
+    const integration = this.integrateNow({ ...request, signal });
+    this.inFlightIntegrations.add(integration);
+    try {
+      return await integration;
+    } finally {
+      this.inFlightIntegrations.delete(integration);
+      if (mutating) this.mutatingStages.delete(id);
+    }
+  }
+
+  private async integrateNow(request: IntegrateRequest): Promise<IntegrateResponse> {
+    const config = this.options.configManager.reloadIfChanged();
+    if (config.cold_start_fallback) throw configInvalidError(this.options.configManager.userPath, config.config_warnings);
+    this.assertAccepting();
+    const { action, plan_id: requestedPlan, integration_id: stageId } = request;
+    const extraSecrets = this.envSecrets();
+    const warnings: string[] = [];
+    let planId = requestedPlan;
+    let ledger = planId === undefined ? undefined : await this.getPersistedPlan(planId);
+    if (planId !== undefined && !ledger && !this.plans.has(planId)) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
+    const staged = stageId === undefined ? undefined : await this.findStagedIntegration(stageId, ledger);
+    if (stageId !== undefined && !staged) {
+      throw invalidInputError("The staged integration could not be found; stage the candidates again.");
+    }
+    if (action === "apply" && !staged) throw invalidInputError("apply needs the integration_id returned by a stage action.");
+    if (staged && planId !== undefined && staged.plan_id !== undefined && staged.plan_id !== planId) {
+      throw invalidInputError("The staged integration belongs to a different plan.");
+    }
+    if (planId === undefined && staged?.plan_id !== undefined) {
+      planId = staged.plan_id;
+      ledger = await this.getPersistedPlan(planId);
+    }
+    if (staged && request.job_ids !== undefined &&
+        (new Set(request.job_ids).size !== staged.job_ids.length || staged.job_ids.some((id) => !request.job_ids!.includes(id)))) {
+      throw invalidInputError("job_ids must match the jobs of the staged integration.");
+    }
+    if (action === "apply" && staged?.status === "applied") {
+      await this.saveStaged(stageId!, staged);
+      await this.recordIntegrationOutcome(stageId!, staged, ledger);
+      // Idempotent: the candidates may already be cleaned up, so they are not resolved again.
+      return {
+        action, ...(planId !== undefined ? { plan_id: planId } : {}), integration_id: stageId,
+        job_ids: [...staged.job_ids], already_integrated: true,
+        warnings: ["This integration was already applied; nothing was applied again."],
+      };
+    }
+    if (action === "discard" && staged?.status === "discarded") {
+      await this.saveStaged(stageId!, staged);
+      await this.recordIntegrationOutcome(stageId!, staged, ledger);
+      return { action, plan_id: planId, integration_id: stageId, job_ids: [...staged.job_ids], warnings: ["This integration was already discarded."] };
+    }
+    const jobIds = staged?.job_ids ?? request.job_ids ?? (ledger ? this.defaultIntegrationJobs(ledger) : []);
+    const candidates = await this.integrationCandidates(jobIds, planId, ledger, action);
+    if (candidates.length === 0 && !(action === "discard" && staged)) {
+      throw invalidInputError("There is no completed write job with a captured worktree result to integrate.");
+    }
+    if (planId === undefined && !staged) {
+      const owners = new Set(candidates.map(({ record }) => record.plan_id));
+      if (owners.size === 1) {
+        planId = owners.values().next().value;
+        if (planId !== undefined) ledger = await this.getPersistedPlan(planId);
+      }
+    }
+    const orderedIds = candidates.map((entry) => entry.candidate.job_id);
+    const response: IntegrateResponse = {
+      action, ...(planId !== undefined ? { plan_id: planId } : {}), job_ids: orderedIds, warnings,
+      ...(staged ? { integration_id: stageId } : {}),
+    };
+    const storage = { worktreesDir: this.options.worktreesDir ?? getWorktreesDir(), locksDir: this.options.locksDir };
+
+    if (action === "discard") {
+      const targets: IntegrationCandidate[] = candidates.map((entry) => entry.candidate);
+      if (staged && staged.status === "staged") targets.push({ job_id: stageId!, worktree: staged.worktree });
+      const commonDir = candidates[0]?.commonDir ?? staged?.commonDir;
+      if (!commonDir) throw failure("WORKTREE_ERROR", "The candidates' Git repository is unknown.");
+      const release = this.reserveCleanup(targets.map(({ worktree }) => worktree.path));
+      try {
+        response.discard = await discardCandidates({ ...storage, gitCommonDir: commonDir, candidates: targets });
+        const removed = new Set(response.discard.results.filter(({ removed }) => removed).map(({ job_id }) => job_id));
+        for (const target of targets) {
+          if (removed.has(target.job_id)) this.markWorktreeRemoved(target.worktree.path);
+        }
+        const cleaned = orderedIds.filter((id) => removed.has(id));
+        if (staged && removed.has(stageId!)) {
+          const discarded: StagedIntegration = { ...staged, status: "discarded", cleaned_job_ids: cleaned };
+          await this.saveStaged(stageId!, discarded);
+          await this.recordIntegrationOutcome(stageId!, discarded, ledger);
+        } else {
+          await this.recordIntegrationJobs(cleaned, new Set(cleaned), false);
+        }
+      } finally {
+        release();
+      }
+      return response;
+    }
+
+    const target = await this.integrationTarget({ ...request, plan_id: planId }, ledger, candidates);
+    const targetOptions = {
+      ...storage, gitCommonDir: target.gitCommonDir, targetCwd: target.realCwd, gitTopLevel: target.gitTopLevel,
+      extraSecrets, signal: request.signal,
+    };
+    for (const entry of candidates) {
+      if (entry.commonDir !== target.gitCommonDir) {
+        throw invalidInputError(`Job ${entry.candidate.job_id} belongs to a different repository than the integration target.`);
+      }
+    }
+    const list = candidates.map((entry) => entry.candidate);
+    await this.assertIntegrationPrerequisites(candidates, ledger);
+    request.signal?.throwIfAborted();
+
+    if (action === "check") {
+      response.check = await checkIntegration({ ...targetOptions, candidates: list });
+      return response;
+    }
+
+    if (action === "stage") {
+      const integrationId = `integration-${randomUUID()}`;
+      const stage = await stageIntegration({ ...targetOptions, candidates: list, integrationId });
+      response.stage = stage;
+      response.integration_id = integrationId;
+      const createdAt = new Date().toISOString();
+      if (stage.ok) {
+        await this.saveStaged(integrationId, {
+          plan_id: planId, worktree: stage.worktree, job_ids: orderedIds, candidate_sha: stage.candidate_sha, status: "staged",
+          commonDir: target.gitCommonDir, created_at: createdAt,
+        });
+      }
+      if (planId !== undefined) {
+        await this.writeLedger(planId, () => this.planLedger.recordIntegration(planId, {
+          integration_id: integrationId, job_ids: orderedIds, status: stage.ok ? "staged" : "conflict", created_at: createdAt,
+          ...(stage.ok ? { path: stage.path, candidate_sha: stage.candidate_sha } : {}),
+        }));
+      }
+      return response;
+    }
+
+    // apply
+    const stagedEntry = staged!;
+    const alreadyApplied = candidates.length > 0 && candidates.every((entry) => entry.integrated);
+    if (alreadyApplied) {
+      response.already_integrated = true;
+      warnings.push("Every candidate of this integration was already applied; nothing was applied again.");
+      return response;
+    }
+    if (stagedEntry.status !== "staged") throw invalidInputError(`The staged integration was ${stagedEntry.status}; stage it again.`);
+    let cleanup = request.cleanup === true;
+    const cleanupPaths = [...list.map(({ worktree }) => worktree.path), stagedEntry.worktree.path];
+    if (cleanup && cleanupPaths.some((path) => this.hasReaders(path))) {
+      cleanup = false;
+      warnings.push("Worktree cleanup was skipped: a readonly job (cwd_from) is still inspecting a candidate worktree.");
+    }
+    const release = this.reserveCleanup(cleanup ? cleanupPaths : [stagedEntry.worktree.path]);
+    try {
+      const apply = await applyIntegration({
+        ...targetOptions, stagedWorktree: stagedEntry.worktree, sourceCandidates: list,
+        allowApply: config.defaults.allow_integrate_apply, cleanup,
+      });
+      response.apply = apply;
+      warnings.push(...apply.cleanup_warnings);
+      const applied: StagedIntegration = { ...stagedEntry, status: "applied", cleaned_job_ids: apply.cleaned_job_ids };
+      for (const target of [...list, { job_id: stageId!, worktree: stagedEntry.worktree }]) {
+        if (apply.cleaned_job_ids.includes(target.job_id)) this.markWorktreeRemoved(target.worktree.path);
+      }
+      await this.saveStaged(stageId!, applied);
+      await this.recordIntegrationOutcome(stageId!, applied, ledger);
+    } finally {
+      release();
+    }
+    return response;
+  }
+
+  private rememberStaged(id: string, entry: StagedIntegration): void {
+    this.stagedIntegrations.delete(id);
+    this.stagedIntegrations.set(id, entry);
+    if (this.stagedIntegrations.size > PLAN_CACHE_SIZE) this.stagedIntegrations.delete(this.stagedIntegrations.keys().next().value!);
+  }
+
+  private async privatePlanDirectory(name: ".stages" | ".judge-maps"): Promise<string> {
+    const plans = this.store.getPlansDir();
+    return join(await realpath(dirname(plans)), basename(plans), name);
+  }
+
+  private async saveStaged(id: string, entry: StagedIntegration): Promise<void> {
+    const { path, branch, base_commit, result_commit, artifact_digest, artifact_status } = entry.worktree;
+    const descriptor = { ...entry, worktree: { path, branch, base_commit, result_commit, artifact_digest, artifact_status } };
+    // If Git already applied the change, retries in this process must see that outcome even if the disk write fails.
+    if (entry.status !== "staged") this.rememberStaged(id, descriptor);
+    await writePrivateJson(await this.privatePlanDirectory(".stages"), id, { integration_id: id, ...descriptor }, MAX_STAGE_DESCRIPTOR_BYTES);
+    if (entry.status === "staged") this.rememberStaged(id, descriptor);
+  }
+
+  private async matchesStagePath(id: string, path: string, commonDir: string): Promise<boolean> {
+    const configured = resolve(this.options.worktreesDir ?? getWorktreesDir());
+    const storage = await realpath(configured).catch(() => configured);
+    // Use the same repository identity as the worktree manager, even when the checkout has already been removed.
+    const repoId = createHash("sha256").update(commonDir).digest("hex").slice(0, 24);
+    return path === join(storage, repoId, id);
+  }
+
+  /** Resolves a stage by ID even after restart or removal of the staging worktree. */
+  private async findStagedIntegration(id: string, ledger: PersistedPlanRecord | undefined): Promise<StagedIntegration | undefined> {
+    if (!validPrivateId(id) || !id.startsWith("integration-")) return undefined;
+    const live = this.stagedIntegrations.get(id);
+    if (live) return live;
+    const directory = await this.privatePlanDirectory(".stages").catch(() => undefined);
+    const descriptor = directory && asJsonObject(await readPrivateJson(directory, id, MAX_STAGE_DESCRIPTOR_BYTES));
+    if (descriptor) {
+      const { integration_id, plan_id, candidate_sha, status, commonDir, created_at, job_ids, cleaned_job_ids } = descriptor;
+      const worktree = asJsonObject(descriptor.worktree);
+      if (integration_id !== id || (plan_id !== undefined && !validPrivateId(plan_id)) ||
+          typeof candidate_sha !== "string" || !COMMIT_ID.test(candidate_sha) ||
+          (status !== "staged" && status !== "applied" && status !== "discarded") ||
+          typeof commonDir !== "string" || !isAbsolute(commonDir) || typeof created_at !== "string" || !Number.isFinite(Date.parse(created_at)) ||
+          !Array.isArray(job_ids) || job_ids.length === 0 || !job_ids.every(validPrivateId) ||
+          (cleaned_job_ids !== undefined && (!Array.isArray(cleaned_job_ids) || !cleaned_job_ids.every((jobId) => jobId === id || job_ids.includes(jobId)))) ||
+          !worktree || typeof worktree.path !== "string" || !isAbsolute(worktree.path) || basename(worktree.path) !== id ||
+          typeof worktree.branch !== "string" || typeof worktree.base_commit !== "string" || !COMMIT_ID.test(worktree.base_commit) ||
+          worktree.result_commit !== candidate_sha || typeof worktree.artifact_digest !== "string" || !COMMIT_ID.test(worktree.artifact_digest)) return undefined;
+      if (!await this.matchesStagePath(id, worktree.path, commonDir)) return undefined;
+      const staged: StagedIntegration = {
+        plan_id, candidate_sha, status, commonDir, created_at, job_ids, cleaned_job_ids,
+        worktree: {
+          path: worktree.path, branch: worktree.branch, base_commit: worktree.base_commit,
+          result_commit: candidate_sha, artifact_digest: worktree.artifact_digest, artifact_status: "complete",
+        },
+      };
+      this.rememberStaged(id, staged);
+      return staged;
+    }
+    // Older stages were indexed only by plan. The caller can still resolve those with an explicit plan ID.
+    const entry = ledger?.integrations?.find((integration) => integration.integration_id === id);
+    if (!entry?.path || !entry.candidate_sha || basename(entry.path) !== id) return undefined;
+    const manifest = await readWorktreeManifest(entry.path, id).catch(() => undefined);
+    if (!manifest || manifest.resultCommit !== entry.candidate_sha || manifest.path !== entry.path ||
+        !await this.matchesStagePath(id, manifest.path, manifest.gitCommonDir)) return undefined;
+    const staged: StagedIntegration = {
+      plan_id: ledger!.plan_id,
+      worktree: {
+        path: manifest.path, branch: manifest.branch, base_commit: manifest.baseCommit, result_commit: manifest.resultCommit,
+        ...(manifest.artifactDigest ? { artifact_digest: manifest.artifactDigest } : {}), artifact_status: "complete",
+      },
+      job_ids: [...entry.job_ids], candidate_sha: entry.candidate_sha,
+      status: entry.status === "staged" ? "staged" : entry.status === "applied" ? "applied" : "discarded",
+      commonDir: manifest.gitCommonDir, created_at: entry.created_at,
+    };
+    this.rememberStaged(id, staged);
+    return staged;
+  }
+
+  /** Checks and reserves every path as one synchronous operation. No Git await may intervene. */
+  private reserveCleanup(paths: readonly string[]): () => void {
+    const unique = [...new Set(paths)];
+    if (unique.some((path) => this.deletingWorktrees.has(path) || this.activeWorktrees.has(path) ||
+      this.hasSharedWriteInside(path) || this.hasReaders(path))) {
+      throw failure("CONCURRENCY_LIMIT", "A worktree is in use by an active job or cleanup; retry when it is free.", true);
+    }
+    for (const path of unique) this.deletingWorktrees.add(path);
+    return () => { for (const path of unique) this.deletingWorktrees.delete(path); };
+  }
+
+  private async recordIntegrationOutcome(id: string, stage: StagedIntegration, ledger: PersistedPlanRecord | undefined): Promise<void> {
+    const cleaned = new Set(stage.cleaned_job_ids ?? []);
+    const integrated = stage.status === "applied";
+    await this.recordIntegrationJobs(integrated ? stage.job_ids : [...cleaned].filter((jobId) => jobId !== id), cleaned, integrated);
+    if (stage.plan_id === undefined || !ledger) return;
+    await this.writeLedger(stage.plan_id, () => this.planLedger.recordIntegration(stage.plan_id!, {
+      integration_id: id, path: stage.worktree.path, candidate_sha: stage.candidate_sha,
+      job_ids: stage.job_ids, status: stage.status, created_at: stage.created_at,
+    }));
+  }
+
+  private async recordIntegrationJobs(jobIds: readonly string[], cleaned: ReadonlySet<string>, integrated: boolean): Promise<void> {
+    const byPlan = new Map<string, string[]>();
+    for (const jobId of jobIds) {
+      const live = this.lookupJob(jobId);
+      const job = live?.record ?? await this.storedJob(jobId);
+      if (!job?.worktree) continue;
+      const worktree: RecordedWorktree = {
+        ...job.worktree, ...(integrated ? { integrated: true } : {}), ...(cleaned.has(jobId) ? { cleaned: true } : {}),
+      };
+      if (worktree.integrated !== job.worktree.integrated || worktree.cleaned !== (job.worktree as RecordedWorktree).cleaned) {
+        const patch = { worktree, version: job.version + 1 };
+        await this.store.persistJobMeta({ ...job, ...patch });
+        if (live) this.update(live, patch);
+      }
+      if (job.plan_id !== undefined) {
+        const ids = byPlan.get(job.plan_id) ?? [];
+        ids.push(jobId);
+        byPlan.set(job.plan_id, ids);
+      }
+    }
+    for (const [planId, ids] of byPlan) {
+      const cleanedIds = ids.filter((id) => cleaned.has(id));
+      await this.writeLedger(planId, async () => {
+        if (integrated) await this.planLedger.markIntegrated(planId, ids);
+        if (cleanedIds.length > 0) await this.planLedger.markCleaned(planId, cleanedIds);
+      });
+    }
+  }
+
+  private async assertIntegrationPrerequisites(candidates: readonly CandidateEntry[], ledger: PersistedPlanRecord | undefined): Promise<void> {
+    const planIds = new Set(candidates.flatMap(({ record }) => record.plan_id ? [record.plan_id] : []));
+    for (const planId of planIds) {
+      const plan = await this.getPersistedPlan(planId) ?? (ledger?.plan_id === planId ? ledger : undefined);
+      if (!plan) continue;
+      const jobs = this.liveJobsOf(planId);
+      const reviews = Object.values(plan.nodes).filter((node) =>
+        node.output === "verdict" || node.output === "judge" || node.is_judge ||
+        (node.mode === "readonly" && getRoleDefinition(node.task_type)?.category === "review"));
+      for (const { record } of candidates) {
+        const subtask = record.plan_id === planId ? record.subtask_id : undefined;
+        if (subtask === undefined || !Object.hasOwn(plan.nodes, subtask)) continue;
+        const node = plan.nodes[subtask];
+        if (node.output && record.result?.contract !== "valid") {
+          throw failure("DEPENDENCY_PENDING", `Job ${record.job_id} has no valid ${node.output} contract.`, true);
+        }
+        for (const review of reviews) {
+          const downstream = hasUpstream(plan.nodes, review.id, subtask);
+          if (!downstream && !hasUpstream(plan.nodes, subtask, review.id)) continue;
+          const verdict = evaluateNodePrerequisite(review, plan.nodes, jobs, { planId });
+          if (!verdict.satisfied) throw failure("DEPENDENCY_PENDING", verdict.reason ?? `Review ${review.id} has not approved.`, true);
+          if (!downstream) continue;
+          const approved = review.state.reviewed_upstream?.[subtask];
+          const latestId = node.state.latest_job_id ?? node.state.job_ids?.at(-1);
+          if ((latestId !== undefined && latestId !== record.job_id) ||
+              (approved?.job_id !== undefined && approved.job_id !== record.job_id) ||
+              (approved?.result_commit !== undefined && approved.result_commit !== record.worktree?.result_commit)) {
+            throw failure("DEPENDENCY_PENDING", `Review ${review.id} does not approve this attempt of ${subtask}. Stage the reviewed result.`, true);
+          }
+        }
+      }
+    }
+  }
+
+  /** Completed, captured, not yet integrated write results of a plan (tournament candidates need a judge decision first). */
+  private defaultIntegrationJobs(ledger: PersistedPlanRecord): string[] {
+    const progress = computePlanProgress(ledger, this.liveJobsOf(ledger.plan_id));
+    const ids: string[] = [];
+    for (const id of progress.unintegrated) {
+      const node = ledger.nodes[id];
+      if (node.candidate_index !== undefined) continue;
+      const live = this.latestSubtaskState(ledger.plan_id, id);
+      const jobId = node.state.latest_job_id ?? node.state.job_ids?.at(-1) ?? live?.record.job_id;
+      if (jobId) ids.push(jobId);
+    }
+    return ids;
+  }
+
+  private async integrationCandidates(
+    jobIds: readonly string[], planId: string | undefined, ledger: PersistedPlanRecord | undefined, action: IntegrateRequest["action"],
+  ): Promise<CandidateEntry[]> {
+    const entries: CandidateEntry[] = [];
+    const position = new Map(ledger?.node_order.map((id, index) => [id, index]) ?? []);
+    for (const [index, jobId] of [...new Set(jobIds)].entries()) {
+      if (typeof jobId !== "string" || !SAFE_JOB_ID.test(jobId)) throw invalidInputError("job_ids contains an invalid job ID.");
+      const live = this.lookupJob(jobId);
+      const record = live?.record ?? await this.storedJob(jobId);
+      if (!record) throw invalidInputError(`Job ${jobId} was not found.`);
+      if (planId !== undefined && record.plan_id !== planId) throw invalidInputError(`Job ${jobId} does not belong to plan ${planId}.`);
+      const worktree = record.worktree;
+      if (record.status !== "completed" || record.mode !== "write" || !worktree?.result_commit) {
+        throw invalidInputError(`Job ${jobId} has no completed, captured worktree result.`);
+      }
+      if (worktree.artifact_status === "failed") throw invalidInputError(`Job ${jobId}'s worktree result could not be collected.`);
+      if (this.poisonedWorktrees.has(worktree.path) || live?.terminationError) {
+        throw failure("WORKTREE_ERROR", `Job ${jobId}'s worktree is unsafe: a process tree that used it could not be terminated.`);
+      }
+      if (live?.worktreeRemoved || (worktree as RecordedWorktree).cleaned) {
+        if (action === "discard") continue;
+        throw invalidInputError(`Job ${jobId}'s worktree has been removed.`);
+      }
+      if (this.activeWorktrees.has(worktree.path) || this.deletingWorktrees.has(worktree.path) || this.hasSharedWriteInside(worktree.path)) {
+        throw failure("CONCURRENCY_LIMIT", `Job ${jobId}'s worktree is in use by an active job; retry when it is free.`, true);
+      }
+      if (action === "discard" && this.hasReaders(worktree.path)) {
+        throw failure("CONCURRENCY_LIMIT", `Job ${jobId}'s worktree is being inspected by an active readonly job (cwd_from).`, true);
+      }
+      const subtask = record.subtask_id;
+      const node = subtask !== undefined && ledger && Object.hasOwn(ledger.nodes, subtask) ? ledger.nodes[subtask] : undefined;
+      const integrated = worktree.integrated === true || (node?.state.latest_job_id === jobId && node.state.integrated === true);
+      entries.push({
+        record,
+        candidate: {
+          job_id: jobId, ...(subtask !== undefined ? { subtask_id: subtask } : {}), worktree,
+          harness: record.harness, model: record.model,
+          ...(record.result?.scope_violations ? { scope_violations: record.result.scope_violations } : {}),
+          ...(record.verification ? { verification: record.verification } : {}),
+          ...(record.contract_kind === "patch_report" && record.result?.contract === "valid" ? { patch_report: record.result.structured } : {}),
+        },
+        commonDir: live?.gitCommonDir ?? await this.repositoryOf(record.cwd),
+        integrated,
+        // Wave first, then plan order; jobs outside the plan keep the caller's order after them.
+        order: node ? node.wave * 1_000_000 + (position.get(subtask!) ?? 0) : Number.MAX_SAFE_INTEGER - jobIds.length + index,
+      });
+    }
+    return entries.sort((a, b) => a.order - b.order);
+  }
+
+  /** Git common directory of a job's checkout, for a job only known from disk. */
+  private async repositoryOf(cwd: string): Promise<string | undefined> {
+    try {
+      return (await validateCwd(cwd, this.options.allowedCwdRoots ?? allowedRootsFromEnv(this.options.env ?? process.env))).gitCommonDir;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async integrationTarget(
+    request: IntegrateRequest, ledger: PersistedPlanRecord | undefined,
+    candidates: ReadonlyArray<{ candidate: IntegrationCandidate }>,
+  ): Promise<ValidatedCwd & { gitCommonDir: string; gitTopLevel: string }> {
+    const first = candidates[0] ? this.lookupJob(candidates[0].candidate.job_id)?.record.cwd
+      ?? (await this.storedJob(candidates[0].candidate.job_id))?.cwd : undefined;
+    const planCwd = ledger?.cwd ?? (request.plan_id ? this.plans.get(request.plan_id)?.cwd ?? undefined : undefined);
+    const targetCwd = request.target_cwd ?? planCwd ?? first;
+    if (!targetCwd) throw invalidInputError("target_cwd is required: the integration target could not be determined.");
+    const target = await validateCwd(targetCwd, this.options.allowedCwdRoots ?? allowedRootsFromEnv(this.options.env ?? process.env));
+    if (!target.gitCommonDir || !target.gitTopLevel) throw failure("INVALID_CWD", "The integration target must be a Git checkout.");
+    return { ...target, gitCommonDir: target.gitCommonDir, gitTopLevel: target.gitTopLevel };
   }
 
   getJob(jobId: string): JobRecord | undefined {
@@ -1511,12 +2868,17 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
 
   async shutdown(): Promise<void> {
     this.accepting = false;
+    this.integrationAbort.abort();
     // Pruning deletes files; make sure it has stopped before shutdown reports completion.
     this.pruneController?.abort();
     await Promise.all([...this.jobs.values()]
       .filter((state) => !isTerminal(state.record))
       .map((state) => this.cancelJob(state.record.job_id)));
     await this.prunePromise?.catch(() => undefined);
+    // auto_advance steps refuse new work once `accepting` is false; wait for them and for every ledger write.
+    await Promise.allSettled([...this.inFlightPlanAdmissions.values()].flatMap((steps) => [...steps]));
+    await Promise.allSettled([...this.inFlightIntegrations]);
+    await Promise.allSettled([...this.ledgerWrites.values()]);
     this.promptExcerpts.clear();
   }
 
@@ -1530,9 +2892,29 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       const finishedAt = Date.parse(record.finished_at ?? record.created_at);
       if (!isTerminal(record) || now - finishedAt < CONTEXT_TTL_MS) activeJobIds.add(id);
     }
-    return this.store.pruneOldRuns({
+    const runs = await this.store.pruneOldRuns({
       retentionDays: run_retention_days, maxTotalBytes: max_runs_total_mb * 1024 * 1024, activeJobIds, now, signal,
     });
+    signal?.throwIfAborted();
+    await this.prunePlans(run_retention_days, now);
+    return runs;
+  }
+
+  /** Removes expired or old plan ledger files; plans with known jobs or an unexpired cache entry are kept. */
+  private async prunePlans(retentionDays: number, now: number): Promise<void> {
+    const activePlanIds = new Set<string>();
+    for (const state of this.jobs.values()) {
+      if (state.record.plan_id !== undefined) activePlanIds.add(state.record.plan_id);
+    }
+    for (const [id, plan] of this.plans) {
+      if (plan.expires_at === undefined || Date.parse(plan.expires_at) > now) activePlanIds.add(id);
+    }
+    try {
+      const result = await this.planLedger.pruneOldPlans({ retentionDays, maxTotalBytes: MAX_PLAN_LEDGER_BYTES, activePlanIds, now });
+      if (result.removed > 0) logger.info("Pruned old plans.", result);
+    } catch (cause) {
+      logger.warn("Could not prune old plans.", { error: asStructuredError(cause, []) });
+    }
   }
 
   /** IDs of jobs that a queued or running job lists in its `continued_from` chain; they must stay available for the handoff. */
@@ -1569,12 +2951,34 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
 
   private rememberPrompt(jobId: string, prompt: string, env: NodeJS.ProcessEnv): void {
     // Redact the whole prompt before clipping so a cut can never leave a recognizable secret prefix.
-    const excerpt = truncateUtf8(redactSecrets(prompt, getSecrets(env)), MAX_STORED_PROMPT_BYTES).text;
-    this.promptExcerpts.set(jobId, { excerpt, createdAt: Date.now() });
+    const redactedPrompt = redactSecrets(prompt, getSecrets(env));
+    const clipped = truncateUtf8(redactedPrompt, MAX_STORED_PROMPT_BYTES);
+    this.promptExcerpts.set(jobId, {
+      excerpt: clipped.text, truncated: clipped.truncated, redacted: redactedPrompt !== prompt, createdAt: Date.now(),
+    });
+  }
+
+  private rememberRerouteRequest(execution: Execution): RememberedRequest {
+    const { prompt, system_context } = execution.request;
+    const secrets = getSecrets(execution.env);
+    const cleanPrompt = redactSecrets(prompt, secrets);
+    const cleanContext = system_context === undefined ? undefined : redactSecrets(system_context, secrets);
+    const budget = MAX_REROUTE_REQUEST_BYTES;
+    const clippedPrompt = truncateUtf8(cleanPrompt, budget);
+    const clippedContext = cleanContext === undefined ? undefined : truncateUtf8(cleanContext, Math.max(0, budget - clippedPrompt.totalBytes));
+    return {
+      prompt: clippedPrompt.text, system_context: clippedContext?.text,
+      redacted: cleanPrompt !== prompt || cleanContext !== system_context,
+      truncated: clippedPrompt.truncated || clippedContext?.truncated === true,
+    };
   }
 
   private isInsideActiveWorktree(path: string): boolean {
     for (const worktreePath of this.activeWorktrees) {
+      if (isInsidePath(worktreePath, path)) return true;
+    }
+    // A finished worktree a readonly `cwd_from` job is inspecting must not change under it.
+    for (const worktreePath of this.activeWorktreeReaders.keys()) {
       if (isInsidePath(worktreePath, path)) return true;
     }
     return false;
@@ -1735,10 +3139,13 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (request.base_ref && request.base_ref !== "HEAD" && request.base_ref !== worktree.base_commit) {
       return { parent, warnings: ["Parent worktree was not reused because base_ref differs from its base commit; created a fresh worktree."] };
     }
-    if (this.activeWorktrees.has(worktree.path) || this.hasSharedWriteInside(worktree.path)) {
+    if (this.activeWorktrees.has(worktree.path) || this.deletingWorktrees.has(worktree.path) || this.hasSharedWriteInside(worktree.path)) {
       throw failure("CONCURRENCY_LIMIT", "The parent job's worktree is already in use by another active continuation job.", true);
     }
-    return { parent, reusedWorktree: worktree, warnings: [] };
+    if (this.hasReaders(worktree.path)) {
+      throw failure("CONCURRENCY_LIMIT", "The parent job's worktree is being inspected by an active readonly job (cwd_from).", true);
+    }
+    return { parent, reusedWorktree: continuationWorktree(worktree), warnings: [] };
   }
 
   /** Builds a bounded, redacted summary of the chain of prior jobs, oldest step first. The latest step always wins the budget. */
@@ -2053,7 +3460,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     for (const next of chosen) {
       const execution = next.execution!;
       this.ledger.acquire(execution.sessionKey, next.record.harness);
+      // Set before the `running` publish so a waiter woken by that transition never reads a stale "queued" phase.
+      if (!next.stop) next.livePhase = "preparing";
       this.update(next, { status: "running", started_at: new Date().toISOString(), timeout: this.initialTimeoutInfo(next, execution) });
+      this.recordNodeStarted(next.record);
       void this.execute(next, execution);
     }
   }
@@ -2115,12 +3525,47 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const now = Date.now();
     const activity: Record<string, JobActivity> = {};
     for (const state of this.findStates({ jobIds })) {
+      const live = state.record.status === "queued" || state.record.status === "running";
       activity[state.record.job_id] = {
         ...(state.lastOutputAt === undefined ? {} : { last_output_ms_ago: Math.max(0, now - state.lastOutputAt) }),
         output_bytes: state.outputBytes,
+        ...(live && state.livePhase !== undefined ? { phase: state.livePhase } : {}),
+        ...(live ? this.readLiveProgress(state) : {}),
       };
     }
     return activity;
+  }
+
+  /**
+   * Live turns, tool calls and the latest tool step of a streaming parser. The sanitized result is cached per
+   * `progressEvents()` value, so repeated status polls of an unchanged job cost nothing. A parser that throws is
+   * dropped for this job: status keeps working, it just stops showing semantic progress.
+   */
+  private readLiveProgress(state: JobState): Pick<JobActivity, "turns" | "tool_calls" | "last_tool"> {
+    const parser = state.liveParser;
+    if (!parser) return {};
+    try {
+      if (!parser.liveProgress) return {};
+      const events = parser.progressEvents?.();
+      const cached = state.liveActivityCache;
+      if (events !== undefined && cached?.events === events) {
+        return { turns: cached.turns, tool_calls: cached.tool_calls, ...(cached.last_tool ? { last_tool: { ...cached.last_tool } } : {}) };
+      }
+      const stats = parser.liveProgress();
+      const lastTool = stats.last_tool
+        ? sanitizeProgressStep(stats.last_tool, state.liveCtx?.extraSecrets ?? [], state.liveCtx?.cwd, MAX_LIVE_TARGET_BYTES)
+        : undefined;
+      if (events !== undefined) {
+        state.liveActivityCache = {
+          events, turns: stats.turns, tool_calls: stats.tool_calls, ...(lastTool ? { last_tool: lastTool } : {}),
+        };
+      }
+      return { turns: stats.turns, tool_calls: stats.tool_calls, ...(lastTool ? { last_tool: { ...lastTool } } : {}) };
+    } catch {
+      state.liveParser = undefined;
+      state.liveActivityCache = undefined;
+      return {};
+    }
   }
 
   private noteOutput(state: JobState, chunk: Buffer): void {
@@ -2154,6 +3599,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private markStopped(state: JobState, stop: StructuredError): void {
     state.stop = stop;
     state.abort.abort(stop);
+    if (!state.finishing && !isTerminal(state.record) && state.livePhase !== "finalizing") state.livePhase = "stopping";
   }
 
   private stopChild(state: JobState): void {
@@ -2179,8 +3625,39 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   private async execute(state: JobState, execution: Execution): Promise<void> {
+    try {
+      await this.executeJob(state, execution);
+    } catch (cause) {
+      if (isTerminal(state.record)) return;
+      const error: StructuredError = {
+        ...asStructuredError(cause, getSecrets(execution.env)), failure_scope: "job", safe_to_reroute: false,
+      };
+      const worktree = state.workingTree;
+      const failed: JobRecord = {
+        ...state.record, status: "failed", error, version: state.record.version + 1, finished_at: new Date().toISOString(),
+        worktree: worktree && state.record.mode === "write" && worktree.artifact_status !== "complete"
+          ? { ...worktree, artifact_status: "failed" } : worktree,
+      };
+      try {
+        await this.store.persistJobMeta(failed);
+      } catch (writeError) {
+        logger.error("Could not persist the failed job metadata.", { jobId: failed.job_id, error: asStructuredError(writeError, []) });
+      } finally {
+        this.settleTerminal(state, failed);
+      }
+    } finally {
+      if (state.execution !== undefined) {
+        state.execution = undefined;
+        this.ledger.release(execution.sessionKey, state.record.harness);
+        this.pump();
+      }
+    }
+  }
+
+  private async executeJob(state: JobState, execution: Execution): Promise<void> {
     const { request, defaults, cwd, adapter, env } = execution;
     const started = performance.now();
+    if (!state.stop) state.livePhase = "preparing";
     this.extendPlanLifetime(state.record.plan_id);
     const { softSec, hardSec, strict, defaultSec } = this.timeoutBudget(state, execution);
     const warnings = [...state.record.warnings];
@@ -2220,10 +3697,11 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       await this.store.persistJobMeta(state.record);
       const reserved = state.reservedWorktree;
       if (!state.stop && reserved) {
-        const reusedCwd = reserved.relative_cwd ? join(reserved.path, reserved.relative_cwd) : reserved.path;
+        const reusedCwd = worktreeCwd(reserved);
         const reuse = await checkWorktreeReuse(reserved.path, reusedCwd, state.gitCommonDir, state.record.job_id);
         if (reuse === "ok") {
           worktree = reserved;
+          state.workingTree = worktree;
           effectiveCwd = await realpath(reusedCwd);
           warnings.push(`Reused worktree from job ${state.record.continued_from}.`);
         } else if (reuse === "unsafe") {
@@ -2233,7 +3711,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           warnings.push("Parent worktree no longer existed; created a fresh worktree.");
         }
       }
-      if (!state.stop && !worktree && state.record.isolation === "worktree") {
+      const reader = state.readerWorktree;
+      if (!state.stop && reader) {
+        // cwd_from: the readonly job runs inside the finished upstream worktree it holds a reader lease on.
+        effectiveCwd = await realpath(worktreeCwd(reader));
+      }
+      if (!state.stop && !worktree && !reader && state.record.isolation === "worktree") {
         const prepared = await createWorktree({
           ...cwd, jobId: state.record.job_id, mode: state.record.mode, baseRef: request.base_ref,
           worktreesDir: this.options.worktreesDir, locksDir: this.options.locksDir, signal: state.abort.signal,
@@ -2241,6 +3724,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           onReserve: (path) => this.reserveOwnWorktree(state, path),
         });
         worktree = prepared.worktree;
+        state.workingTree = worktree;
         effectiveCwd = prepared.effectiveCwd;
         warnings.push(...prepared.warnings);
       }
@@ -2258,6 +3742,18 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           warnings.push(`Prior job ${state.record.continued_from} is no longer available; running without handoff.`);
         }
       }
+      const contractKind = execution.plan?.output;
+      if (contractKind) systemContext = [systemContext, buildContractSystemContext(contractKind)].filter(Boolean).join("\n\n");
+      const requirements = taskRequirements(execution.plan?.scope, execution.plan?.acceptance);
+      if (requirements) systemContext = [systemContext, requirements].filter(Boolean).join("\n\n");
+      let prompt = request.prompt;
+      const item = execution.plan?.item;
+      if (!state.stop && item && state.record.plan_id !== undefined) {
+        const packet = item.is_judge && (item.judge_candidates?.length ?? 0) > 0
+          ? await this.buildJudgePacket(state, execution, item, extraSecrets, warnings, requirements)
+          : await this.buildUpstreamArtifacts(state, item, extraSecrets);
+        if (packet) prompt = `${packet}\n\n${request.prompt}`;
+      }
       // One snapshot for the adapter and the child: both see the same variables (the adapter's own overrides come after).
       const baseChildEnv = buildChildEnv({
         baseEnv: env, nextDepth: getCurrentOrchDepth(env) + 1, jobId: state.record.job_id, maxDepth: defaults.orch_max_depth,
@@ -2270,7 +3766,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           model: execution.model,
           effort: state.record.effort,
           mode: state.record.mode,
-          prompt: request.prompt,
+          prompt,
           systemContext,
           cwd: effectiveCwd,
           sourceCwd: state.record.cwd,
@@ -2281,6 +3777,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           nativeSubagents: execution.nativeSubagents,
           signal: state.abort.signal,
           env: baseChildEnv,
+          ...(contractKind ? { outputSchema: contractJsonSchema(contractKind) } : {}),
         }), state.abort.signal, removeAdapterTempFiles);
         warnings.push(...invocation.warnings);
       }
@@ -2293,9 +3790,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         // Every job secret is registered before the child runs, so streaming parsers redact it before any truncation.
         registerSecretValues(extraSecrets);
         tail = new StderrTail(extraSecrets);
-        streamParser = adapter.createStreamParser();
+        streamParser = adapter.createStreamParser({ extraSecrets });
+        state.liveParser = streamParser;
+        state.liveCtx = { extraSecrets, cwd: effectiveCwd };
+        state.liveActivityCache = undefined;
         ({ parsed, exitCode } = await this.invoke(
-          state, invocation, streamParser, childEnv, effectiveCwd, worktree, defaults, extraSecrets, tail,
+          state, invocation, streamParser, childEnv, effectiveCwd, worktree ?? state.readerWorktree, defaults, extraSecrets, tail, warnings,
         ));
         warnings.push(...parsed.warnings ?? []);
         if (!parsed.ok || exitCode !== 0) {
@@ -2307,6 +3807,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     } catch (cause) {
       error = asStructuredError(cause, extraSecrets);
     } finally {
+      // The CLI is done (or never ran): artifact capture, diff inspection and contract extraction are finalization.
+      if (!isTerminal(state.record)) state.livePhase = "finalizing";
       deadline.freeze();
       await state.termination;
       for (const path of invocation?.tempFiles ?? []) {
@@ -2324,7 +3826,21 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (extensionsUsed > MAX_EXTENSION_WARNINGS) {
       warnings.push(`The soft timeout was extended ${extensionsUsed} times in total while the job kept making progress.`);
     }
-    if (worktree) {
+    if (worktree && state.record.mode === "write" && state.terminationError) {
+      worktree = { ...worktree, artifact_status: "failed" };
+      if (!error && !state.stop) {
+        error = {
+          ...failure("ARTIFACT_COLLECTION_FAILED", "The write result could not be collected because the process tree did not terminate."),
+          failure_scope: "job", safe_to_reroute: false,
+        };
+      }
+    } else if (worktree && state.record.mode === "write" && !error && !state.stop) {
+      // A finished write job's result becomes one commit, so it no longer depends on loose files in the checkout.
+      const captured = await this.captureWriteArtifact(state, worktree, extraSecrets, warnings);
+      worktree = captured.worktree;
+      worktreeDiff = captured.diff;
+      error ??= captured.error;
+    } else if (worktree) {
       try {
         // The directory may have been swapped (for example for a link to another repository) while the CLI ran: Git
         // commands, and their config, must only ever run in the worktree that was registered for this job.
@@ -2349,10 +3865,15 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         await this.removeCleanReadonlyWorktree(state, worktree, warnings);
       }
     }
-    this.releaseOwnWorktree(state); // Diff collection is over: the checkout may now be cleaned up or continued.
+    state.workingTree = worktree;
 
     let result: JobRecord["result"];
     if (parsed) {
+      const contractKind = execution.plan?.output;
+      const expectedLabels = state.judgeLabelMap && Object.keys(state.judgeLabelMap);
+      const contract = contractKind && !error && !state.stop
+        ? extractAndValidateContract(contractKind, parsed.summary, extraSecrets, expectedLabels ? { expectedLabels } : undefined)
+        : undefined;
       const summary = redactSecrets(parsed.summary, extraSecrets);
       const formatted = formatMcpSummary(summary, { maxBytes: defaults.max_mcp_output_bytes, logPath: state.record.log_path });
       result = {
@@ -2369,9 +3890,43 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       } catch (cause) {
         error ??= asStructuredError(cause, extraSecrets);
       }
+      if (contractKind && contract) {
+        // A missing or invalid contract never fails the job: the caller gets a ready-made repair call instead.
+        result.contract = contract.status;
+        if (contract.status === "valid" && contract.structured !== undefined) {
+          result.structured = contract.structured;
+          try {
+            await this.store.saveStructured(state.record.job_id, contract.structured);
+          } catch (cause) {
+            error ??= asStructuredError(cause, extraSecrets);
+          }
+        }
+        if (contract.status !== "valid") {
+          if (contract.errors?.length) result.contract_errors = contract.errors;
+          result.contract_repair = {
+            tool: "orch_run",
+            args: {
+              continue_from_job_id: state.record.job_id,
+              ...(state.record.plan_id === undefined ? {} : { plan_id: state.record.plan_id }),
+              ...(state.record.subtask_id === undefined ? {} : { subtask_id: state.record.subtask_id }),
+              output: contractKind,
+              prompt: buildContractRepairPrompt(contractKind, contract.errors),
+            },
+          };
+        }
+      }
+    }
+    const scope = execution.plan?.scope;
+    if (state.record.mode === "write" && scope?.length && !state.stop) {
+      const changed = worktree ? worktree.changed_files ?? [] : await this.sharedWriteChanges(state, effectiveCwd);
+      const violations = findScopeViolations(changed, scope);
+      if (violations.length > 0) {
+        if (result) result.scope_violations = violations.slice(0, MAX_CHECKPOINT_FILES).map((path) => redactSecrets(path, extraSecrets));
+        warnings.push(scopeWarning(violations));
+      }
     }
 
-    error = state.stop ?? error;
+    error = error?.code === "ARTIFACT_COLLECTION_FAILED" && state.terminationError ? error : state.stop ?? error;
     const stderrTail = tail.text();
     if (error) {
       error = {
@@ -2381,12 +3936,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         stderr_tail: stderrTail || (error.stderr_tail ? redactSecrets(error.stderr_tail, extraSecrets) : undefined),
       };
     }
-    const status = state.stop?.code === "TIMEOUT" ? "timed_out"
+    const status = error?.code === "ARTIFACT_COLLECTION_FAILED" ? "failed" : state.stop?.code === "TIMEOUT" ? "timed_out"
       : state.stop ? "cancelled" : error ? "failed" : "completed";
     const progress = await this.saveProgress(state, {
       status, streamParser, worktree, worktreeDiff, effectiveCwd, extraSecrets, warnings,
     });
-    if (error && state.stop?.code === "TIMEOUT") {
+    // Whatever the error, a job that already did work says so, so the caller can continue instead of starting over.
+    if (error && progress?.has_partial_progress && !state.terminationError) error = { ...error, has_partial_progress: true };
+    if (error && status === "timed_out") {
       error = { ...error, has_partial_progress: progress?.has_partial_progress ?? false };
       // Escaped processes may still be writing into the checkout, so no ready-made continuation is offered.
       if (!state.terminationError) {
@@ -2403,16 +3960,11 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         };
       }
     }
-    try {
-      await this.finalize(state, {
-        status, error, result, worktree, effective_cwd: effectiveCwd,
-        ...(progress ? { progress } : {}),
-        warnings: warnings.map((warning) => redactSecrets(warning, extraSecrets)),
-      });
-    } finally {
-      this.ledger.release(execution.sessionKey, state.record.harness);
-      this.pump();
-    }
+    await this.finalize(state, {
+      status, error, result, worktree, effective_cwd: effectiveCwd,
+      ...(progress ? { progress } : {}),
+      warnings: warnings.map((warning) => redactSecrets(warning, extraSecrets)),
+    });
   }
 
   /** Called when an active job's soft deadline moved: updates the record, warns (bounded) and saves meta.json without blocking. */
@@ -2460,9 +4012,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         if (root && after) {
           const delta = workspaceDelta(state.beforeSnapshot, after);
           if (delta.changed.length > 0) {
-            merged.changed_files = delta.changed;
+            merged.changed_files = delta.changed.slice(0, MAX_CHECKPOINT_FILES);
             merged.diff_excerpt = truncateUtf8(
-              redactSecrets(await diffExcerptFor(root, delta.changed, after, jobId), input.extraSecrets), MAX_DIFF_EXCERPT_BYTES).text;
+              redactSecrets(await diffExcerptFor(root, merged.changed_files, after, jobId), input.extraSecrets), MAX_DIFF_EXCERPT_BYTES).text;
             if (delta.preExistingDirty) merged.pre_existing_dirty = true;
           }
         }
@@ -2483,9 +4035,159 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
   }
 
+  /**
+   * Captures a finished write job's worktree as one commit and records it. A swapped directory or a Git failure marks the
+   * artifact failed and fails the job: a write job that reports `completed` must always have a collected result.
+   */
+  private async captureWriteArtifact(
+    state: JobState, worktree: WorktreeInfo, extraSecrets: string[], warnings: string[],
+  ): Promise<{ worktree: WorktreeInfo; diff: string; error?: StructuredError }> {
+    const jobId = state.record.job_id;
+    const failed = (message: string) => ({
+      worktree: { ...worktree, artifact_status: "failed" as const },
+      diff: "",
+      error: {
+        code: "ARTIFACT_COLLECTION_FAILED", message, retryable: false, failure_scope: "job", safe_to_reroute: false,
+      } satisfies StructuredError,
+    });
+    // The directory may have been swapped (for example for a link to another repository) while the CLI ran: Git
+    // commands, and their config, must only ever run in the worktree that was registered for this job.
+    const mismatch = state.gitCommonDir ? await verifyWorktreeIdentity(worktree, state.gitCommonDir) : "the repository is unknown";
+    if (mismatch !== undefined) {
+      warnings.push(`Skipped collecting the worktree diff: ${mismatch}.`);
+      return failed(`The job's worktree result could not be collected: ${mismatch}.`);
+    }
+    let inspection: Awaited<ReturnType<typeof captureWorktreeArtifact>>;
+    try {
+      inspection = await captureWorktreeArtifact(worktree, {
+        gitCommonDir: state.gitCommonDir!, jobId, extraSecrets, locksDir: this.options.locksDir,
+      });
+    } catch (cause) {
+      const message = redactSecrets(failureMessage(cause), extraSecrets);
+      warnings.push(`Could not capture the worktree result: ${message}`);
+      return failed(`The job's worktree result could not be captured: ${message}`);
+    }
+    const redact = (text: string) => redactSecrets(text, extraSecrets);
+    // Redact before the values are persisted (and later truncated into handoffs) so no partial secret can survive a cut.
+    // A result this job just captured has never been integrated, whatever the reused worktree record said.
+    const captured: WorktreeInfo = {
+      ...continuationWorktree(worktree), dirty: inspection.dirty, diff_stat: redact(inspection.diff_stat),
+      changed_files: inspection.changed_files.map(redact),
+      ...(inspection.result_commit ? { result_commit: inspection.result_commit } : {}),
+      ...(inspection.artifact_digest ? { artifact_digest: inspection.artifact_digest } : {}),
+      artifact_status: "complete",
+      has_binary_files: inspection.has_binary_files ?? false,
+      untracked_files: (inspection.untracked_files ?? []).map(redact),
+    };
+    const diff = redact(inspection.diff);
+    try {
+      await this.store.saveDiff(jobId, diff);
+    } catch (cause) {
+      warnings.push(`Could not save the worktree diff: ${failureMessage(cause)}`);
+    }
+    return { worktree: captured, diff };
+  }
+
+  /** Paths a shared write job changed, from the workspace snapshots taken before and after it ran; best effort. */
+  private async sharedWriteChanges(state: JobState, effectiveCwd: string): Promise<string[]> {
+    const root = state.execution?.cwd.gitTopLevel;
+    if (!state.sharedWrite || !state.beforeSnapshot || !root) return [];
+    try {
+      const after = await snapshotWorkspace(effectiveCwd, root, state.execution?.cwd.relativeCwd ?? "", state.record.job_id);
+      return after ? workspaceDelta(state.beforeSnapshot, after).changed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Bounded, redacted artifacts of the upstream subtasks named in `inputs`, wrapped as untrusted data. */
+  private async buildUpstreamArtifacts(state: JobState, item: StoredPlanItem, extraSecrets: string[]): Promise<string | undefined> {
+    const edges = item.inputs ?? [];
+    if (edges.length === 0) return undefined;
+    const sections: string[] = [];
+    for (const edge of edges) {
+      const jobId = state.reviewedUpstream?.[edge.from]?.job_id;
+      const record = jobId ? await this.storedJob(jobId) : undefined;
+      let body: string | undefined;
+      if (record) {
+        try {
+          if (edge.part === "structured") {
+            const structured = record.result?.structured ?? await this.store.readStructured(record.job_id);
+            body = structured === undefined ? undefined : JSON.stringify(structured, null, 2);
+          } else {
+            const chunk = await this.store.readLogChunk(record.job_id, edge.part === "diff" ? "diff" : "summary", 0, MAX_UPSTREAM_ARTIFACT_BYTES);
+            body = chunk.text;
+          }
+        } catch {
+          body = undefined;
+        }
+      }
+      const text = body?.trim() ? body : `[No ${edge.part} artifact is available from ${edge.from}.]`;
+      sections.push(`## ${edge.from} (${edge.part})\n${neutralizeUpstreamTags(redactSecrets(text, extraSecrets))}`);
+    }
+    const budget = MAX_UPSTREAM_ARTIFACT_BYTES - Buffer.byteLength(UPSTREAM_OPEN_TAG + UPSTREAM_CLOSE_TAG);
+    return UPSTREAM_OPEN_TAG + fitHandoffSections(sections, budget) + UPSTREAM_CLOSE_TAG;
+  }
+
+  /**
+   * The anonymous evidence packet a blind judge decides on. Candidate names, models and job IDs are redacted from it;
+   * the label -> job map stays in memory until the judge exits.
+   */
+  private async buildJudgePacket(
+    state: JobState, execution: Execution, item: StoredPlanItem, extraSecrets: string[], warnings: string[], requirements?: string,
+  ): Promise<string> {
+    const planId = state.record.plan_id!;
+    const candidates: IntegrationCandidate[] = [];
+    for (const subtaskId of item.judge_candidates ?? []) {
+      const jobId = state.reviewedUpstream?.[subtaskId]?.job_id;
+      const record = jobId ? await this.storedJob(jobId) : undefined;
+      if (record?.status !== "completed" || !record.worktree?.result_commit) {
+        throw {
+          code: "DEPENDENCY_PENDING",
+          message: `Judge candidate ${JSON.stringify(subtaskId)} has no completed, captured result yet.`,
+          retryable: true, failure_scope: "job",
+          details: { unmet_dependencies: [{ subtask_id: subtaskId, reason: "has no captured result" }] },
+        } satisfies StructuredError;
+      }
+      candidates.push({
+        job_id: record.job_id, subtask_id: subtaskId, worktree: record.worktree, harness: record.harness, model: record.model,
+        ...(record.result?.scope_violations ? { scope_violations: record.result.scope_violations } : {}),
+        ...(record.verification ? { verification: record.verification } : {}),
+        ...(record.contract_kind === "patch_report" && record.result?.contract === "valid" ? { patch_report: record.result.structured } : {}),
+      });
+    }
+    const cwd = execution.cwd;
+    const commonDir = cwd.gitCommonDir;
+    if (!commonDir) throw failure("WORKTREE_ERROR", "A blind judge needs the candidates' Git repository.");
+    let checkResult: IntegrationCheckResult | undefined;
+    if (cwd.gitTopLevel) {
+      try {
+        checkResult = await checkIntegration({
+          candidates, gitCommonDir: commonDir, targetCwd: cwd.realCwd, gitTopLevel: cwd.gitTopLevel,
+          worktreesDir: this.options.worktreesDir, locksDir: this.options.locksDir, extraSecrets, signal: state.abort.signal,
+        });
+      } catch (cause) {
+        warnings.push(`Could not check the judge candidates against the target: ${redactSecrets(failureMessage(cause), extraSecrets)}`);
+      }
+    }
+    let bundle: Awaited<ReturnType<typeof buildBlindJudgeBundle>>;
+    try {
+      bundle = await buildBlindJudgeBundle({
+        planId, judgeDir: join(state.record.log_path, "judge"), candidates, checkResult, gitCommonDir: commonDir,
+        permutation: item.judge_permutation === 2 ? 2 : 1, extraSecrets, signal: state.abort.signal,
+      });
+    } catch (cause) {
+      if (state.stop) throw state.stop;
+      throw failure("WORKTREE_ERROR", `Could not build the blind judge bundle: ${redactSecrets(failureMessage(cause), extraSecrets)}`);
+    }
+    state.judgeLabelMap = { ...bundle.labelMap };
+    return [requirements, UPSTREAM_OPEN_TAG + neutralizeUpstreamTags(bundle.promptPacket) + UPSTREAM_CLOSE_TAG].filter(Boolean).join("\n\n");
+  }
+
   private async invoke(
     state: JobState, invocation: BuiltInvocation, parser: AdapterStreamParser, env: NodeJS.ProcessEnv,
     cwd: string, worktree: WorktreeInfo | undefined, defaults: DefaultsConfig, extraSecrets: string[], tail: StderrTail,
+    warnings: string[],
   ): Promise<{ parsed: ParsedAdapterResult; exitCode: number | null }> {
     const jobId = state.record.job_id;
     // The expanded command line (launcher, its prefix arguments and the CLI arguments) is final here, for every driver.
@@ -2507,8 +4209,24 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       state.spawnedAt = Date.now();
       const child = spawnDetached(invocation.command, invocation.args, { cwd, env });
       state.child = child;
+      if (!state.stop) state.livePhase = "executing";
       const outputMode = invocation.outputMode ?? "buffered";
       state.deadline?.markSpawned({ pgid: child.pid, outputMode, progressCounterAvailable: typeof parser.progressEvents === "function" });
+      const visibility = outputMode === "streaming" && typeof parser.drainActionEvents === "function" ? "streaming" : "unavailable";
+      const stallMode = defaults.stuck_detection;
+      const detector = visibility === "streaming" && stallMode !== "off" ? new SemanticStuckDetector({ extraSecrets }) : undefined;
+      const reportedStalls = new Set<string>();
+      const feedDetector = () => {
+        if (!detector) return;
+        try {
+          let signal: StuckSignalResult | undefined;
+          for (const event of parser.drainActionEvents?.() ?? []) signal = detector.recordAction(event) ?? signal;
+          for (const turn of parser.drainAssistantTurns?.() ?? []) signal = detector.recordAssistantTurn(turn) ?? signal;
+          if (signal) this.handleStall(state, signal, stallMode, reportedStalls, warnings);
+        } catch (cause) {
+          logger.warn("The stall detector failed; stall detection is off for this job.", { jobId, error: asStructuredError(cause, extraSecrets) });
+        }
+      };
       let spawnError: Error | undefined;
       let stdinError: Error | undefined;
       let oversizedLinesDropped = 0;
@@ -2521,6 +4239,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           try {
             parser.pushLine(line.toString("utf8").replace(/\r$/, ""));
             state.deadline?.noteProgressCounter(parser.progressEvents?.() ?? 0);
+            feedDetector();
           } catch (cause) {
             parseError = cause;
           }
@@ -2550,6 +4269,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         child.on("error", (cause) => { spawnError = cause; });
         child.once("exit", (exitCode, signal) => {
           exited = { exitCode, signal };
+          if (!isTerminal(state.record)) state.livePhase = "finalizing";
           // The CLI is done: whatever the output streams still drain must never turn a finished job into a timeout.
           state.deadline?.freeze();
           // Allow inherited stdio pipes a brief drain window, then reap lingering grandchildren.
@@ -2601,7 +4321,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         throw cause;
       };
       this.update(state, {
-        pid: child.pid, pgid: child.pid, effective_cwd: cwd, worktree,
+        pid: child.pid, pgid: child.pid, effective_cwd: cwd, worktree: state.readerWorktree === worktree ? undefined : worktree,
+        semantic_visibility: visibility,
         ...(state.record.timeout ? {
           timeout: { ...state.record.timeout, output_mode: outputMode, idle_sec: state.deadline?.idleSec() ?? 0 },
         } : {}),
@@ -2631,7 +4352,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         });
         // The process-wide secret registry is bounded (oldest values are evicted under load), so this job's own secrets
         // are applied once more to everything an adapter produced.
-        const parsed = redactParsedResult(finished, extraSecrets);
+        const parsed = redactParsedResult(finished, extraSecrets, state.record.contract_kind !== undefined);
         return {
           exitCode: exit.value.exitCode,
           parsed: droppedTrailingOutput
@@ -2651,6 +4372,36 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   /**
+   * Reports a detected stall once per pattern and count. In `terminate` mode a high-confidence loop stops the job through
+   * the timeout path, so it keeps its checkpoint and gets a same-model `error.resume`.
+   */
+  private handleStall(
+    state: JobState, signal: StuckSignalResult, mode: DefaultsConfig["stuck_detection"], reported: Set<string>, warnings: string[],
+  ): void {
+    const key = `${signal.pattern}:${signal.count}`;
+    if (reported.has(key) || state.stop || isTerminal(state.record) || state.finishing) return;
+    reported.add(key);
+    const terminate = mode === "terminate" && signal.highConfidence;
+    const stall: StallSignal = {
+      pattern: signal.pattern, count: signal.count, action: terminate ? "terminate" : "warn",
+      detected_at: signal.detectedAt, summary: signal.summary, high_confidence: signal.highConfidence,
+    };
+    warnings.push(`Stall detected (${signal.pattern}): ${signal.summary}${terminate ? " The job was stopped." : ""}`);
+    this.update(state, { stall_signal: stall, warnings: [...warnings] });
+    state.metaWrite = (state.metaWrite ?? Promise.resolve())
+      .then(() => this.store.persistJobMeta(state.record))
+      .catch((cause: unknown) => logger.warn("Could not persist job metadata after a stall.", { error: asStructuredError(cause, []) }));
+    const { plan_id: planId, subtask_id: subtaskId, job_id: jobId } = state.record;
+    if (planId !== undefined && subtaskId !== undefined) {
+      void this.trackNode(planId, subtaskId, (node) =>
+        node.latest_job_id === jobId ? { ...node, blocked_reason: `Stall detected: ${signal.summary}` } : undefined);
+    }
+    if (!terminate) return;
+    this.markStopped(state, loopFailure(signal));
+    this.stopChild(state);
+  }
+
+  /**
    * The job's directory was validated when the job was accepted; the job may have waited in the queue since, so a symbolic
    * link swapped in meanwhile could point it somewhere else. Right before the CLI starts, the canonical path must still be
    * the validated one and still inside the allowed roots.
@@ -2661,11 +4412,28 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const roots = this.options.allowedCwdRoots ?? allowedRootsFromEnv(execution.env);
     await revalidateCwd(execution.cwd.realCwd, roots);
     if (!worktree) return;
+    if (worktree === state.readerWorktree && this.poisonedWorktrees.has(worktree.path)) {
+      throw failure("WORKTREE_ERROR", "The upstream worktree became unsafe: a process tree that used it could not be terminated.");
+    }
     // A worktree lives in the orchestrator's own storage, outside the allowed roots: it must stay the same canonical
     // directory inside the worktree that was created for this job.
     await revalidateCwd(effectiveCwd);
     if (!isInsidePath(worktree.path, effectiveCwd)) {
       throw failure("INVALID_CWD", "The working directory is no longer inside the job's worktree.");
+    }
+    if (worktree === state.readerWorktree) {
+      const commonDir = execution.cwd.gitCommonDir;
+      const mismatch = commonDir ? await verifyWorktreeIdentity(worktree, commonDir) : "the repository is unknown";
+      if (mismatch !== undefined) throw failure("WORKTREE_ERROR", `The upstream worktree cannot be inspected: ${mismatch}.`);
+      const git = (args: string[]) => gitText(worktree.path, args, GIT_PROBE_BUFFER_BYTES, state.record.job_id);
+      const [head, status] = await Promise.all([
+        git(["rev-parse", "--verify", "HEAD"]),
+        git(["status", "--porcelain=v1", "-uall", "-z", IGNORE_SUBMODULES]),
+      ]).catch(() => { throw failure("WORKTREE_ERROR", "Could not verify the upstream worktree revision and cleanliness."); });
+      if (worktree.result_commit !== undefined && head.trim() !== worktree.result_commit) {
+        throw failure("WORKTREE_ERROR", "The upstream worktree HEAD no longer matches the captured result commit.");
+      }
+      if (status) throw failure("WORKTREE_ERROR", "The upstream worktree contains uncommitted changes.");
     }
   }
 
@@ -2695,7 +4463,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
 
   private async describeFailure(state: JobState, job: JobRecord, error: StructuredError): Promise<StructuredError> {
     const scope = error.failure_scope ?? defaultFailureScope(error.code);
-    const safe = await this.isSafeToReroute(state, job, error);
+    // A result that could not be collected may still be sitting in the checkout: another model must not redo it blindly.
+    const safe = error.safe_to_reroute !== false && error.code !== "ARTIFACT_COLLECTION_FAILED" && await this.isSafeToReroute(state, job, error);
     return { ...error, raw_error: error.raw_error || error.stderr_tail?.trim() || error.message,
       failure_scope: scope, safe_to_reroute: safe };
   }
@@ -2703,30 +4472,52 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private async finalize(state: JobState, patch: Partial<JobRecord>): Promise<void> {
     state.finishing = true;
     state.deadline?.freeze();
-    await state.metaWrite;
     const terminal: JobRecord = {
       ...state.record, ...patch, finished_at: new Date().toISOString(), version: state.record.version + 1,
     };
-    if (terminal.error && ["failed", "timed_out"].includes(terminal.status)) {
-      terminal.error = await this.describeFailure(state, terminal, terminal.error);
-    }
     try {
+      await state.metaWrite;
+      if (terminal.error && ["failed", "timed_out"].includes(terminal.status)) {
+        terminal.error = await this.describeFailure(state, terminal, terminal.error);
+        const error = terminal.error;
+        // A retryable failure after real work can continue from this job's checkpoint instead of starting over.
+        if (error.has_partial_progress && error.retryable && error.code !== "TIMEOUT" && error.safe_to_reroute !== false &&
+            !state.terminationError) {
+          terminal.error = { ...error, details: { ...error.details, partial_checkpoint_job_id: terminal.job_id } };
+        }
+      }
+      if (state.judgeLabelMap && !state.terminationError) {
+        await writePrivateJson(await this.privatePlanDirectory(".judge-maps"),
+          terminal.job_id, state.judgeLabelMap, MAX_JUDGE_MAP_BYTES);
+      }
       await this.store.persistJobMeta(terminal);
     } catch (cause) {
       const error = asStructuredError(cause, []);
-      logger.error("Could not persist final job metadata.", { jobId: terminal.job_id, error });
+      logger.error("Could not finalize job metadata.", { jobId: terminal.job_id, error });
       if (terminal.status === "completed") {
         terminal.status = "failed";
-        terminal.error = await this.describeFailure(state, terminal, error);
+        terminal.error = { ...error, failure_scope: "job", safe_to_reroute: false };
       }
+      await this.store.persistJobMeta(terminal).catch(() => undefined);
+    } finally {
+      this.settleTerminal(state, terminal);
     }
-    this.recordOutcome(terminal);
+  }
+
+  private settleTerminal(state: JobState, terminal: JobRecord): void {
+    const execution = state.execution;
     state.record = terminal;
     state.changeSeq = ++this.seq;
     state.terminalSeq = state.changeSeq;
+    state.livePhase = undefined;
+    state.liveParser = undefined;
+    state.liveCtx = undefined;
+    state.liveActivityCache = undefined;
     state.child = undefined;
     state.execution = undefined;
+    if (execution !== undefined) this.ledger.release(execution.sessionKey, terminal.harness);
     state.deadline = undefined;
+    state.workingTree = undefined;
     const usedWorktree = terminal.worktree ?? state.reservedWorktree;
     if (state.terminationError && usedWorktree && !state.worktreeRemoved) this.poisonedWorktrees.add(usedWorktree.path);
     if (state.sharedWrite) {
@@ -2739,10 +4530,22 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       state.reservedWorktree = undefined;
     }
     this.releaseOwnWorktree(state);
-    state.resolveDone();
-    this.pruneTerminalJobs();
-    this.notify();
-    this.pump();
+    if (state.readerWorktree) {
+      this.removeReader(state.readerWorktree.path, terminal.job_id);
+      if (state.terminationError) this.poisonedWorktrees.add(state.readerWorktree.path);
+    }
+    try {
+      this.recordOutcome(terminal);
+      const written = this.recordNodeFinished(terminal);
+      const remembered = execution && terminal.plan_id && terminal.error?.safe_to_reroute === true
+        ? this.rememberRerouteRequest(execution) : undefined;
+      this.scheduleAutoAdvance(terminal, written, remembered);
+      this.pruneTerminalJobs();
+    } finally {
+      state.resolveDone();
+      this.notify();
+      this.pump();
+    }
   }
 
   private pruneTerminalJobs(): void {
@@ -2795,12 +4598,25 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const plan = planId === undefined ? undefined : this.plans.get(planId);
     if (plan?.expires_at === undefined) return; // A plan without an expiry never needs one.
     const extendedUntil = Date.now() + PLAN_KEEPALIVE_MS;
-    if (Date.parse(plan.expires_at) < extendedUntil) plan.expires_at = new Date(extendedUntil).toISOString();
+    const previous = Date.parse(plan.expires_at);
+    if (previous >= extendedUntil) return;
+    const expiresAt = new Date(extendedUntil).toISOString();
+    plan.expires_at = expiresAt;
+    // The ledger copy follows in coarse steps, so a restart does not prune a plan whose jobs are still running.
+    const persisted = this.persistedExpiry.get(planId!) ?? previous;
+    if (extendedUntil - persisted > PLAN_LEDGER_EXTEND_STEP_MS) {
+      this.persistedExpiry.delete(planId!);
+      this.persistedExpiry.set(planId!, extendedUntil);
+      if (this.persistedExpiry.size > PLAN_CACHE_SIZE) this.persistedExpiry.delete(this.persistedExpiry.keys().next().value!);
+      void this.trackLedger(planId!, () => this.planLedger.updatePlan(planId!, (stored) => {
+        if (stored.expires_at === undefined || Date.parse(stored.expires_at) < extendedUntil) stored.expires_at = expiresAt;
+      }, this.envSecrets()));
+    }
   }
 
   /** Holds a worktree this job creates, before Git makes it visible; refuses a path someone else already holds. */
   private reserveOwnWorktree(state: JobState, path: string): void {
-    if (this.activeWorktrees.has(path)) throw new Error("Worktree target is already reserved by another job.");
+    if (this.activeWorktrees.has(path) || this.deletingWorktrees.has(path)) throw new Error("Worktree target is already reserved by another job.");
     this.activeWorktrees.add(path);
     state.ownedWorktreePath = path;
   }
@@ -2813,22 +4629,30 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
 
   private async cleanupWorktree(state: JobState, worktree: WorktreeInfo, gitCommonDir: string, force?: boolean): Promise<void> {
     const inUse = this.activeWorktrees.has(worktree.path) ? "an active continuation job"
-      : this.hasSharedWriteInside(worktree.path) ? "an active shared write job" : undefined;
+      : this.deletingWorktrees.has(worktree.path) ? "another worktree cleanup"
+      : this.hasSharedWriteInside(worktree.path) ? "an active shared write job"
+      : this.hasReaders(worktree.path) ? "an active readonly job that inspects it (cwd_from)" : undefined;
     if (inUse) {
       this.update(state, { warnings: [...state.record.warnings, `Worktree is currently in use by ${inUse}.`] });
       await this.store.persistJobMeta(state.record);
       return;
     }
     // Reserve synchronously (no await since the check above) so a continuation cannot claim a checkout being deleted.
-    this.activeWorktrees.add(worktree.path);
+    this.deletingWorktrees.add(worktree.path);
     let result: Awaited<ReturnType<typeof removeWorktree>>;
     try {
-      result = await removeWorktree(worktree, {
-        gitCommonDir, force, locksDir: this.options.locksDir, worktreesDir: this.options.worktreesDir,
-      });
+      // A captured result that was never integrated is real work: only an explicit force discards it.
+      result = worktree.result_commit !== undefined && worktree.integrated !== true && !force
+        ? { removed: false, reason: "Worktree holds captured tracked or untracked changes (result commit " +
+          `${worktree.result_commit.slice(0, 12)}) that were not integrated; pass force_cleanup to discard them.` }
+        : await removeWorktree(worktree, {
+          gitCommonDir, force, locksDir: this.options.locksDir, worktreesDir: this.options.worktreesDir,
+          // Only this job's integrated commit may go: a continuation may have captured newer work in the same checkout.
+          ...(worktree.integrated === true ? { allowCapturedCommit: true, integratedCommit: worktree.result_commit } : {}),
+        });
       if (result.removed) this.markWorktreeRemoved(worktree.path);
     } finally {
-      this.activeWorktrees.delete(worktree.path);
+      this.deletingWorktrees.delete(worktree.path);
     }
     state.worktreeRemoved = result.removed;
     const warning = result.removed ? "Worktree removed." : `Worktree cleanup refused or failed: ${result.reason}`;

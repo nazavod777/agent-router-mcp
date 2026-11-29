@@ -1,6 +1,12 @@
+import { createHash } from "node:crypto";
 import { createSecretRedactor, redactSecrets } from "../logging.js";
-import type { JobProgressSummary, ProgressCheckpoint, ProgressToolStep } from "../types.js";
+import type { JobProgressSummary, LiveProgressStats, ProgressCheckpoint, ProgressToolStep } from "../types.js";
 import { truncateUtf8 } from "./output.js";
+
+/** Fixed-size identity of a raw tool name for ID-less completion matching, independent of display sanitization or prefix length. */
+function toolIdentity(tool: string): string {
+  return createHash("sha256").update(tool).digest("hex");
+}
 
 /** Most recent assistant text kept for a checkpoint (UTF-8 bytes). */
 export const MAX_PARTIAL_TEXT_BYTES = 8 * 1024;
@@ -8,6 +14,8 @@ export const MAX_PARTIAL_TEXT_BYTES = 8 * 1024;
 export const MAX_TOOL_STEPS = 40;
 /** One tool target (a path, a pattern or a short command) is clipped to this many UTF-8 bytes. */
 export const MAX_TARGET_BYTES = 180;
+/** A tool target shown in live status is clipped tighter than a checkpoint target. */
+export const MAX_LIVE_TARGET_BYTES = 120;
 /** Bounded diff excerpt stored in a checkpoint (UTF-8 bytes). */
 export const MAX_DIFF_EXCERPT_BYTES = 4 * 1024;
 const MAX_TOOL_NAME_BYTES = 64;
@@ -49,8 +57,9 @@ function clipTail(text: string, maxBytes: number): { text: string; clipped: bool
   return { text: clipped, clipped: true };
 }
 
+/** Collapses mixed runs of whitespace and ASCII/C1 control characters (newlines, ESC, DEL, U+009B) into single spaces. */
 function singleLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
+  return text.replace(/[\x00-\x1f\x7f-\x9f\s]+/g, " ").trim();
 }
 
 /** Clips a short single-line target; secrets must already be redacted, because a cut can split one. */
@@ -71,10 +80,16 @@ export class ProgressTracker {
   private current = "";
   private truncated = false;
   private turns = 0;
+  private toolCalls = 0;
   private progressEvents = 0;
   private sessionId?: string;
   private readonly steps: ProgressToolStep[] = [];
   private readonly byCorrelation = new Map<string, ProgressToolStep>();
+  /**
+   * Bounded raw tool name per step, used only to match an ID-less completion. The displayed name is redacted and has
+   * its controls collapsed, so it can differ from the name the CLI repeats at the end. Never exposed or persisted.
+   */
+  private readonly toolIds = new WeakMap<ProgressToolStep, string>();
 
   constructor(extraSecrets: string[] = []) {
     this.redact = createSecretRedactor(extraSecrets);
@@ -123,11 +138,13 @@ export class ProgressTracker {
   /** `variant` is the short numeric-argument signature of the call (see `safeToolVariant`); it never leaves memory. */
   recordToolStart(tool: string, target?: string, correlationId?: string, variant?: string): void {
     this.progressEvents += 1;
+    this.toolCalls += 1;
     const step: ProgressToolStep = { tool: clipTarget(this.redact(tool), MAX_TOOL_NAME_BYTES) ?? "tool", status: "started" };
     const clippedTarget = clipTarget(target === undefined ? undefined : this.redact(target));
     if (clippedTarget) step.target = clippedTarget;
     const clippedVariant = clipTarget(variant === undefined ? undefined : this.redact(variant), MAX_VARIANT_BYTES);
     if (clippedVariant) step.variant = clippedVariant;
+    this.toolIds.set(step, toolIdentity(tool));
     this.steps.push(step);
     if (correlationId) {
       this.byCorrelation.set(correlationId, step);
@@ -150,16 +167,18 @@ export class ProgressTracker {
     return this.byCorrelation.has(correlationId);
   }
 
-  /** Finishes a step by correlation id, or else the latest unfinished step of that tool name. */
+  /** Finishes a step by correlation id, or else the latest unfinished step of that exact raw tool name. */
   recordToolEnd(correlationIdOrTool: string, ok?: boolean): void {
     this.progressEvents += 1;
     let step = this.byCorrelation.get(correlationIdOrTool);
     if (step) {
       this.byCorrelation.delete(correlationIdOrTool);
     } else {
+      const targetKey = toolIdentity(correlationIdOrTool);
       for (let index = this.steps.length - 1; index >= 0; index--) {
-        if (this.steps[index].tool === correlationIdOrTool && this.steps[index].status === "started") {
-          step = this.steps[index];
+        const candidate = this.steps[index];
+        if (candidate.status === "started" && this.toolIds.get(candidate) === targetKey) {
+          step = candidate;
           break;
         }
       }
@@ -171,6 +190,19 @@ export class ProgressTracker {
   setSessionId(id: string | undefined): void {
     const clipped = id ? truncateUtf8(this.redact(id.trim()), MAX_SESSION_ID_BYTES).text : "";
     if (clipped) this.sessionId = clipped;
+  }
+
+  /**
+   * O(1) live counters for status reads. Deliberately does not call `snapshot()` and never touches the assistant text,
+   * the session id or the in-memory-only step fields (`variant`, `followedByText`). `last_tool` is NOT yet sanitized.
+   */
+  liveStats(): LiveProgressStats {
+    const latest = this.steps.at(-1);
+    return {
+      turns: this.turns,
+      tool_calls: this.toolCalls,
+      ...(latest ? { last_tool: { tool: latest.tool, ...(latest.target ? { target: latest.target } : {}), status: latest.status } } : {}),
+    };
   }
 
   snapshot(): ProgressCheckpoint {
@@ -232,6 +264,23 @@ export function summarizeCheckpoint(checkpoint: ProgressCheckpoint, checkpointSa
 }
 
 /**
+ * Makes one tool step safe to show or persist: redact (including `extraSecrets`), neutralize wrapper tags, make paths
+ * below `cwd` relative, then clip. Redaction runs before the clip so a cut can never leave part of a secret behind.
+ * Only `tool`, `target` and `status` survive; the in-memory-only `variant` and `followedByText` are dropped.
+ */
+export function sanitizeProgressStep(
+  step: ProgressToolStep, extraSecrets: string[], cwd?: string, maxTargetBytes = MAX_TARGET_BYTES,
+): ProgressToolStep {
+  const redact = (text: string) => neutralizeTags(redactSecrets(text, extraSecrets));
+  const target = step.target === undefined ? undefined : clipTarget(relativize(redact(step.target), cwd), maxTargetBytes);
+  return {
+    tool: clipTarget(redact(step.tool), MAX_TOOL_NAME_BYTES) ?? "tool",
+    ...(target ? { target } : {}),
+    status: step.status,
+  };
+}
+
+/**
  * Makes a checkpoint safe to persist and to hand to another model. Every string is redacted BEFORE it is clipped, so a
  * cut can never leave a recognizable secret prefix; paths become relative to `cwd`; wrapper tags are neutralized.
  */
@@ -240,14 +289,7 @@ export function sanitizeCheckpoint(
 ): { checkpoint: ProgressCheckpoint; progress: JobProgressSummary } {
   const redact = (text: string) => neutralizeTags(redactSecrets(text, extraSecrets));
   const clean = (text: string) => relativize(redact(text), cwd);
-  const trail = checkpoint.tool_trail.slice(-MAX_TOOL_STEPS).map((step): ProgressToolStep => {
-    const target = step.target === undefined ? undefined : clipTarget(clean(step.target));
-    return {
-      tool: clipTarget(redact(step.tool), MAX_TOOL_NAME_BYTES) ?? "tool",
-      ...(target ? { target } : {}),
-      status: step.status,
-    };
-  });
+  const trail = checkpoint.tool_trail.slice(-MAX_TOOL_STEPS).map((step) => sanitizeProgressStep(step, extraSecrets, cwd));
   const files = [...new Set((checkpoint.changed_files ?? []).map((file) => clipTarget(clean(file), MAX_CHANGED_FILE_BYTES) ?? ""))]
     .filter(Boolean).slice(0, MAX_CHANGED_FILES);
   const text = checkpoint.partial_text === undefined ? undefined : clipTail(redact(checkpoint.partial_text), MAX_PARTIAL_TEXT_BYTES);

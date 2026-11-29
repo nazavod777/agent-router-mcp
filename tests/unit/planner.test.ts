@@ -1,7 +1,10 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ConfigManager, type ConfigSnapshot } from "../../src/config/resolver.js";
-import { PlanPreviewError, buildPlanPreview, delegationAvailability, suggestRuntimeAlternatives, type PlanSubtaskInput } from "../../src/planner/preview.js";
+import {
+  MAX_AUTO_ADVANCE_SUBTASKS, MAX_CANDIDATES, PlanPreviewError, buildPlanPreview, delegationAvailability, findScopeViolations, matchesScope,
+  normalizeScopePattern, scopesOverlap, suggestRuntimeAlternatives, validateScopePatterns, type PlanPreviewResult, type PlanSubtaskInput,
+} from "../../src/planner/preview.js";
 import { ROLES, inferVendorFamily, keywordsForRole } from "../../src/roles/registry.js";
 import type { DriverKind, HarnessHealth } from "../../src/types.js";
 
@@ -290,13 +293,13 @@ describe("buildPlanPreview", () => {
     expect(Object.keys(config.presets).sort()).toEqual([...BUILTIN_PRESET_IDS].sort());
   });
 
-  it.each(BUILTIN_PRESET_IDS)("routes all 23 canonical roles with the %s preset from the original catalog", (preset) => {
+  it.each(BUILTIN_PRESET_IDS)("routes all 25 canonical roles with the %s preset from the original catalog", (preset) => {
     const presetConfig = config.presets[preset];
     expect(presetConfig, `catalog preset ${preset}`).toBeDefined();
     const subtasks = Object.keys(ROLES).map((role) => ({ id: role, title: role, task_type: role }));
     const result = buildPlanPreview({ config, subtasks, preset });
-    expect(result.items).toHaveLength(23);
-    expect(result.items.filter((item) => item.mode === "readonly")).toHaveLength(13);
+    expect(result.items).toHaveLength(25);
+    expect(result.items.filter((item) => item.mode === "readonly")).toHaveLength(15);
     expect(result.items.filter((item) => item.mode === "write")).toHaveLength(10);
     for (const item of result.items) {
       const selected = presetConfig.roles[item.task_type];
@@ -1110,5 +1113,514 @@ describe("Fix Wave 2 planner contracts", () => {
     expect(failover()).toEqual(["a-mystery", "b-anthropic", "z-openai"]);
     expect(failover(["anthropic"])).toEqual(["z-openai", "a-mystery", "b-anthropic"]);
     expect(failover(["openai"])).toEqual(["b-anthropic", "a-mystery", "z-openai"]);
+  });
+});
+
+describe("plan DAG", () => {
+  const config = loadConfig();
+  const task = (id: string, fields: Partial<PlanSubtaskInput> = {}): PlanSubtaskInput =>
+    ({ id, title: id, task_type: "review", ...fields });
+  const errorOf = (run: () => unknown): PlanPreviewError => {
+    try {
+      run();
+    } catch (error) {
+      expect(error).toBeInstanceOf(PlanPreviewError);
+      return error as PlanPreviewError;
+    }
+    throw new Error("expected buildPlanPreview to throw");
+  };
+
+  it("orders a diamond into waves, keeps the input order inside a wave, and adds a Wave column", () => {
+    const plan = buildPlanPreview({ config, subtasks: [
+      task("d", { depends_on: ["b", "c"] }), task("b", { depends_on: ["a"] }), task("a"), task("c", { depends_on: ["a"] }),
+    ] });
+    expect(plan.waves).toEqual([["a"], ["b", "c"], ["d"]]);
+    expect(plan.items.map((item) => [item.id, item.wave, item.depends_on])).toEqual([
+      ["d", 3, ["b", "c"]], ["b", 2, ["a"]], ["a", 1, undefined], ["c", 2, ["a"]],
+    ]);
+    const lines = plan.markdown_table.split("\n");
+    expect(lines[0]).toBe("| # | Wave | Subtask | Harness / Model | Effort | Mode | Isolation | Tier / Cost | Sandbox | Pros & Risks |");
+    expect(lines[1]).toBe("|---|------|-----------|------------------|--------|-------|----------|------------|-----------|---------------|");
+    expect(lines[2]).toMatch(/^\| 1 \| 3 \| d \|/);
+    expect(lines.slice(2).every((line) => line.replace(/\\\|/g, "").split("|").length - 1 === 11)).toBe(true);
+    const russian = buildPlanPreview({ config, locale: "ru", subtasks: [task("a"), task("b", { depends_on: ["a"] })] });
+    expect(russian.markdown_table.split("\n")[0])
+      .toBe("| # | Волна | Подзадача | Харнесс / Модель | Effort | Режим | Изоляция | Тир / Цена | Песочница | Плюсы и риски |");
+  });
+
+  it("keeps the 9-column table and a single wave for a plan without dependencies", () => {
+    const plan = buildPlanPreview({ config, subtasks: [task("a"), task("b")] });
+    expect(plan.waves).toEqual([["a", "b"]]);
+    expect(plan.items.map((item) => item.wave)).toEqual([1, 1]);
+    expect(plan.items[0]).not.toHaveProperty("depends_on");
+    expect(plan.markdown_table.split("\n")[0]).toBe("| # | Subtask | Harness / Model | Effort | Mode | Isolation | Tier / Cost | Sandbox | Pros & Risks |");
+  });
+
+  it.each([
+    ["two nodes", [task("a", { depends_on: ["b"] }), task("b", { depends_on: ["a"] })], ["a", "b"], /a -> b -> a/],
+    ["three nodes with a dependent outside the cycle", [
+      task("tail", { depends_on: ["x"] }), task("x", { depends_on: ["z"] }), task("y", { depends_on: ["x"] }), task("z", { depends_on: ["y"] }),
+    ], ["x", "z", "y"], /x -> z -> y -> x/],
+    ["edges that come only from inputs and cwd_from", [
+      task("a", { inputs: [{ from: "b", part: "summary" }] }), task("b", { cwd_from: "a" }),
+    ], ["a", "b"], /a -> b -> a/],
+  ])("rejects a dependency cycle of %s and names exactly the cycle", (_name, subtasks, cycle, message) => {
+    const error = errorOf(() => buildPlanPreview({ config, subtasks }));
+    expect(error.structured.code).toBe("PLAN_REQUIRED");
+    expect(error.message).toMatch(/^Dependency cycle detected in plan subtasks: /);
+    expect(error.message).toMatch(message);
+    expect(error.structured.details).toEqual({ cycle });
+  });
+
+  it("rejects self-references and unknown subtask ids in every reference field", () => {
+    for (const fields of [{ depends_on: ["a"] }, { inputs: [{ from: "a", part: "diff" as const }] }, { cwd_from: "a" }]) {
+      expectPlanError(() => buildPlanPreview({ config, subtasks: [task("a", fields)] }), "PLAN_REQUIRED", /cannot depend on itself/);
+    }
+    const error = errorOf(() => buildPlanPreview({ config, subtasks: [task("a"), task("b", { depends_on: ["a", "zzz"] })] }));
+    expect(error.message).toBe('Subtask "b": depends_on references unknown subtask id "zzz".');
+    expect(error.structured.details).toMatchObject({ subtask_id: "b", field: "depends_on", reference: "zzz" });
+    expectPlanError(() => buildPlanPreview({ config, subtasks: [task("a", { inputs: [{ from: "ghost", part: "summary" }] })] }),
+      "PLAN_REQUIRED", /inputs\.from references unknown subtask id "ghost"/);
+    // A shard that depends on its own base would wait for itself.
+    expectPlanError(() => buildPlanPreview({ config, subtasks: [task("r", { shards: 2, depends_on: ["r#2"] })] }),
+      "PLAN_REQUIRED", /cannot depend on itself/);
+  });
+
+  it("expands a dependency on a sharded subtask to all of its shards and copies upstream edges onto every shard", () => {
+    const plan = buildPlanPreview({ config, subtasks: [
+      task("setup"), task("impl", { task_type: "implementation", shards: 3, depends_on: ["setup"] }),
+      task("check", { depends_on: ["impl"], inputs: [{ from: "impl", part: "diff" }] }),
+    ] });
+    expect(plan.waves).toEqual([["setup"], ["impl#1", "impl#2", "impl#3"], ["check"]]);
+    expect(plan.items.find((item) => item.id === "impl#2")?.depends_on).toEqual(["setup"]);
+    const check = plan.items.find((item) => item.id === "check")!;
+    expect(check.depends_on).toEqual(["impl#1", "impl#2", "impl#3"]);
+    expect(check.inputs).toEqual(["impl#1", "impl#2", "impl#3"].map((from) => ({ from, part: "diff" })));
+  });
+
+  it("requires cwd_from to name one checkout and folds inputs and cwd_from into the dependencies", () => {
+    const shards = task("impl", { task_type: "implementation", shards: 2 });
+    const error = errorOf(() => buildPlanPreview({ config, subtasks: [shards, task("verify", { cwd_from: "impl" })] }));
+    expect(error.message).toMatch(/cwd_from "impl" expands to several subtasks \(impl#1, impl#2\); name exactly one of them/);
+    expect(error.structured.details).toMatchObject({ candidates: ["impl#1", "impl#2"] });
+
+    const plan = buildPlanPreview({ config, subtasks: [shards, task("verify", { cwd_from: "impl#2", inputs: [{ from: "impl#1", part: "summary" }] })] });
+    expect(plan.items.find((item) => item.id === "verify")).toMatchObject({
+      wave: 2, cwd_from: "impl#2", inputs: [{ from: "impl#1", part: "summary" }], depends_on: ["impl#1", "impl#2"],
+    });
+  });
+
+  it("does not treat sequential writes as parallel, but flags writes that share a wave", () => {
+    const sequential = buildPlanPreview({ config, subtasks: [
+      task("first", { task_type: "implementation" }), task("second", { task_type: "implementation", depends_on: ["first"] }),
+    ] });
+    expect(sequential.parallel_write_detected).toBe(false);
+    expect(sequential.items.map((item) => [item.mode, item.isolation, item.recommended_isolation])).toEqual([
+      ["write", "shared", "shared"], ["write", "shared", "shared"],
+    ]);
+    expect(sequential.warnings.join("\n")).not.toMatch(/parallel shared write|write in parallel/);
+
+    const mixed = buildPlanPreview({ config, subtasks: [
+      task("a", { task_type: "implementation", isolation: "shared" }), task("b", { task_type: "implementation", isolation: "shared" }),
+      task("c", { task_type: "implementation", isolation: "shared", depends_on: ["a", "b"] }),
+    ] });
+    expect(mixed.parallel_write_detected).toBe(true);
+    expect(mixed.items.map((item) => item.recommended_isolation)).toEqual(["worktree", "worktree", "shared"]);
+    expect(mixed.items[2].warnings.join("\n")).not.toContain("parallel shared write");
+    expect(mixed.warnings).toContain("Subtasks #1, #2 write in parallel in shared mode — this is prohibited, use isolation: \"worktree\".");
+  });
+
+  it.each([
+    ["en", /^scope_overlap \(a\/b\): parallel write subtasks in wave 1 declare overlapping scopes/],
+    ["ru", /^scope_overlap \(a\/b\): параллельные пишущие подзадачи волны 1 объявили пересекающиеся scope/],
+  ] as const)("flags overlapping scopes of same-wave writers (%s) and stays quiet for disjoint or sequential ones", (locale, warning) => {
+    const writers = (first: string[], second: string[], dependsOn?: string[]) => buildPlanPreview({ config, locale, subtasks: [
+      task("a", { task_type: "implementation", scope: first }),
+      task("b", { task_type: "implementation", scope: second, ...(dependsOn ? { depends_on: dependsOn } : {}) }),
+      task("c", { task_type: "implementation" }),
+    ] }).warnings.filter((entry) => entry.startsWith("scope_overlap"));
+    expect(writers(["src/planner/**"], ["./src/planner/preview.ts"])).toEqual([expect.stringMatching(warning)]);
+    expect(writers(["src/planner"], ["tests/unit", "docs/*.md"])).toEqual([]);
+    expect(writers(["src/planner/**"], ["src/planner/preview.ts"], ["a"])).toEqual([]);
+  });
+
+  it("flags writers in different waves that no dependency path orders, across waves", () => {
+    // writer_b waits for reader only, so it may start while the slow writer_a (wave 1) is still running.
+    const plan = buildPlanPreview({ config, subtasks: [
+      task("writer_a", { task_type: "implementation", scope: ["src/net/**"] }),
+      task("reader"),
+      task("writer_b", { task_type: "implementation", scope: ["src/net/retry.ts"], depends_on: ["reader"] }),
+    ] });
+    expect(plan.waves).toEqual([["writer_a", "reader"], ["writer_b"]]);
+    expect(plan.parallel_write_detected).toBe(true);
+    const writers = plan.items.filter((item) => item.mode === "write");
+    expect(writers.map((item) => [item.id, item.isolation, item.recommended_isolation])).toEqual([
+      ["writer_a", "worktree", "worktree"], ["writer_b", "worktree", "worktree"],
+    ]);
+    expect(plan.warnings.filter((entry) => entry.startsWith("scope_overlap"))).toEqual([
+      "scope_overlap (writer_a/writer_b): parallel write subtasks in waves 1 and 2 declare overlapping scopes, so their edits may conflict; " +
+        "split the scopes or add depends_on to run them one after another.",
+    ]);
+    const russian = buildPlanPreview({ config, locale: "ru", subtasks: [
+      task("writer_a", { task_type: "implementation", scope: ["src"] }), task("reader"),
+      task("writer_b", { task_type: "implementation", scope: ["src"], depends_on: ["reader"] }),
+    ] });
+    expect(russian.warnings).toContainEqual(expect.stringMatching(/^scope_overlap \(writer_a\/writer_b\): параллельные пишущие подзадачи волн 1 и 2 /));
+
+    const shared = buildPlanPreview({ config, subtasks: [
+      task("writer_a", { task_type: "implementation", isolation: "shared" }), task("reader"),
+      task("writer_b", { task_type: "implementation", isolation: "shared", depends_on: ["reader"] }),
+    ] });
+    expect(shared.items.find((item) => item.id === "writer_b")!.warnings).toContain("parallel shared write — edit conflict risk, use worktree");
+    expect(shared.warnings).toContain("Subtasks #1, #3 write in parallel in shared mode — this is prohibited, use isolation: \"worktree\".");
+  });
+
+  it("never flags writers ordered by a dependency path, even a transitive one through a reader", () => {
+    const plan = buildPlanPreview({ config, subtasks: [
+      task("writer_a", { task_type: "implementation", scope: ["src/net/**"], isolation: "shared" }),
+      task("reader", { depends_on: ["writer_a"] }),
+      task("writer_b", { task_type: "implementation", scope: ["src/net/retry.ts"], isolation: "shared", depends_on: ["reader"] }),
+    ] });
+    expect(plan.waves).toEqual([["writer_a"], ["reader"], ["writer_b"]]);
+    expect(plan.parallel_write_detected).toBe(false);
+    expect(plan.items.filter((item) => item.mode === "write").map((item) => item.recommended_isolation)).toEqual(["shared", "shared"]);
+    expect(plan.warnings.join("\n")).not.toMatch(/scope_overlap|parallel shared write|write in parallel/);
+  });
+
+  it("puts a cwd_from target without explicit isolation into a worktree so its reader has a checkout to inspect", () => {
+    const plan = buildPlanPreview({ config, subtasks: [
+      task("impl", { task_type: "implementation" }), task("audit"),
+      task("verify", { cwd_from: "impl" }), task("inspect", { cwd_from: "audit" }),
+    ] });
+    expect(plan.parallel_write_detected).toBe(false);
+    expect(plan.items.map((item) => [item.id, item.mode, item.isolation, item.recommended_isolation, item.isolation_source])).toEqual([
+      ["impl", "write", "worktree", "worktree", "recommended"],
+      ["audit", "readonly", "worktree", "worktree", "recommended"],
+      ["verify", "readonly", "shared", "shared", "recommended"],
+      ["inspect", "readonly", "shared", "shared", "recommended"],
+    ]);
+    const explicit = buildPlanPreview({ config, subtasks: [task("impl", { task_type: "implementation", isolation: "worktree" }), task("verify", { cwd_from: "impl" })] });
+    expect(explicit.items[0]).toMatchObject({ isolation: "worktree", isolation_source: "user" });
+  });
+
+  it("rejects a cwd_from target that explicitly asks for shared isolation", () => {
+    const error = errorOf(() => buildPlanPreview({ config, subtasks: [
+      task("impl", { task_type: "implementation", isolation: "shared" }), task("verify", { cwd_from: "impl" }), task("check", { cwd_from: "impl" }),
+    ] }));
+    expect(error.structured.code).toBe("PLAN_REQUIRED");
+    expect(error.message).toBe('Subtask "impl": isolation "shared" is not allowed because "verify", "check" inspect the worktree of "impl" ' +
+      'through cwd_from; a cwd_from target must use isolation "worktree" (omit isolation to get it).');
+    expect(error.structured.details).toEqual({ subtask_id: "impl", field: "isolation", isolation: "shared", cwd_from_readers: ["verify", "check"] });
+    // A readonly shard named directly keeps its explicit shared isolation, so it is rejected the same way.
+    expectPlanError(() => buildPlanPreview({ config, subtasks: [task("scan", { shards: 2, isolation: "shared" }), task("verify", { cwd_from: "scan#2" })] }),
+      "PLAN_REQUIRED", /^Subtask "scan": isolation "shared" is not allowed because "verify" inspects the worktree of "scan#2"/);
+  });
+
+  it("echoes normalized scope, acceptance, output, inputs and prompt on the item", () => {
+    const plan = buildPlanPreview({ config, subtasks: [
+      task("a", { task_type: "implementation", scope: [".\\src\\planner\\", "."], acceptance: ["tests pass"], output: "patch_report", prompt: "Do it" }),
+    ] });
+    expect(plan.items[0]).toMatchObject({ scope: ["src/planner", "."], acceptance: ["tests pass"], output: "patch_report", prompt: "Do it" });
+  });
+
+  it.each([
+    ["an unknown output contract", { output: "essay" }, /output must be one of findings, verdict, patch_report, plan, judge/],
+    ["a scope that leaves the repository", { scope: ["../secrets"] }, /scope entries must be repo-relative/],
+    ["an absolute scope", { scope: ["/etc"] }, /scope entries must be repo-relative/],
+    ["a Windows drive scope", { scope: ["C:\\repo"] }, /scope entries must be repo-relative/],
+    ["a blank scope entry", { scope: [" "] }, /scope must be a list of non-empty paths or globs/],
+    ["an inverted character range in a scope glob", { scope: ["src", "src/[z-a].ts"] },
+      /^Subtask "x": scope entry "src\/\[z-a\]\.ts" is not a valid glob: Range out of order in character class\.$/],
+    ["an unclosed bracket in a scope glob", { scope: ["docs/[draft*"] },
+      /^Subtask "x": scope entry "docs\/\[draft\*" is not a valid glob: "\[" is not closed by a "\]" in the same path segment\.$/],
+    ["an invalid class inside a scope alternation", { scope: ["src/*.{ts,[9-0]}"] }, /scope entry "src\/\*\.\{ts,\[9-0\]\}" is not a valid glob/],
+    ["an unknown input part", { inputs: [{ from: "x", part: "logs" }] }, /inputs must be a list of/],
+    ["a blank dependency", { depends_on: [""] }, /depends_on must be a list of subtask ids/],
+    ["a blank cwd_from", { cwd_from: " " }, /cwd_from must be a subtask id/],
+    ["an unknown diversity", { candidates: 2, diversity: "random" }, /diversity must be one of vendor, model, same/],
+    ["judge_permutations of 3", { candidates: 2, judge_permutations: 3 }, /judge_permutations must be 1 or 2/],
+  ])("rejects %s", (_name, fields, message) => {
+    expectPlanError(() => buildPlanPreview({ config, subtasks: [task("x", fields as Partial<PlanSubtaskInput>)] }), "PLAN_REQUIRED", message);
+  });
+
+  it("counts expanded subtasks against the auto_advance limit and echoes the flag", () => {
+    const many = (count: number) => Array.from({ length: count }, (_unused, index) => task(`t${index}`));
+    expect(buildPlanPreview({ config, auto_advance: true, subtasks: many(MAX_AUTO_ADVANCE_SUBTASKS) }).auto_advance).toBe(true);
+    const error = errorOf(() => buildPlanPreview({ config, auto_advance: true, subtasks: many(MAX_AUTO_ADVANCE_SUBTASKS + 1) }));
+    expect(error.structured).toMatchObject({ code: "PLAN_REQUIRED", details: { subtask_count: 17, max_subtasks: 16 } });
+    expect(error.message).toMatch(/auto_advance supports at most 16 subtasks after expansion; this plan has 17/);
+    expectPlanError(() => buildPlanPreview({ config, auto_advance: true, subtasks: [task("a", { shards: 8 }), task("b", { shards: 8 }), task("c")] }),
+      "PLAN_REQUIRED", /this plan has 17/);
+    // Without auto_advance the same plan is fine.
+    expect(buildPlanPreview({ config, subtasks: many(MAX_AUTO_ADVANCE_SUBTASKS + 1) }).items).toHaveLength(17);
+    expect(buildPlanPreview({ config, subtasks: many(1) })).not.toHaveProperty("auto_advance");
+  });
+
+  it("warns about a harness queue only for the busiest wave, not for the whole plan", () => {
+    const info = (cap: number) => ({
+      effective_cap: cap, global_cap: 8, limit_source: "cli_config" as const, fallback_used: false, native_subagents: "enabled" as const,
+    });
+    const chain = [task("a"), task("b", { depends_on: ["a"] }), task("c", { depends_on: ["b"] })];
+    const sequential = buildPlanPreview({ config, subtasks: chain, concurrencyByHarness: { codex: info(1) } });
+    expect(sequential.concurrency.per_harness.codex.planned_subtasks).toBe(3);
+    expect(sequential.warnings.join("\n")).not.toMatch(/target harness codex/);
+    const parallel = buildPlanPreview({ config, subtasks: [task("a"), task("b"), task("c", { depends_on: ["a"] })], concurrencyByHarness: { codex: info(1) } });
+    expect(parallel.warnings.join("\n")).toMatch(/2 subtasks target harness codex, which runs at most 1 at a time/);
+  });
+});
+
+describe("scope ownership helpers", () => {
+  it.each([
+    ["  ./src/planner/  ", "src/planner"],
+    ["src\\planner\\preview.ts", "src/planner/preview.ts"],
+    ["src//planner///x", "src/planner/x"],
+    ["././src/./a", "src/a"],
+    [".", ""],
+    ["./", ""],
+    ["/abs/dir/", "/abs/dir"],
+    ["src/**/*.ts", "src/**/*.ts"],
+  ])("normalizes %j to %j", (raw, normalized) => {
+    expect(normalizeScopePattern(raw)).toBe(normalized);
+  });
+
+  it.each([
+    [["src/planner"], ["src/planner/preview.ts"], true],
+    [["src/planner/"], ["./src/planner"], true],
+    [["src/plan"], ["src/planner"], false],
+    [["src/a/**"], ["src/b/*.ts"], false],
+    [["src/**"], ["src/a/b.ts"], true],
+    [["src/plan*"], ["src/planner/x.ts"], true],
+    [["**"], ["docs/x.md"], true],
+    [["*.ts"], ["src/a.ts"], true],
+    [["*.md"], ["*.ts"], false],
+    [["*.ts"], ["*.d.ts"], true],
+    [["*.md"], ["*.MD"], true],
+    [["**/*.md"], ["*.ts"], true],
+    [["Src/Planner"], ["src/planner/x.ts"], true],
+    [["docs", "src/a.ts"], ["tests", "src/a.ts"], true],
+    [["docs"], [], false],
+    [[" "], ["src"], false],
+  ] as Array<[string[], string[], boolean]>)(
+    "scopesOverlap(%j, %j) is %s and symmetric", (first, second, expected) => {
+      expect(scopesOverlap(first, second)).toBe(expected);
+      expect(scopesOverlap(second, first)).toBe(expected);
+    });
+
+  it.each([
+    ["src/planner/preview.ts", ["src/planner"], true],
+    ["src/planner/preview.ts", ["src/planner/"], true],
+    ["src/planner/preview.ts", ["src/planner/preview.ts"], true],
+    ["src/plannerx/preview.ts", ["src/planner"], false],
+    ["src/planner/deep/nested/file.ts", ["src/planner/**"], true],
+    ["src/planner/deep/nested/file.ts", ["src/**/file.ts"], true],
+    ["src/file.ts", ["src/**/file.ts"], true],
+    ["src/planner/preview.ts", ["src/*.ts"], false],
+    ["src/preview.ts", ["src/*.ts"], true],
+    ["README.md", ["*.md"], true],
+    ["docs/README.md", ["*.md"], false],
+    ["docs/README.md", ["**/*.md"], true],
+    ["packages/core/src/index.ts", ["packages/*"], true],
+    ["src/a1.ts", ["src/a?.ts"], true],
+    ["src/a12.ts", ["src/a?.ts"], false],
+    ["src/b.ts", ["src/[ab].ts"], true],
+    ["src/c.ts", ["src/[!ab].ts"], true],
+    ["src/a.ts", ["src/[!ab].ts"], false],
+    ["src/x.tsx", ["src/*.{ts,tsx}"], true],
+    ["src/x.js", ["src/*.{ts,tsx}"], false],
+    ["src/a+b(1).ts", ["src/a+b(1).ts"], true],
+    ["src\\win\\path.ts", ["src/win"], true],
+    ["anything/at/all.ts", ["."], true],
+    ["anything.ts", ["**"], true],
+    ["src/Planner/x.ts", ["src/planner"], false],
+    ["src/a.ts", [" "], false],
+  ] as Array<[string, string[], boolean]>)("matchesScope(%j, %j) is %s", (file, scope, expected) => {
+    expect(matchesScope(file, scope)).toBe(expected);
+  });
+
+  it("lists normalized, deduplicated changed files outside the scope and nothing for an empty scope", () => {
+    const changed = ["src/planner/preview.ts", "./src/planner/workflows.ts", "tests/unit/workflows.test.ts", "src\\mcp\\tools.ts",
+      "tests/unit/workflows.test.ts", "README.md", ""];
+    expect(findScopeViolations(changed, ["src/planner", "tests/**/*.test.ts"])).toEqual(["src/mcp/tools.ts", "README.md"]);
+    expect(findScopeViolations(changed, ["src/**"])).toEqual(["tests/unit/workflows.test.ts", "README.md"]);
+    expect(findScopeViolations(changed, [])).toEqual([]);
+    expect(findScopeViolations(changed, ["  "])).toEqual([]);
+  });
+
+  it("validateScopePatterns accepts every glob form the runtime matcher compiles", () => {
+    const valid = ["src/**", "src/[ab].ts", "src/[!ab].ts", "src/*.{ts,tsx}", "src/a?.ts", "**/*.md", "plain/path", "src/a+b(1).ts", ".", "  "];
+    expect(() => validateScopePatterns(valid)).not.toThrow();
+    expect(() => validateScopePatterns([])).not.toThrow();
+    // Each one also passes the post-write check, which compiles it lazily.
+    for (const pattern of valid) expect(() => findScopeViolations(["lib/x.ts"], [pattern])).not.toThrow();
+  });
+
+  it.each([
+    ["src/[z-a].ts", "Range out of order in character class"],
+    ["src/{a,[9-0]}", "Range out of order in character class"],
+    ["src/[", '"[" is not closed by a "]" in the same path segment'],
+    ["src/[ab/c].ts", '"[" is not closed by a "]" in the same path segment'],
+    ["src/{a,[b}", '"[" is not closed by a "]" in the same path segment'],
+  ])("validateScopePatterns rejects %j with a PLAN_REQUIRED error naming it", (pattern, reason) => {
+    let thrown: unknown;
+    try {
+      validateScopePatterns(["src", pattern]);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(PlanPreviewError);
+    const error = thrown as PlanPreviewError;
+    expect(error.message).toBe(`Scope entry ${JSON.stringify(pattern)} is not a valid glob: ${reason}.`);
+    expect(error.structured).toMatchObject({ code: "PLAN_REQUIRED", retryable: false, details: { field: "scope", scope_entry: pattern } });
+    expect(() => validateScopePatterns([pattern], "impl")).toThrow(`Subtask "impl": scope entry ${JSON.stringify(pattern)} is not a valid glob`);
+  });
+
+  it("validateScopePatterns catches the pattern that would otherwise throw in the post-write scope check", () => {
+    // The runtime check after a write job compiles the same glob; without upfront validation it throws a bare SyntaxError.
+    expect(() => findScopeViolations(["src/a.ts"], ["src/[z-a].ts"])).toThrow(SyntaxError);
+    expect(() => validateScopePatterns(["src/[z-a].ts"])).toThrow(PlanPreviewError);
+  });
+});
+
+describe("Best-of-N tournaments", () => {
+  const config = loadConfig();
+  /** The config each plan was built from, so vendors are read from the same model cards the planner saw. */
+  const configs = new WeakMap<PlanPreviewResult, ConfigSnapshot>();
+  const vendorOf = (plan: PlanPreviewResult, id: string): string => {
+    const used = configs.get(plan) ?? config;
+    const item = plan.items.find((entry) => entry.id === id)!;
+    return inferVendorFamily(used.models[item.model], item.driver, used.harnesses[item.harness].default_upstream_provider);
+  };
+  const preview = (subtask: Partial<PlanSubtaskInput>, options: { config?: ConfigSnapshot; locale?: "en" | "ru"; extra?: PlanSubtaskInput[];
+    healthByHarness?: Record<string, HarnessHealth> } = {}): PlanPreviewResult => {
+    const used = options.config ?? config;
+    const plan = buildPlanPreview({ config: used, locale: options.locale, healthByHarness: options.healthByHarness,
+      subtasks: [{ id: "solve", title: "Fix", task_type: "implementation", ...subtask }, ...(options.extra ?? [])] });
+    configs.set(plan, used);
+    return plan;
+  };
+  const onlyModels = (...enabled: string[]): ConfigSnapshot => {
+    const copy = loadConfig();
+    for (const [id, model] of Object.entries(copy.models)) model.enabled = enabled.includes(id);
+    return copy;
+  };
+
+  it.each([2, 3, 4])("expands %i candidates into isolated write attempts plus one blind judge", (count) => {
+    const plan = preview({ candidates: count, scope: ["src/net"], acceptance: ["retries 3 times"], prompt: "Add retries" });
+    const candidates = Array.from({ length: count }, (_unused, index) => `solve@${index + 1}`);
+    expect(plan.waves).toEqual([candidates, ["solve.judge"]]);
+    expect(plan.parallel_write_detected).toBe(true);
+    plan.items.slice(0, count).forEach((item, index) => expect(item).toMatchObject({
+      id: candidates[index], title: `Fix [candidate ${index + 1}/${count}]`, mode: "write", isolation: "worktree", output: "patch_report",
+      tournament_group: "solve", candidate_index: index + 1, scope: ["src/net"], acceptance: ["retries 3 times"], prompt: "Add retries",
+    }));
+    expect(plan.items[count]).toMatchObject({
+      id: "solve.judge", title: "Fix [blind judge]", task_type: "judge", mode: "readonly", mode_source: "default", output: "judge",
+      depends_on: candidates, is_judge: true, judge_candidates: candidates, judge_permutation: 1, tournament_group: "solve",
+      acceptance: ["retries 3 times"],
+    });
+    expect(plan.items[count]).not.toHaveProperty("prompt");
+    expect(plan.tournament_groups).toEqual({ solve: { candidates, judge_ids: ["solve.judge"], diversity: "vendor", cost_multiplier: count } });
+    expect(plan.warnings.join("\n")).not.toMatch(/scope_overlap|tournament diversity/);
+  });
+
+  it("gives every candidate a distinct vendor and the judge a vendor none of them use", () => {
+    const plan = preview({ candidates: 4 });
+    const vendors = ["solve@1", "solve@2", "solve@3", "solve@4"].map((id) => vendorOf(plan, id));
+    expect(new Set(vendors).size).toBe(4);
+    expect(vendors).not.toContain("unknown");
+    expect(vendors).not.toContain(vendorOf(plan, "solve.judge"));
+    expect(plan.items.find((item) => item.id === "solve.judge")!.warnings.join("\n")).not.toMatch(/self-review|independence unverified/);
+  });
+
+  it("with model diversity picks distinct models, and with same diversity reuses one routing silently", () => {
+    const models = preview({ candidates: 3, diversity: "model" });
+    expect(new Set(models.items.slice(0, 3).map((item) => item.model)).size).toBe(3);
+    expect(models.tournament_groups?.solve.diversity).toBe("model");
+    const same = preview({ candidates: 3, diversity: "same" });
+    expect(new Set(same.items.slice(0, 3).map((item) => item.model)).size).toBe(1);
+    expect(same.warnings.join("\n")).not.toContain("tournament diversity");
+  });
+
+  it("skips a candidate harness that is not installed when looking for another vendor", () => {
+    const healthByHarness = Object.fromEntries(Object.keys(config.harnesses).map((id) => [id, health(id)]));
+    const first = preview({ candidates: 2 }, { healthByHarness });
+    const secondHarness = first.items[1].harness;
+    const plan = preview({ candidates: 2 }, { healthByHarness: { ...healthByHarness, [secondHarness]: health(secondHarness, { installed: false }) } });
+    expect(plan.items[1].harness).not.toBe(secondHarness);
+    expect(vendorOf(plan, "solve@2")).not.toBe(vendorOf(plan, "solve@1"));
+  });
+
+  it.each([
+    ["en", "tournament diversity — candidate solve@2 is not from a distinct vendor (anthropic)",
+      "tournament diversity — candidate solve@2 reuses model claude-sonnet-5-5"],
+    ["ru", "разнообразие турнира — кандидат solve@2 не от отдельного вендора (anthropic)",
+      "разнообразие турнира — кандидат solve@2 повторяет модель claude-sonnet-5-5"],
+  ] as const)("degrades gracefully with one vendor (%s): another model first, the same model last", (locale, sharedVendor, sameModel) => {
+    const singleVendor = preview({ candidates: 2 }, { locale, config: onlyModels("claude-sonnet-5-5", "claude-opus-5-5") });
+    expect(singleVendor.items.slice(0, 2).map((item) => item.model)).toEqual(["claude-sonnet-5-5", "claude-opus-5-5"]);
+    expect(singleVendor.items[1].warnings).toContainEqual(expect.stringContaining(sharedVendor));
+    // The judge cannot leave the candidates' vendor either, so the existing self-review check flags it.
+    expect(singleVendor.items[2].warnings).toContainEqual(expect.stringMatching(locale === "en" ? /^self-review/ : /^саморевью/));
+    expect(singleVendor.launchable).toBe(true);
+
+    const singleModel = preview({ candidates: 2 }, { locale, config: onlyModels("claude-sonnet-5-5") });
+    expect(singleModel.items.map((item) => item.model)).toEqual(["claude-sonnet-5-5", "claude-sonnet-5-5", "claude-sonnet-5-5"]);
+    expect(singleModel.items[1].warnings).toContainEqual(expect.stringContaining(sameModel));
+    expect(singleModel.items[0].warnings.join("\n")).not.toContain(locale === "en" ? "tournament diversity" : "разнообразие турнира");
+  });
+
+  it("keeps an explicit model override on every candidate and says the attempts are not independent", () => {
+    const plan = preview({ candidates: 2, override: { model: "gpt-6.2-sol" } });
+    expect(plan.items.slice(0, 2).map((item) => item.model)).toEqual(["gpt-6.2-sol", "gpt-6.2-sol"]);
+    expect(plan.items[1].warnings).toContainEqual(expect.stringContaining("reuses model gpt-6.2-sol"));
+    expect(plan.items[2].model).not.toBe("gpt-6.2-sol");
+    expect(vendorOf(plan, "solve.judge")).not.toBe("openai");
+  });
+
+  it("adds a second reversed-order judge and points downstream dependencies at both judges", () => {
+    const plan = preview({ candidates: 2, judge_permutations: 2 }, { extra: [
+      { id: "merge", title: "Merge", task_type: "review", depends_on: ["solve"] },
+      { id: "inspect", title: "Inspect", task_type: "review", cwd_from: "solve@2" },
+    ] });
+    expect(plan.waves).toEqual([["solve@1", "solve@2"], ["solve.judge", "solve.judge#2", "inspect"], ["merge"]]);
+    expect(plan.items.find((item) => item.id === "solve.judge#2")).toMatchObject({
+      title: "Fix [blind judge, reversed order]", is_judge: true, judge_permutation: 2, judge_candidates: ["solve@1", "solve@2"],
+    });
+    expect(plan.items.find((item) => item.id === "merge")?.depends_on).toEqual(["solve.judge", "solve.judge#2"]);
+    expect(plan.items.find((item) => item.id === "inspect")).toMatchObject({ cwd_from: "solve@2", depends_on: ["solve@2"] });
+    expect(plan.tournament_groups?.solve.judge_ids).toEqual(["solve.judge", "solve.judge#2"]);
+  });
+
+  it("forces shared candidates into worktrees and rejects invalid tournament shapes", () => {
+    const forced = preview({ candidates: 2, isolation: "shared" });
+    for (const item of forced.items.slice(0, 2)) {
+      expect(item).toMatchObject({ isolation: "worktree", isolation_source: "recommended" });
+      expect(item.warnings).toContain('tournament candidates cannot share a checkout — isolation "shared" was replaced by "worktree"');
+    }
+    expectPlanError(() => preview({ candidates: 2, shards: 2 }), "PLAN_REQUIRED", /shards and candidates cannot be combined/);
+    expectPlanError(() => preview({ candidates: MAX_CANDIDATES + 1 }), "PLAN_REQUIRED", /candidates must be an integer from 1 to 4/);
+    for (const candidates of [0, 2.5]) expectPlanError(() => preview({ candidates }), "PLAN_REQUIRED", /candidates must be an integer/);
+    expectPlanError(() => preview({ candidates: 2, mode: "readonly" }), "PLAN_REQUIRED", /cannot be combined with mode "readonly"/);
+    expectPlanError(() => preview({ candidates: 2 }, { extra: [{ id: "x", title: "x", task_type: "review", cwd_from: "solve" }] }),
+      "PLAN_REQUIRED", /cwd_from "solve" expands to several subtasks \(solve@1, solve@2\)/);
+    expectPlanError(() => preview({ candidates: 2 }, { extra: [{ id: "solve@1", title: "x", task_type: "review" }] }),
+      "PLAN_REQUIRED", /"solve@1": it collides with a generated .*candidate id/);
+    expectPlanError(() => preview({ candidates: 2 }, { extra: [{ id: "solve.judge", title: "x", task_type: "review" }] }),
+      "PLAN_REQUIRED", /"solve\.judge": it collides/);
+  });
+
+  it("treats candidates: 1 as an ordinary subtask", () => {
+    const plan = preview({ candidates: 1 });
+    expect(plan.items.map((item) => item.id)).toEqual(["solve"]);
+    expect(plan).not.toHaveProperty("tournament_groups");
+    expect(plan.items[0]).not.toHaveProperty("tournament_group");
+  });
+
+  it("does not flag the shared scope of one tournament's candidates as an overlap", () => {
+    const plan = preview({ candidates: 3, scope: ["src/**"] }, { extra: [
+      { id: "other", title: "Other", task_type: "implementation", scope: ["src/a.ts"] },
+    ] });
+    const overlaps = plan.warnings.filter((warning) => warning.startsWith("scope_overlap"));
+    expect(overlaps).toEqual(["solve@1", "solve@2", "solve@3"].map((id) => expect.stringContaining(`scope_overlap (${id}/other)`)));
   });
 });

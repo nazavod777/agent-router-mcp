@@ -982,11 +982,11 @@ export function degradedOrParseError(
  * A safe, short description of what a tool call works on (a path, a pattern or the start of a command).
  * Never file contents and never the full tool input, so checkpoints cannot carry file bodies.
  */
-export function safeToolTarget(input: unknown): string | undefined {
+export function safeToolTarget(input: unknown, extraSecrets: string[] = []): string | undefined {
   if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
   const fields = input as Record<string, unknown>;
   // Redact first, truncate second: a secret straddling the cut would otherwise survive as an unrecognizable prefix.
-  const clip = (value: string, maxBytes: number): string => truncateUtf8(redactSecrets(value), maxBytes).text;
+  const clip = (value: string, maxBytes: number): string => truncateUtf8(redactSecrets(value, extraSecrets), maxBytes).text;
   for (const key of TARGET_KEYS) {
     const value = fields[key];
     if (typeof value === "string" && value.trim()) return clip(value, MAX_PATH_TARGET_BYTES);

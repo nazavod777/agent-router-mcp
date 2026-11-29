@@ -1,20 +1,22 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ClaudeAdapter } from "../../src/adapters/claude.js";
-import { CodexAdapter } from "../../src/adapters/codex.js";
+import { CodexAdapter, toStrictCodexOutputSchema } from "../../src/adapters/codex.js";
 import { DshAdapter } from "../../src/adapters/dsh.js";
 import { CopilotAdapter, KimiAdapter } from "../../src/adapters/ecosystem.js";
 import { GeminiAdapter } from "../../src/adapters/gemini.js";
 import { OpenCodeAdapter } from "../../src/adapters/opencode.js";
 import { MAX_DIAGNOSTIC_ERROR_BYTES, BoundedMessages } from "../../src/adapters/parsers.js";
 import { PiAdapter } from "../../src/adapters/pi.js";
-import type { BuildInvocationInput, CliAdapter, NativeSubagentsControl, ParsedAdapterResult } from "../../src/adapters/types.js";
+import type { AssistantTurnEvent, BuildInvocationInput, CliAdapter, NativeSubagentsControl, ParsedAdapterResult } from "../../src/adapters/types.js";
+import { SemanticStuckDetector, type NormalizedActionEvent } from "../../src/runtime/stuck-detector.js";
 import { CursorAdapter, FxAdapter, KiroAdapter, MuseAdapter } from "../../src/adapters/vendor-clis.js";
 import type { HarnessConfig } from "../../src/config/schema.js";
 import { DRIVER_KINDS } from "../../src/drivers.js";
+import { contractJsonSchema } from "../../src/runtime/contracts.js";
 import { installStubClis, type StubCliEnvironment } from "./helpers/stub-clis.js";
 import type { DriverKind, RunMode } from "../../src/types.js";
 
@@ -162,6 +164,26 @@ describe("codex and dsh native subagent control", () => {
 });
 
 describe("stream result classification", () => {
+  const rateLimitDiagnostic = "Error: rate limit was exceeded";
+
+  it("codex degrades typed assistant prose without a turn.completed event", () => {
+    const result = parseLines(new CodexAdapter(), [
+      { type: "item.completed", item: { type: "agent_message", text: rateLimitDiagnostic } },
+    ]);
+    expect(result).toMatchObject({ ok: true, parseDegraded: true, summary: rateLimitDiagnostic });
+    expect(result.error).toBeUndefined();
+  });
+
+  it.each([
+    { stream: "raw stdout", lines: [rateLimitDiagnostic], stderr: "" },
+    { stream: "stderr after a typed assistant message", lines: [
+      { type: "item.completed", item: { type: "agent_message", text: "partial answer" } },
+    ], stderr: rateLimitDiagnostic },
+  ])("codex still classifies an exit-zero rate limit diagnostic on $stream", ({ lines, stderr }) => {
+    const result = parseLines(new CodexAdapter(), lines, 0, stderr);
+    expect(result).toMatchObject({ ok: false, error: { code: "RATE_LIMITED", failure_scope: "harness" } });
+  });
+
   it("codex classifies the terminal turn.failed alone, so an earlier 429 does not put the harness on cooldown", () => {
     const result = parseLines(new CodexAdapter(), [
       { type: "error", message: "stream error: exceeded retry limit, last status: 429 Too Many Requests" },
@@ -313,6 +335,89 @@ describe("OpenCode stream tracking", () => {
   });
 });
 
+describe("stall detector inputs", () => {
+  const CLEAN_FINISH = { exitCode: 0, signal: null, stderrTail: "", stdoutTruncated: false, oversizedLinesDropped: 0 } as const;
+
+  /** Mirrors the runner: every line is pushed, then actions and turns are drained into the detector. */
+  function feed(adapter: CliAdapter, lines: unknown[]) {
+    const parser = adapter.createStreamParser();
+    const detector = new SemanticStuckDetector();
+    const actions: NormalizedActionEvent[] = [];
+    const turns: AssistantTurnEvent[] = [];
+    const signals: string[] = [];
+    const drain = () => {
+      for (const action of parser.drainActionEvents?.() ?? []) {
+        actions.push(action);
+        const signal = detector.recordAction(action);
+        if (signal) signals.push(signal.pattern);
+      }
+      for (const turn of parser.drainAssistantTurns?.() ?? []) {
+        turns.push(turn);
+        const signal = detector.recordAssistantTurn(turn);
+        if (signal) signals.push(signal.pattern);
+      }
+    };
+    for (const line of lines) {
+      parser.pushLine(JSON.stringify(line));
+      drain();
+    }
+    return { parser, actions, turns, signals, drain };
+  }
+
+  const codexEdit = (id: string, status = "completed") => ({
+    type: "item.completed", item: { id, type: "file_change", status, changes: [{ path: "src/a.ts", kind: "update" }] },
+  });
+
+  it("codex: four distinct successful edits to the same file are not a repeated action", () => {
+    const { actions, signals } = feed(new CodexAdapter(), ["e1", "e2", "e3", "e4", "e5"].map((id) => codexEdit(id)));
+    expect(signals).toEqual([]);
+    expect(actions).toHaveLength(5);
+    expect(new Set(actions.map((action) => action.artifactFingerprint)).size).toBe(5);
+    expect(actions.every((action) => action.tool === "file_update" && action.target === "src/a.ts")).toBe(true);
+  });
+
+  it("codex: the same failed edit repeating is still detected", () => {
+    const { actions, signals } = feed(new CodexAdapter(), ["f1", "f2", "f3", "f4"].map((id) => codexEdit(id, "failed")));
+    expect(actions.every((action) => action.artifactFingerprint === undefined)).toBe(true);
+    expect(signals.length).toBeGreaterThan(0);
+  });
+
+  it("codex: an identical successful command repeating is still a repeated action", () => {
+    const command = (id: string) => ({
+      type: "item.completed", item: { id, type: "command_execution", command: "ls", exit_code: 0, aggregated_output: "a.ts\n" },
+    });
+    const { signals } = feed(new CodexAdapter(), ["c1", "c2", "c3", "c4"].map(command));
+    expect(signals).toContain("repeated_action_outcome");
+  });
+
+  const claudeBlock = (messageId: string, block: Record<string, unknown>) => ({ type: "assistant", message: { id: messageId, content: [block] } });
+
+  it("claude: five text blocks plus a tool call in one message are one turn with a tool call", () => {
+    const lines = [
+      ...["one ", "two ", "three ", "four ", "five"].map((text) => claudeBlock("msg_1", { type: "text", text })),
+      claudeBlock("msg_1", { type: "tool_use", id: "toolu_1", name: "Edit", input: { file_path: "src/a.ts" } }),
+      { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] } },
+    ];
+    const { turns, signals } = feed(new ClaudeAdapter(), lines);
+    expect(signals).toEqual([]);
+    expect(turns).toEqual([{ textLength: "one two three four five".length, hadToolCall: true }]);
+  });
+
+  it("claude: a turn is flushed by a new message id and by finish(), never by draining mid-message", () => {
+    const { parser, turns, drain } = feed(new ClaudeAdapter(), [
+      claudeBlock("msg_1", { type: "text", text: "plan" }),
+      claudeBlock("msg_1", { type: "text", text: " more" }),
+    ]);
+    expect(turns).toEqual([]);
+    parser.pushLine(JSON.stringify(claudeBlock("msg_2", { type: "text", text: "next" })));
+    drain();
+    expect(turns).toEqual([{ textLength: "plan more".length, hadToolCall: false }]);
+    parser.finish(CLEAN_FINISH);
+    drain();
+    expect(turns).toEqual([{ textLength: "plan more".length, hadToolCall: false }, { textLength: "next".length, hadToolCall: false }]);
+  });
+});
+
 describe("inconclusive probes", () => {
   let binDir: string;
   const TIMEOUT_MS = 1_000;
@@ -414,5 +519,30 @@ describe("invocation outputMode", () => {
     const invocation = await build(adapter, request(driver, "write", extraArgs));
     // Omitted means buffered; never let a buffered CLI be mistaken for a stalled stream.
     expect(invocation.outputMode ?? "buffered").toBe(expected);
+  });
+});
+
+describe("codex --output-schema", () => {
+  const schemaFileOf = (args: string[]) => args[args.indexOf("--output-schema") + 1];
+
+  it("writes a strict schema (closed objects, every property required, no $schema) for a fixed-shape contract", async () => {
+    const input = { ...request("codex", "readonly"), outputSchema: contractJsonSchema("verdict") };
+    const invocation = await build(new CodexAdapter(), input);
+    expect(invocation.args).toContain("--output-schema");
+    const file = schemaFileOf(invocation.args);
+    expect(invocation.tempFiles).toContain(file);
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    expect(written).toEqual(toStrictCodexOutputSchema(contractJsonSchema("verdict")));
+    expect(written).not.toHaveProperty("$schema");
+    expect(written).toMatchObject({ additionalProperties: false, required: ["decision", "reasons", "must_fix", "spec_gaps", "extra_scope"] });
+    expect(written.properties.must_fix.items.required).toEqual(["id", "requirement_id", "file", "line", "description"]);
+  });
+
+  it("omits the flag and writes no schema file for the judge contract, whose per_candidate map strict mode cannot express", async () => {
+    const input = { ...request("codex", "readonly"), outputSchema: contractJsonSchema("judge") };
+    const invocation = await build(new CodexAdapter(), input);
+    expect(invocation.args).not.toContain("--output-schema");
+    expect(invocation.tempFiles).toEqual([invocation.outputFile]);
+    expect(existsSync(join(input.jobDir, "output-schema.json"))).toBe(false);
   });
 });

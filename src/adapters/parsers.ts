@@ -1,7 +1,7 @@
 import { redactSecrets } from "../logging.js";
 import { ProgressTracker } from "../runtime/checkpoint.js";
 import { truncateUtf8 } from "../runtime/output.js";
-import type { ProgressCheckpoint, StructuredError, UsageStats } from "../types.js";
+import type { LiveProgressStats, ProgressCheckpoint, StructuredError, UsageStats } from "../types.js";
 import {
   BoundedLines,
   asNumber,
@@ -16,7 +16,7 @@ import {
   writePrivateFile,
   type JsonObject,
 } from "./probe-utils.js";
-import type { AdapterStreamParser, FinishParseInput, ParsedAdapterResult } from "./types.js";
+import type { AdapterStreamParser, FinishParseInput, ParsedAdapterResult, StreamParserOptions } from "./types.js";
 
 /** Stay below Linux MAX_ARG_STRLEN (128 KiB) for single-argument argv prompts. */
 export const MAX_ARGV_PROMPT_BYTES = 100 * 1024;
@@ -362,6 +362,8 @@ export interface NdjsonState<T> {
   warnings: string[];
   /** Bounded record of streamed text and tool steps; `onEvent` may feed it so `checkpoint()` has content. */
   tracker: ProgressTracker;
+  /** Job-scoped secrets, for `onEvent` helpers that redact before their own clip (for example `safeToolTarget`). */
+  extraSecrets: string[];
 }
 
 export interface NdjsonParserSpec<T> {
@@ -376,7 +378,9 @@ export interface NdjsonParserSpec<T> {
 /** Generic parser for NDJSON streaming CLIs (OpenCode, Kiro, Muse, Copilot, Kimi, etc.). */
 export function createNdjsonParser<T>(
   spec: NdjsonParserSpec<T>,
-): AdapterStreamParser & { checkpoint(): ProgressCheckpoint; progressEvents(): number } {
+  options?: StreamParserOptions,
+): AdapterStreamParser & { checkpoint(): ProgressCheckpoint; progressEvents(): number; liveProgress(): LiveProgressStats } {
+  const extraSecrets = options?.extraSecrets ?? [];
   const rawText = new BoundedLines();
   const state: NdjsonState<T> = {
     data: spec.initial(),
@@ -384,7 +388,8 @@ export function createNdjsonParser<T>(
     errors: [],
     forceAuthError: false,
     warnings: [],
-    tracker: new ProgressTracker(),
+    tracker: new ProgressTracker(extraSecrets),
+    extraSecrets,
   };
 
   return {
@@ -394,6 +399,10 @@ export function createNdjsonParser<T>(
 
     progressEvents(): number {
       return state.tracker.events();
+    },
+
+    liveProgress(): LiveProgressStats {
+      return state.tracker.liveStats();
     },
 
     pushLine(line: string): void {

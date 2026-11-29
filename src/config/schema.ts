@@ -40,6 +40,13 @@ export const DefaultsSchema = z.strictObject({
   timeout_extension_sec: z.number().int().min(60).max(3600).default(600),
   /** A job counts as active when it produced output (or stderr / CPU) within this window. */
   activity_window_sec: z.number().int().min(30).max(1800).default(180),
+  /** What to do when a job repeats the same output or tool calls without progress: "warn" only reports it, "terminate" kills the job, "off" disables detection. */
+  stuck_detection: z.enum(["warn", "terminate", "off"]).default("warn"),
+  /**
+   * Whether `orch_integrate(action: "apply")` may write a staged patch into the main working tree. With false, check,
+   * stage and discard still work, but apply is refused with SANDBOX_POLICY_VIOLATION.
+   */
+  allow_integrate_apply: z.boolean().default(true),
 });
 
 const entityMetadata = {

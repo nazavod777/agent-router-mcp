@@ -1,6 +1,6 @@
 import type { HarnessConfig } from "../config/schema.js";
 import { DRIVER_METADATA, type DriverKind } from "../drivers.js";
-import type { HarnessHealth, ProgressCheckpoint, RunMode, SecurityGuarantee } from "../types.js";
+import type { HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee } from "../types.js";
 import {
   BoundedMessages, assertArgvPromptFits, assertCommandLineFits, assertSandboxExtraArgs, createJsonResultParser, createNdjsonParser,
   extractClaudeLikeResult, extractContentText, isToolTrafficEvent, outputModeFor, versionAtLeast, withInlineSystemContext,
@@ -11,7 +11,7 @@ import {
   mapEffortWith, PARSER_BUFFER_LIMIT_BYTES, probeBinaryAndVersion, requireLaunch, resolveBinary, tryParseJson,
   verifyBinaryIdentity, type IdentityVerdict, type JsonObject,
 } from "./probe-utils.js";
-import type { AdapterStreamParser, BuildInvocationInput, BuiltInvocation, CliAdapter } from "./types.js";
+import type { AdapterStreamParser, BuildInvocationInput, BuiltInvocation, CliAdapter, StreamParserOptions } from "./types.js";
 
 /** Cursor's own build ids look like `2025.09.18-7ae6800`; a generic `agent` binary does not print one. */
 const CURSOR_VERSION_PATTERN = /^\d{4}\.\d{2}\.\d{2}-[a-f0-9]+$/;
@@ -117,7 +117,7 @@ export abstract class ExperimentalAdapter implements CliAdapter {
 
   abstract buildInvocation(input: BuildInvocationInput): Promise<BuiltInvocation>;
 
-  createStreamParser(): AdapterStreamParser {
+  createStreamParser(_options?: StreamParserOptions): AdapterStreamParser {
     return createJsonResultParser({ label: this.label, extract: extractClaudeLikeResult });
   }
 }
@@ -147,7 +147,8 @@ function structuredErrorMessage(error: unknown): string | undefined {
 
 export function createAssistantEventParser(
   label: string,
-): AdapterStreamParser & { checkpoint(): ProgressCheckpoint; progressEvents(): number } {
+  options?: StreamParserOptions,
+): AdapterStreamParser & { checkpoint(): ProgressCheckpoint; progressEvents(): number; liveProgress(): LiveProgressStats } {
   return createNdjsonParser({
     label,
     initial: () => ({ text: "", bytes: 0, errors: new BoundedMessages() }),
@@ -193,7 +194,7 @@ export function createAssistantEventParser(
       state.data.text += text;
       state.data.bytes += bytes;
     },
-  });
+  }, options);
 }
 
 export class CursorAdapter extends ExperimentalAdapter {
@@ -290,7 +291,7 @@ export class KiroAdapter extends ExperimentalAdapter {
     return this.finalize(result);
   }
 
-  override createStreamParser() { return createAssistantEventParser(this.label); }
+  override createStreamParser(options?: StreamParserOptions) { return createAssistantEventParser(this.label, options); }
 }
 
 export class FxAdapter extends ExperimentalAdapter {
@@ -368,5 +369,5 @@ export class MuseAdapter extends ExperimentalAdapter {
     return this.finalize(result);
   }
 
-  override createStreamParser() { return createAssistantEventParser(this.label); }
+  override createStreamParser(options?: StreamParserOptions) { return createAssistantEventParser(this.label, options); }
 }

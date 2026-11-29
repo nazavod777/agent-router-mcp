@@ -35,6 +35,15 @@ const EXPECTATIONS: Record<string, (config: ConfigSnapshot) => void> = {
     });
     expect(model.efforts).toContain(model.default_effort);
   },
+  "evolution-defaults.toml": (config) => {
+    expect(config.defaults.stuck_detection).toBe("terminate");
+    expect(config.defaults.allow_integrate_apply).toBe(false);
+    expect(config.defaults_provenance.stuck_detection).toBe("overridden");
+    expect(config.defaults_provenance.allow_integrate_apply).toBe("overridden");
+    // Untouched defaults stay inherited.
+    expect(config.defaults.default_timeout_sec).toBe(900);
+    expect(config.defaults_provenance.default_timeout_sec).not.toBe("overridden");
+  },
   "preset-role.toml": (config) => {
     const preset = config.presets.balanced;
     expect(preset.roles.quick).toEqual({ harness: "claude", model: "claude-sonnet-5-5", effort: "medium" });

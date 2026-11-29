@@ -51,6 +51,16 @@ const definitions = {
     description: "Give an independent assessment of a proposed change or decision.",
     keywords: [/второе мнение|независим.{0,12}(?:оценк|проверк)|перепроверк/i, /second opinion|independent (?:review|assessment)|cross[- ]vendor/i],
   },
+  spec_review: {
+    defaultMode: "readonly", preferredTier: "deep", category: "review",
+    description: "Verify that a patch satisfies every stated requirement with no unrequested scope creep.",
+    keywords: [/соответстви.{0,12}(?:спец|требован)|проверк.{0,12}(?:спец|при[ёе]мк)/i, /spec(?:ification)? (?:review|compliance)|acceptance criteria|requirements? check/i],
+  },
+  judge: {
+    defaultMode: "readonly", preferredTier: "deep", category: "review",
+    description: "Blindly compare competing candidate patches against objective evidence and acceptance criteria.",
+    keywords: [/судья|сравнени.{0,12}кандидат|турнир/i, /\bjudge\b|tournament|best[- ]of[- ]n|candidate comparison/i],
+  },
   security: {
     defaultMode: "readonly", preferredTier: "deep", category: "review",
     description: "Audit trust boundaries, access control, and sensitive data handling.",
@@ -142,6 +152,8 @@ const ROLE_ALIASES: Record<string, string> = {
   sql_data: "data_sql",
   data_analysis: "data_sql",
   security_review: "security",
+  spec_compliance: "spec_review",
+  blind_judge: "judge",
   test_implementation: "testing",
   devops_terminal: "devops",
   ops_diagnosis: "devops",

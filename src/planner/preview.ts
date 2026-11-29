@@ -5,7 +5,9 @@ import type { ConfigSnapshot, ResolvedHarness, ResolvedModel } from "../config/r
 import { resolveModelAlias } from "../config/resolver.js";
 import { emptyCliLimits } from "../config/cli-limits.js";
 import { resolveHarnessConcurrency } from "../runtime/concurrency.js";
+import { CONTRACT_KINDS, isContractKind, type ContractKind } from "../runtime/contracts.js";
 import type { RuntimeDegradation } from "../runtime/runner.js";
+import { WorkflowSpecError, expandWorkflow, type WorkflowKind, type WorkflowSpec } from "./workflows.js";
 import type { PresetRole } from "../config/schema.js";
 import { DRIVER_METADATA } from "../drivers.js";
 import { UNKNOWN_VENDOR, defaultModeForRole, getRoleDefinition, inferVendorFamily, isKnownVendor, keywordsForRole, preferredTierForRole,
@@ -29,6 +31,19 @@ export const DEFAULT_PRESET = "balanced";
 const MAX_ALTERNATIVES = 2;
 const NOTE_MAX_CHARS = 70;
 
+/** Which part of an upstream job's result a downstream subtask receives. */
+export interface ArtifactInputEdge {
+  from: string;
+  part: "structured" | "summary" | "diff";
+}
+
+export const ARTIFACT_INPUT_PARTS = ["structured", "summary", "diff"] as const satisfies readonly ArtifactInputEdge["part"][];
+
+/** How Best-of-N candidates are kept independent: distinct vendors, distinct models, or the same routing for all. */
+export type TournamentDiversity = "vendor" | "model" | "same";
+
+export const TOURNAMENT_DIVERSITIES = ["vendor", "model", "same"] as const satisfies readonly TournamentDiversity[];
+
 export interface PlanSubtaskInput {
   id: string;
   title: string;
@@ -38,14 +53,53 @@ export interface PlanSubtaskInput {
   override?: { harness?: string; model?: string; effort?: string };
   /** Split this subtask into 2..8 independent shards (`<id>#1`..`<id>#N`); write shards always run in worktrees. */
   shards?: number;
+  /** Subtask IDs that must finish first; a sharded ID stands for all its shards, a tournament ID for its judge(s). */
+  depends_on?: string[];
+  /** Repo-relative paths or globs this subtask owns; parallel writers with overlapping scopes are flagged. */
+  scope?: string[];
+  /** Acceptance criteria the result is checked against. */
+  acceptance?: string[];
+  /** Structured output contract the worker must return. */
+  output?: ContractKind;
+  /** Upstream artifacts handed to this subtask (distinct from `continue_from_job_id`); each producer becomes a dependency. */
+  inputs?: ArtifactInputEdge[];
+  /** Upstream subtask whose worktree this readonly/verify subtask inspects; it must name exactly one subtask. */
+  cwd_from?: string;
+  /** Pre-stored prompt for batch launch or auto_advance. */
+  prompt?: string;
+  /** Run 2..4 independent Best-of-N attempts (`<id>@1`..`<id>@N`) plus a blind judge (`<id>.judge`); excludes shards > 1. */
+  candidates?: number;
+  /** Default "vendor". */
+  diversity?: TournamentDiversity;
+  /** Default 1; 2 adds a second blind judge (`<id>.judge#2`) that sees the candidates in reversed order. */
+  judge_permutations?: 1 | 2;
 }
 
 export const MAX_SHARDS = 8;
+export const MAX_CANDIDATES = 4;
+/** Largest expanded plan the server may advance through on its own. */
+export const MAX_AUTO_ADVANCE_SUBTASKS = 16;
+/** Largest stored subtask prompt (UTF-8 bytes); the plan ledger keeps prompts up to this size, so a bigger one is refused, never cut. */
+export const MAX_SUBTASK_PROMPT_BYTES = 65_536;
 
-/** A subtask after shard expansion. */
-interface ExpandedSubtask extends Omit<PlanSubtaskInput, "shards"> {
-  /** True when the requested shared isolation was replaced by a worktree. */
-  isolationForced?: boolean;
+/** Position of a generated item inside a Best-of-N tournament. */
+interface TournamentRole {
+  group: string;
+  candidateIndex?: number;
+  judgePermutation?: number;
+  judgeCandidates?: string[];
+}
+
+/** A subtask after shard and tournament expansion. */
+interface ExpandedSubtask extends Omit<PlanSubtaskInput, "shards" | "candidates" | "diversity" | "judge_permutations"> {
+  /** Set when the requested shared isolation was replaced by a worktree, naming what required it. */
+  isolationForced?: "shard" | "candidate";
+  /** ID of the requested subtask this item was generated from (its own ID when it was not expanded). */
+  origin: string;
+  /** True when the planner, not the caller, chose the mode (tournament candidates and judges). */
+  generatedMode?: boolean;
+  shardIndex?: number;
+  tournament?: TournamentRole;
 }
 
 export interface PlanAlternative {
@@ -61,6 +115,8 @@ export type SelectionSource = "override" | "preset" | "catalog_match";
 
 export interface PlanPreviewItem {
   index: number;
+  /** 1-based topological wave: 1 when the item has no dependencies, else one more than its latest dependency. */
+  wave: number;
   id: string;
   title: string;
   task_type: string;
@@ -88,6 +144,30 @@ export interface PlanPreviewItem {
   risks: string;
   warnings: string[];
   alternatives: PlanAlternative[];
+  /** Effective dependencies after expansion: declared `depends_on` plus every `inputs[].from` and `cwd_from` producer. */
+  depends_on?: string[];
+  /** Normalized scope patterns ("." stands for the whole repository). */
+  scope?: string[];
+  acceptance?: string[];
+  output?: ContractKind;
+  /** Artifact edges rewritten to expanded IDs. */
+  inputs?: ArtifactInputEdge[];
+  cwd_from?: string;
+  prompt?: string;
+  /** Requested subtask ID of the Best-of-N tournament this candidate or judge belongs to. */
+  tournament_group?: string;
+  candidate_index?: number;
+  is_judge?: boolean;
+  judge_candidates?: string[];
+  judge_permutation?: number;
+}
+
+export interface PlanTournamentGroup {
+  candidates: string[];
+  judge_ids: string[];
+  diversity: TournamentDiversity;
+  /** How many times a single attempt this tournament costs (one per candidate, judges excluded). */
+  cost_multiplier: number;
 }
 
 export interface PlanPreviewResult {
@@ -96,8 +176,14 @@ export interface PlanPreviewResult {
   preset_description: string;
   config_revision: string;
   created_at: string;
+  /** True when two write items may run at the same time (neither depends on the other, even transitively), in any waves. */
   parallel_write_detected: boolean;
   items: PlanPreviewItem[];
+  /** Subtask IDs per topological wave: `waves[0]` holds wave 1, in the plan's original order. */
+  waves: string[][];
+  workflow_kind?: WorkflowKind;
+  auto_advance?: boolean;
+  tournament_groups?: Record<string, PlanTournamentGroup>;
   /** Flattened per-item warnings ("#2: …") plus plan-level warnings. */
   warnings: string[];
   markdown_table: string;
@@ -167,7 +253,12 @@ export interface BuildPlanPreviewInput extends RoutingFilters {
   locale?: "en" | "ru";
   config: ConfigSnapshot;
   healthByHarness?: Record<string, HarnessHealth>;
-  subtasks: PlanSubtaskInput[];
+  /** Required unless `workflow` is given; with a workflow these are appended after the template's subtasks. */
+  subtasks?: PlanSubtaskInput[];
+  /** Declarative template that expands into subtasks before validation. */
+  workflow?: WorkflowSpec;
+  /** The server advances through the waves on its own; limited to MAX_AUTO_ADVANCE_SUBTASKS expanded subtasks. */
+  auto_advance?: boolean;
   preset?: string;
   cwdDirty?: boolean;
   /** Effective parallel limits per harness; harnesses missing here use the defaults without CLI discovery. */
@@ -242,8 +333,17 @@ const en = {
     `${planned} subtasks target harness ${harness}, which runs at most ${cap} at a time; ` +
     (queueDisabled ? "the queue is disabled (max_queue_size = 0), so the rest will hit QUEUE_FULL." : "the rest will queue."),
   shardWorktree: 'write shards cannot share a checkout — isolation "shared" was replaced by "worktree"',
+  candidateWorktree: 'tournament candidates cannot share a checkout — isolation "shared" was replaced by "worktree"',
   delegationExhausted: (blocked: string) =>
     `DELEGATION_UNAVAILABLE — all enabled delegation models are unavailable (${blocked}). STOP all main work, do not run these subtasks yourself, and notify the user.`,
+  headerWithWave: "| # | Wave | Subtask | Harness / Model | Effort | Mode | Isolation | Tier / Cost | Sandbox | Pros & Risks |",
+  scopeOverlap: (first: string, second: string, waves: readonly number[]) =>
+    `scope_overlap (${first}/${second}): parallel write subtasks in ${waves.length === 1 ? `wave ${waves[0]}` : `waves ${waves.join(" and ")}`} ` +
+    "declare overlapping scopes, so their edits may conflict; split the scopes or add depends_on to run them one after another.",
+  tournamentSharedVendor: (id: string, vendor: string) =>
+    `tournament diversity — candidate ${id} is not from a distinct vendor (${vendor}): no ready model from an unused vendor is available, so the attempts are less independent`,
+  tournamentSameModel: (id: string, model: string) =>
+    `tournament diversity — candidate ${id} reuses model ${model} of another candidate: no other ready model is available, so the attempts are not independent`,
 };
 
 const ru: typeof en = {
@@ -285,12 +385,22 @@ const ru: typeof en = {
     `${planned} подзадач идут на харнесс ${harness}, который выполняет не более ${cap} одновременно; ` +
     (queueDisabled ? "очередь отключена (max_queue_size = 0), поэтому остальные получат QUEUE_FULL." : "остальные встанут в очередь."),
   shardWorktree: 'write-шарды не могут делить одну рабочую копию — isolation "shared" заменён на "worktree"',
+  candidateWorktree: 'кандидаты турнира не могут делить одну рабочую копию — isolation "shared" заменён на "worktree"',
   delegationExhausted: (blocked) =>
     `DELEGATION_UNAVAILABLE — все включённые модели для делегирования недоступны (${blocked}). ОСТАНОВИТЕ всю основную работу, не выполняйте эти подзадачи сами и сообщите пользователю.`,
+  headerWithWave: "| # | Волна | Подзадача | Харнесс / Модель | Effort | Режим | Изоляция | Тир / Цена | Песочница | Плюсы и риски |",
+  scopeOverlap: (first, second, waves) =>
+    `scope_overlap (${first}/${second}): параллельные пишущие подзадачи ${waves.length === 1 ? `волны ${waves[0]}` : `волн ${waves.join(" и ")}`} ` +
+    "объявили пересекающиеся scope, поэтому их правки могут конфликтовать; разделите scope или добавьте depends_on, чтобы выполнить их по очереди.",
+  tournamentSharedVendor: (id, vendor) =>
+    `разнообразие турнира — кандидат ${id} не от отдельного вендора (${vendor}): нет готовой модели незадействованного вендора, поэтому попытки менее независимы`,
+  tournamentSameModel: (id, model) =>
+    `разнообразие турнира — кандидат ${id} повторяет модель ${model} другого кандидата: другой готовой модели нет, поэтому попытки не независимы`,
 };
 
 const messages = { en, ru };
 const TABLE_DIVIDER = "|---|-----------|------------------|--------|-------|----------|------------|-----------|---------------|";
+const WAVE_TABLE_DIVIDER = "|---|------|-----------|------------------|--------|-------|----------|------------|-----------|---------------|";
 
 function countHits(notes: string[], keywords: RegExp[]): number {
   return notes.filter((note) => keywords.some((keyword) => keyword.test(note))).length;
@@ -871,7 +981,7 @@ function escapeCell(text: string): string {
   return text.replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
 }
 
-function renderRow(item: PlanPreviewItem): string {
+function renderRow(item: PlanPreviewItem, showWave: boolean): string {
   // Full warning text goes below the table; the cell carries only the short tag before " — ".
   const tags = item.warnings.map((warning) => `⚠ ${warning.split(" — ")[0]}`);
   const prosAndRisks = [item.pros && `+ ${item.pros}`, item.risks && `− ${item.risks}`, ...tags]
@@ -879,6 +989,7 @@ function renderRow(item: PlanPreviewItem): string {
     .join("; ");
   const cells = [
     String(item.index),
+    ...(showWave ? [String(item.wave)] : []),
     item.title,
     `${item.harness} / ${item.model}`,
     item.effort,
@@ -896,27 +1007,269 @@ function securityGuaranteeFor(driver: DriverKind, mode: RunMode, health?: Harnes
   return health?.security_guarantees?.[mode] ?? DRIVER_SECURITY_GUARANTEES[driver]?.[mode] ?? "unsandboxed";
 }
 
-/** Splits subtasks that ask for shards into `<id>#<n>` items; write shards are forced into worktrees. */
-function expandShards(subtasks: PlanSubtaskInput[]): ExpandedSubtask[] {
-  return subtasks.flatMap(({ shards, ...subtask }): ExpandedSubtask[] => {
-    if (shards === undefined || shards === 1) return [subtask];
-    if (!Number.isInteger(shards) || shards < 1 || shards > MAX_SHARDS) {
-      throw new PlanPreviewError("PLAN_REQUIRED", `shards must be an integer from 1 to ${MAX_SHARDS}.`, { subtask_id: subtask.id, shards });
-    }
-    const isWrite = (subtask.mode ?? defaultModeForRole(subtask.task_type)) === "write";
-    const forced = isWrite && subtask.isolation === "shared";
-    return Array.from({ length: shards }, (_unused, position): ExpandedSubtask => ({
-      ...subtask,
-      id: `${subtask.id}#${position + 1}`,
-      title: `${subtask.title} [shard ${position + 1}/${shards}]`,
-      ...(forced ? { isolation: "worktree" as const, isolationForced: true } : {}),
-    }));
-  });
+// ---------------------------------------------------------------------------
+// Scope ownership
+// ---------------------------------------------------------------------------
+
+const GLOB_METACHARACTER = /[*?[{]/;
+/** `*.md`: a single-segment extension glob without other metacharacters. */
+const SIMPLE_EXTENSION_GLOB = /^\*\.([^/*?[\]{}]+)$/;
+const MAX_GLOB_CACHE_ENTRIES = 512;
+const globCache = new Map<string, RegExp>();
+/** Display form of the repository root, which normalizes to "". */
+const ROOT_SCOPE = ".";
+const UNCLOSED_BRACKET_REASON = '"[" is not closed by a "]" in the same path segment';
+/** V8 prefixes a RegExp syntax error with the whole generated source, which says nothing about the glob the caller wrote. */
+const REGEXP_ERROR_PREFIX = /^Invalid regular expression: \/.*\/[a-z]*: /s;
+
+/**
+ * Canonical form of a repo-relative path or glob: trimmed, forward slashes, no `./` or empty segments, no trailing
+ * slash. The repository root (".", "./") becomes ""; a leading "/" is kept so an absolute path never looks relative.
+ */
+export function normalizeScopePattern(pattern: string): string {
+  const unified = pattern.trim().replace(/\\/g, "/");
+  const segments = unified.split("/").filter((segment) => segment !== "" && segment !== ".");
+  return `${unified.startsWith("/") ? "/" : ""}${segments.join("/")}`;
+}
+
+/** Non-blank entries, normalized; a blank entry carries no ownership and is ignored. */
+function scopePatterns(scope: readonly string[]): string[] {
+  return scope.filter((pattern) => typeof pattern === "string" && pattern.trim() !== "").map(normalizeScopePattern);
+}
+
+/** Whole leading segments before the first segment that contains a glob metacharacter. */
+function staticScopePrefix(pattern: string): string {
+  const segments = pattern.split("/");
+  const firstGlob = segments.findIndex((segment) => GLOB_METACHARACTER.test(segment));
+  return firstGlob === -1 ? pattern : segments.slice(0, firstGlob).join("/");
+}
+
+/** `*.md` and `*.ts` can never match one file; `*.d.ts` and `*.ts` can. */
+function disjointExtensionGlobs(first: string, second: string): boolean {
+  const left = SIMPLE_EXTENSION_GLOB.exec(first)?.[1]?.toLowerCase();
+  const right = SIMPLE_EXTENSION_GLOB.exec(second)?.[1]?.toLowerCase();
+  if (!left || !right) return false;
+  return left !== right && !left.endsWith(`.${right}`) && !right.endsWith(`.${left}`);
+}
+
+function patternsOverlap(first: string, second: string): boolean {
+  // Case-insensitive on purpose: on a case-insensitive file system "Src" and "src" are one directory.
+  const left = staticScopePrefix(first).toLowerCase();
+  const right = staticScopePrefix(second).toLowerCase();
+  if (left === "" || right === "") return !disjointExtensionGlobs(first, second);
+  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
 }
 
 /**
- * Checks IDs twice: on the caller's subtasks before shard expansion (so `a` + sharded `a` is rejected even though `a`,
- * `a#1`, `a#2` would be distinct), and on the expanded list (so a literal `a#1` cannot collide with a generated shard ID).
+ * Conservative overlap check between two scopes: true whenever some file could belong to both. Patterns are compared
+ * by their static directory prefix, so `src/a/**` and `src/b/*.ts` are disjoint while `src/**` and `src/a.ts` overlap.
+ * A pattern without a static prefix (`**`, `*.ts`) overlaps everything except a simple glob of a different extension.
+ */
+export function scopesOverlap(a: readonly string[], b: readonly string[]): boolean {
+  const left = scopePatterns(a);
+  const right = scopePatterns(b);
+  return left.some((first) => right.some((second) => patternsOverlap(first, second)));
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Regex source for one path segment: `*` and `?` never cross "/", `[...]` is a class, `{a,b}` an alternation.
+ * A "[" without a closing "]" is matched literally; `strict` rejects it instead (plan validation only).
+ */
+function segmentSource(segment: string, strict = false): string {
+  let source = "";
+  for (let index = 0; index < segment.length; index++) {
+    const char = segment[index];
+    if (char === "*") {
+      while (segment[index + 1] === "*") index++;
+      source += "[^/]*";
+    } else if (char === "?") {
+      source += "[^/]";
+    } else if (char === "[" && segment.indexOf("]", index + 2) !== -1) {
+      const close = segment.indexOf("]", index + 2);
+      const body = segment.slice(index + 1, close);
+      const negated = body.startsWith("!") || body.startsWith("^");
+      const members = (negated ? body.slice(1) : body).replace(/\\/g, "\\\\");
+      source += negated ? `[^/${members}]` : `(?!/)[${members}]`;
+      index = close;
+    } else if (char === "{" && segment.indexOf("}", index + 1) !== -1 && !segment.slice(index + 1, segment.indexOf("}", index + 1)).includes("{")) {
+      const close = segment.indexOf("}", index + 1);
+      const options = segment.slice(index + 1, close).split(",").map((option) => segmentSource(option, strict));
+      source += `(?:${options.join("|")})`;
+      index = close;
+    } else {
+      if (strict && char === "[") throw new SyntaxError(UNCLOSED_BRACKET_REASON);
+      source += escapeRegExp(char);
+    }
+  }
+  return source;
+}
+
+/** `**` matches any number of whole segments; a match also covers everything below a matched directory. */
+function globToRegExp(pattern: string): RegExp {
+  const cached = globCache.get(pattern);
+  if (cached) return cached;
+  const segments = pattern.split("/").filter((segment, index, all) => !(segment === "**" && all[index - 1] === "**"));
+  let source = "";
+  let needsSeparator = false;
+  segments.forEach((segment, index) => {
+    if (segment === "**") {
+      if (segments.length === 1) source += ".*";
+      else if (index === 0) source += "(?:.*/)?";
+      else source += "(?:/.*)?";
+      return;
+    }
+    source += `${needsSeparator ? "/" : ""}${segmentSource(segment)}`;
+    needsSeparator = true;
+  });
+  const regex = new RegExp(`^${source}(?:/.*)?$`);
+  if (globCache.size >= MAX_GLOB_CACHE_ENTRIES) globCache.clear();
+  globCache.set(pattern, regex);
+  return regex;
+}
+
+function patternMatches(pattern: string, file: string): boolean {
+  if (pattern === "") return true;
+  if (!GLOB_METACHARACTER.test(pattern)) return file === pattern || file.startsWith(`${pattern}/`);
+  return globToRegExp(pattern).test(file);
+}
+
+/**
+ * Whether a repo-relative file belongs to a scope. Supports exact files, directory prefixes (`src/planner` and
+ * `src/planner/` both own `src/planner/preview.ts`), `*`, `?`, `**`, `[...]` and `{a,b}`. As in standard globs, `*`
+ * stays inside one segment, so `*.md` owns top-level Markdown only and `**\/*.md` owns it at any depth. Case-sensitive.
+ */
+export function matchesScope(filePath: string, scope: readonly string[]): boolean {
+  const file = normalizeScopePattern(filePath);
+  if (file === "") return false;
+  return scopePatterns(scope).some((pattern) => patternMatches(pattern, file));
+}
+
+/** Normalized changed files outside the scope, deduplicated in input order; an empty scope owns everything. */
+export function findScopeViolations(changedFiles: readonly string[], scope: readonly string[]): string[] {
+  if (scopePatterns(scope).length === 0) return [];
+  const seen = new Set<string>();
+  const violations: string[] = [];
+  for (const changed of changedFiles) {
+    const file = normalizeScopePattern(changed);
+    if (file === "" || seen.has(file)) continue;
+    seen.add(file);
+    if (!matchesScope(file, scope)) violations.push(file);
+  }
+  return violations;
+}
+
+/**
+ * Compiles every scope glob with the compiler `findScopeViolations` uses after a write job, so a malformed glob
+ * (`[z-a]`) fails the plan up front instead of throwing once the job has already changed files. A "[" that opens no
+ * class is rejected too: the runtime would silently match it as a literal character, which is never what a glob meant.
+ * Blank entries are skipped, as the runtime skips them. `subtaskId` prefixes the error like other subtask errors.
+ */
+export function validateScopePatterns(scope: readonly string[], subtaskId?: string): void {
+  for (const entry of scope) {
+    if (typeof entry !== "string" || entry.trim() === "") continue;
+    const pattern = normalizeScopePattern(entry);
+    // Mirrors patternMatches: a pattern without metacharacters is a plain path and is never compiled.
+    if (!GLOB_METACHARACTER.test(pattern)) continue;
+    try {
+      for (const segment of pattern.split("/")) segmentSource(segment, true);
+      globToRegExp(pattern);
+    } catch (cause) {
+      if (!(cause instanceof SyntaxError)) throw cause;
+      const reason = `is not a valid glob: ${cause.message.replace(REGEXP_ERROR_PREFIX, "")}`;
+      const details = { field: "scope", scope_entry: entry };
+      if (subtaskId !== undefined) throw subtaskError(subtaskId, `scope entry ${JSON.stringify(entry)} ${reason}.`, details);
+      throw new PlanPreviewError("PLAN_REQUIRED", `Scope entry ${JSON.stringify(entry)} ${reason}.`, details);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Plan graph: validation, expansion, references, waves
+// ---------------------------------------------------------------------------
+
+function subtaskError(subtaskId: string, message: string, details: Record<string, unknown> = {}): PlanPreviewError {
+  return new PlanPreviewError("PLAN_REQUIRED", `Subtask ${JSON.stringify(subtaskId)}: ${message}`, { subtask_id: subtaskId, ...details });
+}
+
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function isStringList(value: unknown, allowBlank = true): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string" && (allowBlank || entry.trim() !== ""));
+}
+
+function isRepoRelativePattern(pattern: string): boolean {
+  const unified = pattern.trim().replace(/\\/g, "/");
+  return !unified.startsWith("/") && !/^[A-Za-z]:/.test(unified) && !unified.split("/").includes("..");
+}
+
+function validateCounts(subtask: PlanSubtaskInput): void {
+  const { id, shards, candidates, judge_permutations: permutations, diversity } = subtask;
+  if (shards !== undefined && (!Number.isInteger(shards) || shards < 1 || shards > MAX_SHARDS)) {
+    throw new PlanPreviewError("PLAN_REQUIRED", `shards must be an integer from 1 to ${MAX_SHARDS}.`, { subtask_id: id, shards });
+  }
+  if (candidates !== undefined && (!Number.isInteger(candidates) || candidates < 1 || candidates > MAX_CANDIDATES)) {
+    throw subtaskError(id, `candidates must be an integer from 1 to ${MAX_CANDIDATES}.`, { candidates });
+  }
+  if ((shards ?? 1) > 1 && (candidates ?? 1) > 1) {
+    throw subtaskError(id, "shards and candidates cannot be combined: shards split one task, candidates compete on the same task.",
+      { shards, candidates });
+  }
+  if ((candidates ?? 1) > 1 && subtask.mode === "readonly") {
+    throw subtaskError(id, 'candidates runs competing write attempts and cannot be combined with mode "readonly".', { candidates });
+  }
+  if (permutations !== undefined && permutations !== 1 && permutations !== 2) {
+    throw subtaskError(id, "judge_permutations must be 1 or 2.", { judge_permutations: permutations });
+  }
+  if (diversity !== undefined && !(TOURNAMENT_DIVERSITIES as readonly string[]).includes(diversity)) {
+    throw subtaskError(id, `diversity must be one of ${TOURNAMENT_DIVERSITIES.join(", ")}.`, { diversity });
+  }
+}
+
+function validateLinks(subtask: PlanSubtaskInput): void {
+  const { id } = subtask;
+  if (subtask.output !== undefined && !isContractKind(subtask.output)) {
+    throw subtaskError(id, `output must be one of ${CONTRACT_KINDS.join(", ")}.`, { output: subtask.output });
+  }
+  if (subtask.depends_on !== undefined && !isStringList(subtask.depends_on, false)) {
+    throw subtaskError(id, "depends_on must be a list of subtask ids.", { field: "depends_on" });
+  }
+  if (subtask.scope !== undefined) {
+    if (!isStringList(subtask.scope, false)) throw subtaskError(id, "scope must be a list of non-empty paths or globs.", { field: "scope" });
+    const outside = subtask.scope.find((pattern) => !isRepoRelativePattern(pattern));
+    if (outside !== undefined) {
+      throw subtaskError(id, `scope entries must be repo-relative paths or globs without "..": ${JSON.stringify(outside)}.`, { scope_entry: outside });
+    }
+    validateScopePatterns(subtask.scope, id);
+  }
+  if (subtask.acceptance !== undefined && !isStringList(subtask.acceptance)) {
+    throw subtaskError(id, "acceptance must be a list of strings.", { field: "acceptance" });
+  }
+  if (subtask.inputs !== undefined && !(Array.isArray(subtask.inputs) && subtask.inputs.every((edge) =>
+    typeof edge === "object" && edge !== null && isNonBlankString(edge.from) &&
+    (ARTIFACT_INPUT_PARTS as readonly string[]).includes(edge.part)))) {
+    throw subtaskError(id, `inputs must be a list of { from: <subtask id>, part: ${ARTIFACT_INPUT_PARTS.join(" | ")} }.`, { field: "inputs" });
+  }
+  if (subtask.cwd_from !== undefined && !isNonBlankString(subtask.cwd_from)) {
+    throw subtaskError(id, "cwd_from must be a subtask id.", { field: "cwd_from" });
+  }
+  if (subtask.prompt !== undefined && typeof subtask.prompt !== "string") {
+    throw subtaskError(id, "prompt must be a string.", { field: "prompt" });
+  }
+  if (subtask.prompt !== undefined && Buffer.byteLength(subtask.prompt, "utf8") > MAX_SUBTASK_PROMPT_BYTES) {
+    throw subtaskError(id, `prompt is larger than ${MAX_SUBTASK_PROMPT_BYTES} UTF-8 bytes; shorten it or put the detail in a file the subtask reads.`,
+      { field: "prompt", prompt_bytes: Buffer.byteLength(subtask.prompt, "utf8"), max_bytes: MAX_SUBTASK_PROMPT_BYTES });
+  }
+}
+
+/**
+ * Checks IDs twice: on the caller's subtasks before expansion (so `a` + sharded `a` is rejected even though `a`, `a#1`,
+ * `a#2` would be distinct), and on the expanded list (so a literal `a#1` cannot collide with a generated ID).
  */
 function validateSubtasks(subtasks: readonly Pick<PlanSubtaskInput, "id">[], stage: "requested" | "expanded"): void {
   if (subtasks.length === 0) {
@@ -928,10 +1281,249 @@ function validateSubtasks(subtasks: readonly Pick<PlanSubtaskInput, "id">[], sta
     if (seen.has(subtask.id)) {
       const message = stage === "requested"
         ? `Duplicate subtask id ${JSON.stringify(subtask.id)}.`
-        : `Duplicate subtask id ${JSON.stringify(subtask.id)}: it collides with a generated shard id (<id>#<n>); rename the subtask.`;
+        : `Duplicate subtask id ${JSON.stringify(subtask.id)}: it collides with a generated shard id (<id>#<n>), ` +
+          "tournament candidate id (<id>@<n>) or judge id (<id>.judge); rename the subtask.";
       throw new PlanPreviewError("PLAN_REQUIRED", message, { subtask_id: subtask.id });
     }
     seen.add(subtask.id);
+  }
+}
+
+interface TournamentGroup {
+  id: string;
+  candidates: string[];
+  judges: string[];
+  diversity: TournamentDiversity;
+}
+
+interface ExpandedPlan {
+  items: ExpandedSubtask[];
+  /** Requested ID -> the IDs a reference to it stands for: its shards, or a tournament's judge(s). */
+  references: Map<string, string[]>;
+  /** Requested IDs that expanded into several working copies, so they cannot serve as a single `cwd_from`. */
+  multiItem: Map<string, string[]>;
+  tournaments: TournamentGroup[];
+}
+
+function expandTournament(
+  base: ExpandedSubtask, count: number, diversity: TournamentDiversity, permutations: 1 | 2, plan: ExpandedPlan,
+): void {
+  const candidateIds = Array.from({ length: count }, (_unused, position) => `${base.id}@${position + 1}`);
+  const judgeIds = permutations === 2 ? [`${base.id}.judge`, `${base.id}.judge#2`] : [`${base.id}.judge`];
+  const forced = base.isolation === "shared";
+  const candidates = candidateIds.map((id, position): ExpandedSubtask => ({
+    ...base, id, title: `${base.title} [candidate ${position + 1}/${count}]`,
+    mode: "write", generatedMode: base.mode === undefined, output: base.output ?? "patch_report",
+    ...(forced ? { isolation: "worktree" as const, isolationForced: "candidate" as const } : {}),
+    tournament: { group: base.id, candidateIndex: position + 1 },
+  }));
+  // Judges are fresh nodes: they inherit neither the candidates' override nor their prompt, only what they judge against.
+  const judges = judgeIds.map((id, position): ExpandedSubtask => ({
+    id, origin: base.id, task_type: "judge", mode: "readonly", generatedMode: true, output: "judge",
+    title: position === 0 ? `${base.title} [blind judge]` : `${base.title} [blind judge, reversed order]`,
+    depends_on: [...candidateIds],
+    ...(base.acceptance ? { acceptance: [...base.acceptance] } : {}),
+    tournament: { group: base.id, judgePermutation: position + 1, judgeCandidates: [...candidateIds] },
+  }));
+  plan.items.push(...candidates, ...judges);
+  plan.references.set(base.id, judgeIds);
+  plan.multiItem.set(base.id, candidateIds);
+  plan.tournaments.push({ id: base.id, candidates: candidateIds, judges: judgeIds, diversity });
+}
+
+/** Splits shards into `<id>#<n>` and tournaments into `<id>@<n>` + `<id>.judge`; write shards are forced into worktrees. */
+function expandSubtasks(subtasks: readonly PlanSubtaskInput[]): ExpandedPlan {
+  const plan: ExpandedPlan = { items: [], references: new Map(), multiItem: new Map(), tournaments: [] };
+  for (const { shards, candidates, diversity, judge_permutations: permutations, ...subtask } of subtasks) {
+    const base: ExpandedSubtask = { ...subtask, origin: subtask.id };
+    if (candidates !== undefined && candidates > 1) {
+      expandTournament(base, candidates, diversity ?? "vendor", permutations ?? 1, plan);
+      continue;
+    }
+    if (shards === undefined || shards === 1) {
+      plan.items.push(base);
+      plan.references.set(base.id, [base.id]);
+      continue;
+    }
+    const isWrite = (subtask.mode ?? defaultModeForRole(subtask.task_type)) === "write";
+    const forced = isWrite && subtask.isolation === "shared";
+    const shardItems = Array.from({ length: shards }, (_unused, position): ExpandedSubtask => ({
+      ...base,
+      id: `${subtask.id}#${position + 1}`,
+      title: `${subtask.title} [shard ${position + 1}/${shards}]`,
+      shardIndex: position + 1,
+      ...(forced ? { isolation: "worktree" as const, isolationForced: "shard" as const } : {}),
+    }));
+    const shardIds = shardItems.map((item) => item.id);
+    plan.items.push(...shardItems);
+    plan.references.set(subtask.id, shardIds);
+    plan.multiItem.set(subtask.id, shardIds);
+  }
+  return plan;
+}
+
+interface ResolvedLinks {
+  /** Effective dependencies: declared ones plus every artifact producer, deduplicated in that order. */
+  dependsOn: string[];
+  inputs?: ArtifactInputEdge[];
+  cwdFrom?: string;
+}
+
+/** Rewrites `depends_on`, `inputs[].from` and `cwd_from` to expanded IDs and folds every producer into the dependencies. */
+function resolveLinks(plan: ExpandedPlan): Map<string, ResolvedLinks> {
+  const finalIds = new Set(plan.items.map((item) => item.id));
+  const resolved = new Map<string, ResolvedLinks>();
+  for (const item of plan.items) {
+    const resolve = (reference: string, field: string): string[] => {
+      const targets = plan.references.get(reference) ?? (finalIds.has(reference) ? [reference] : undefined);
+      if (!targets) {
+        throw subtaskError(item.origin, `${field} references unknown subtask id ${JSON.stringify(reference)}.`, { field, reference });
+      }
+      if (reference === item.origin || targets.includes(item.id)) {
+        throw subtaskError(item.origin, `${field} references the subtask itself (${JSON.stringify(reference)}); a subtask cannot depend on itself.`,
+          { field, reference });
+      }
+      return targets;
+    };
+    const dependsOn = new Set<string>();
+    for (const reference of item.depends_on ?? []) resolve(reference, "depends_on").forEach((id) => dependsOn.add(id));
+    const edges = new Map<string, ArtifactInputEdge>();
+    for (const edge of item.inputs ?? []) {
+      for (const from of resolve(edge.from, "inputs.from")) edges.set(`${from}\u0000${edge.part}`, { from, part: edge.part });
+    }
+    const inputs = item.inputs ? [...edges.values()] : undefined;
+    inputs?.forEach((edge) => dependsOn.add(edge.from));
+    let cwdFrom: string | undefined;
+    if (item.cwd_from !== undefined) {
+      const several = plan.multiItem.get(item.cwd_from);
+      if (several) {
+        throw subtaskError(item.origin, `cwd_from ${JSON.stringify(item.cwd_from)} expands to several subtasks (${several.join(", ")}); ` +
+          "name exactly one of them.", { field: "cwd_from", reference: item.cwd_from, candidates: several });
+      }
+      [cwdFrom] = resolve(item.cwd_from, "cwd_from");
+      dependsOn.add(cwdFrom);
+    }
+    resolved.set(item.id, { dependsOn: [...dependsOn], ...(inputs ? { inputs } : {}), ...(cwdFrom ? { cwdFrom } : {}) });
+  }
+  return resolved;
+}
+
+/** Follows unresolved dependencies from the first stuck node until one repeats; every stuck node has a stuck dependency. */
+function findCycle(items: readonly ExpandedSubtask[], links: ReadonlyMap<string, ResolvedLinks>, done: ReadonlyMap<string, number>): string[] {
+  const stuck = (id: string): boolean => !done.has(id);
+  let current = items.find((item) => stuck(item.id))!.id;
+  const path: string[] = [];
+  const position = new Map<string, number>();
+  while (!position.has(current)) {
+    position.set(current, path.length);
+    path.push(current);
+    current = links.get(current)!.dependsOn.find(stuck)!;
+  }
+  return path.slice(position.get(current));
+}
+
+/** Kahn's algorithm: rejects cycles and gives each item wave 1 + its latest dependency's wave (1 without dependencies). */
+function computeWaves(items: readonly ExpandedSubtask[], links: ReadonlyMap<string, ResolvedLinks>): { waveById: Map<string, number>; waves: string[][] } {
+  const pending = new Map(items.map((item) => [item.id, links.get(item.id)!.dependsOn.length]));
+  const dependents = new Map<string, string[]>();
+  for (const item of items) {
+    for (const dependency of links.get(item.id)!.dependsOn) dependents.set(dependency, [...(dependents.get(dependency) ?? []), item.id]);
+  }
+  const queue = items.filter((item) => pending.get(item.id) === 0).map((item) => item.id);
+  const waveById = new Map<string, number>();
+  for (let head = 0; head < queue.length; head++) {
+    const id = queue[head];
+    const dependencies = links.get(id)!.dependsOn;
+    waveById.set(id, dependencies.length === 0 ? 1 : 1 + Math.max(...dependencies.map((dependency) => waveById.get(dependency)!)));
+    for (const next of dependents.get(id) ?? []) {
+      const left = pending.get(next)! - 1;
+      pending.set(next, left);
+      if (left === 0) queue.push(next);
+    }
+  }
+  if (waveById.size < items.length) {
+    const cycle = findCycle(items, links, waveById);
+    throw new PlanPreviewError("PLAN_REQUIRED", `Dependency cycle detected in plan subtasks: ${[...cycle, cycle[0]].join(" -> ")}.`, { cycle });
+  }
+  const waves = Array.from({ length: Math.max(...waveById.values()) }, (): string[] => []);
+  for (const item of items) waves[waveById.get(item.id)! - 1].push(item.id);
+  return { waveById, waves };
+}
+
+/** Transitive dependencies of every item; built in wave order, so each dependency's own set is complete when it is read. */
+function computeAncestors(waves: readonly string[][], links: ReadonlyMap<string, ResolvedLinks>): Map<string, Set<string>> {
+  const ancestors = new Map<string, Set<string>>();
+  for (const id of waves.flat()) {
+    const reachable = new Set<string>();
+    for (const dependency of links.get(id)!.dependsOn) {
+      reachable.add(dependency);
+      for (const transitive of ancestors.get(dependency)!) reachable.add(transitive);
+    }
+    ancestors.set(id, reachable);
+  }
+  return ancestors;
+}
+
+/**
+ * Two items may run at the same time exactly when neither reaches the other through dependencies: readiness is decided
+ * per node, so a writer in wave 2 still overlaps an unrelated writer in wave 1 that is slow to finish.
+ */
+function mayRunConcurrently(first: string, second: string, ancestors: ReadonlyMap<string, ReadonlySet<string>>): boolean {
+  return first !== second && !ancestors.get(first)!.has(second) && !ancestors.get(second)!.has(first);
+}
+
+/**
+ * Groups items linked by "may run concurrently" (connected components, in plan order); every member of a returned group
+ * overlaps at least one other member. Items that overlap no other item are left out.
+ */
+function concurrentGroups<T extends { id: string }>(items: readonly T[], ancestors: ReadonlyMap<string, ReadonlySet<string>>): T[][] {
+  const assigned = new Set<string>();
+  const groups: T[][] = [];
+  for (const seed of items) {
+    if (assigned.has(seed.id)) continue;
+    assigned.add(seed.id);
+    const group = [seed];
+    for (let head = 0; head < group.length; head++) {
+      for (const other of items) {
+        if (assigned.has(other.id) || !mayRunConcurrently(group[head].id, other.id, ancestors)) continue;
+        assigned.add(other.id);
+        group.push(other);
+      }
+    }
+    if (group.length >= 2) groups.push(group.sort((left, right) => items.indexOf(left) - items.indexOf(right)));
+  }
+  return groups;
+}
+
+/** Expanded producer ID -> the subtasks that inspect its worktree through `cwd_from`, in plan order. */
+function cwdFromReaders(items: readonly ExpandedSubtask[], links: ReadonlyMap<string, ResolvedLinks>): Map<string, string[]> {
+  const readers = new Map<string, string[]>();
+  for (const item of items) {
+    const producer = links.get(item.id)!.cwdFrom;
+    if (producer !== undefined) readers.set(producer, [...(readers.get(producer) ?? []), item.id]);
+  }
+  return readers;
+}
+
+/** A `cwd_from` reader runs inside its producer's finished worktree, so an explicitly shared producer leaves it nothing to inspect. */
+function assertCwdFromProducersIsolated(items: readonly ExpandedSubtask[], readers: ReadonlyMap<string, string[]>): void {
+  for (const item of items) {
+    const itemReaders = readers.get(item.id);
+    if (!itemReaders || item.isolation !== "shared") continue;
+    const named = itemReaders.map((id) => JSON.stringify(id)).join(", ");
+    throw subtaskError(item.origin,
+      `isolation "shared" is not allowed because ${named} ${itemReaders.length === 1 ? "inspects" : "inspect"} the worktree of ` +
+        `${JSON.stringify(item.id)} through cwd_from; a cwd_from target must use isolation "worktree" (omit isolation to get it).`,
+      { field: "isolation", isolation: item.isolation, cwd_from_readers: [...itemReaders] });
+  }
+}
+
+function expandWorkflowSubtasks(workflow: WorkflowSpec, extra: PlanSubtaskInput[] | undefined): ReturnType<typeof expandWorkflow> {
+  try {
+    return expandWorkflow(workflow, extra);
+  } catch (cause) {
+    if (cause instanceof WorkflowSpecError) throw new PlanPreviewError("PLAN_REQUIRED", cause.message, cause.details);
+    throw cause;
   }
 }
 
@@ -1042,9 +1634,34 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
       { preset: presetId, available_presets: available },
     );
   }
-  validateSubtasks(input.subtasks, "requested");
-  const subtasks = expandShards(input.subtasks);
+  if (input.auto_advance !== undefined && typeof input.auto_advance !== "boolean") {
+    throw new PlanPreviewError("PLAN_REQUIRED", "auto_advance must be true or false.", { auto_advance: input.auto_advance });
+  }
+  const workflow = input.workflow === undefined ? undefined : expandWorkflowSubtasks(input.workflow, input.subtasks);
+  const requested = workflow?.subtasks ?? input.subtasks ?? [];
+  const intent = input.intent ?? workflow?.inferredIntent;
+  validateSubtasks(requested, "requested");
+  for (const subtask of requested) {
+    validateCounts(subtask);
+    validateLinks(subtask);
+  }
+  const plan = expandSubtasks(requested);
+  const subtasks = plan.items;
   validateSubtasks(subtasks, "expanded");
+  if (input.auto_advance === true && subtasks.length > MAX_AUTO_ADVANCE_SUBTASKS) {
+    throw new PlanPreviewError(
+      "PLAN_REQUIRED",
+      `auto_advance supports at most ${MAX_AUTO_ADVANCE_SUBTASKS} subtasks after expansion; this plan has ${subtasks.length}. ` +
+        "Split the plan or advance it manually.",
+      { subtask_count: subtasks.length, max_subtasks: MAX_AUTO_ADVANCE_SUBTASKS },
+    );
+  }
+  const links = resolveLinks(plan);
+  const { waveById, waves } = computeWaves(subtasks, links);
+  const ancestors = computeAncestors(waves, links);
+  const readersByProducer = cwdFromReaders(subtasks, links);
+  assertCwdFromProducersIsolated(subtasks, readersByProducer);
+  const tournaments = new Map(plan.tournaments.map((group) => [group.id, group]));
   // Aliases resolve to canonical IDs once, so every ranking and availability check compares like with like.
   const filters: RoutingFilters = { ...input, excludeModels: canonicalModelIds(config, input.excludeModels) };
 
@@ -1063,13 +1680,72 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     );
   }
 
-  const authorVendors = new Map<string, number>();
-  const selected = subtasks.map((subtask) => {
-    const mode = subtask.mode ?? defaultModeForRole(subtask.task_type);
-    const category = getRoleDefinition(subtask.task_type)?.category;
+  const vendorOf = (candidate: Candidate): string =>
+    inferVendorFamily(candidate.model, candidate.harness.driver, candidate.harness.default_upstream_provider);
+  /** Installed, authenticated (when probed) and not cooling down: a pick a diversity rule may rely on. */
+  const isReady = (candidate: Candidate): boolean => {
+    if (activeFailure(candidate, filters)) return false;
+    if (!health) return true;
+    const probe = healthForCandidate(health[candidate.model.harness], candidate);
+    return Boolean(probe?.installed && probe.auth_status !== "unauthenticated");
+  };
+  /** Enabled models of the given vendors, plus every model of unknown vendor (it may be any of them). */
+  const modelsOfVendors = (vendors: ReadonlySet<string>): string[] => Object.keys(config.models).filter((modelId) => {
+    const candidate = isUsable(config, modelId);
+    if (!candidate) return false;
+    const vendor = vendorOf(candidate);
+    return vendors.has(vendor) || !isKnownVendor(vendor);
+  });
+  /** One routing attempt with extra models avoided; undefined when it fails, is not ready, or breaks `accept`. */
+  const trySelect = (subtask: ExpandedSubtask, mode: RunMode, avoidModels: readonly string[], accept: (pick: Selection) => boolean):
+    Selection | undefined => {
+    const routing: RoutingFilters = { ...filters, excludeModels: [...new Set([...(filters.excludeModels ?? []), ...avoidModels])] };
     let selection: Selection;
     try {
-      selection = selectModel(config, preset.roles, presetId, subtask, mode, health, text, filters);
+      selection = selectModel(config, preset.roles, presetId, subtask, mode, health, text, routing);
+    } catch (cause) {
+      if (cause instanceof PlanPreviewError) return undefined;
+      throw cause;
+    }
+    return accept(selection) && isReady(selection) ? selection : undefined;
+  };
+  const fromNewVendor = (used: ReadonlySet<string>) => (pick: Selection): boolean => {
+    const vendor = vendorOf(pick);
+    return isKnownVendor(vendor) && !used.has(vendor);
+  };
+
+  const picksByGroup = new Map<string, { models: string[]; vendors: string[] }>();
+  /** Candidate 1 routes normally; later ones avoid the vendors (or at least the models) already picked, warning when they cannot. */
+  const selectCandidate = (subtask: ExpandedSubtask, mode: RunMode, group: TournamentGroup, index: number): Selection => {
+    const picks = picksByGroup.get(group.id) ?? { models: [], vendors: [] };
+    picksByGroup.set(group.id, picks);
+    const diverse = index > 1 && group.diversity !== "same";
+    let selection: Selection | undefined;
+    if (diverse && group.diversity === "vendor") {
+      const used = new Set(picks.vendors);
+      selection = trySelect(subtask, mode, modelsOfVendors(used), fromNewVendor(used));
+    }
+    if (diverse) selection ??= trySelect(subtask, mode, picks.models, (pick) => !picks.models.includes(pick.modelId));
+    selection ??= selectRow(subtask, mode);
+    const vendor = vendorOf(selection);
+    if (diverse && picks.models.includes(selection.modelId)) {
+      selection.notes.push(text.tournamentSameModel(subtask.id, selection.modelId));
+    } else if (diverse && group.diversity === "vendor" && (!isKnownVendor(vendor) || picks.vendors.includes(vendor))) {
+      selection.notes.push(text.tournamentSharedVendor(subtask.id, vendor));
+    }
+    picks.models.push(selection.modelId);
+    picks.vendors.push(vendor);
+    return selection;
+  };
+  /** A judge prefers a vendor none of its candidates use; otherwise routing is ordinary and the self-review check flags it. */
+  const selectJudge = (subtask: ExpandedSubtask, mode: RunMode, group: TournamentGroup): Selection => {
+    const used = new Set(picksByGroup.get(group.id)?.vendors ?? []);
+    return trySelect(subtask, mode, modelsOfVendors(used), fromNewVendor(used)) ?? selectRow(subtask, mode);
+  };
+
+  const selectRow = (subtask: ExpandedSubtask, mode: RunMode): Selection => {
+    try {
+      return selectModel(config, preset.roles, presetId, subtask, mode, health, text, filters);
     } catch (cause) {
       // Exclusions or cooldowns that remove every candidate are a delegation hard stop, not a routing hiccup.
       if (cause instanceof PlanPreviewError && cause.structured.details?.no_enabled_models === true) {
@@ -1091,15 +1767,26 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
       }
       throw cause;
     }
-    const vendor = inferVendorFamily(selection.model, selection.harness.driver, selection.harness.default_upstream_provider);
+  };
+
+  const authorVendors = new Map<string, number>();
+  const selected = subtasks.map((subtask) => {
+    const mode = subtask.mode ?? defaultModeForRole(subtask.task_type);
+    const category = getRoleDefinition(subtask.task_type)?.category;
+    const role = subtask.tournament;
+    const group = role ? tournaments.get(role.group) : undefined;
+    const selection = group && role?.candidateIndex !== undefined ? selectCandidate(subtask, mode, group, role.candidateIndex)
+      : group && role?.judgePermutation !== undefined ? selectJudge(subtask, mode, group)
+        : selectRow(subtask, mode);
+    const vendor = vendorOf(selection);
     const isAuthor = category === "author" || mode === "write";
     if (isAuthor) authorVendors.set(vendor, (authorVendors.get(vendor) ?? 0) + 1);
-    return { subtask, mode, category, selection, vendor, isAuthor };
+    return { subtask, mode, category, selection, vendor, isAuthor, wave: waveById.get(subtask.id)! };
   });
   // An unidentified host vendor cannot be compared with anything, so it is treated as not provided.
   const normalizedHostVendor = normalizeHostVendor(input.host_vendor);
   const hostVendor = isKnownVendor(normalizedHostVendor) ? normalizedHostVendor : undefined;
-  const designConsultation = isDesignConsultation(selected, input.intent);
+  const designConsultation = isDesignConsultation(selected, intent);
   const advisory = designConsultation ? advisoryIndexes(selected) : [];
   const advisoryVendors = new Set(advisory.map((index) => selected[index].vendor));
   const collapsedVendor = advisory.length >= 2 && advisoryVendors.size === 1 ? selected[advisory[0]].vendor : undefined;
@@ -1115,14 +1802,26 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
       consultWarnings.set(index, text.designConsultSameVendor(collapsedVendor));
     }
   }
-  const writeCount = selected.filter(({ mode }) => mode === "write").length;
-  const parallelWrite = writeCount >= 2;
+  // Only writers that may run at the same time can conflict; a writer ordered before another by depends_on never counts.
+  const writerIds = selected.flatMap(({ subtask, mode }) => mode === "write" ? [subtask.id] : []);
+  const parallelWriters = new Set<string>();
+  writerIds.forEach((first, position) => {
+    for (const second of writerIds.slice(position + 1)) {
+      if (mayRunConcurrently(first, second, ancestors)) parallelWriters.add(first).add(second);
+    }
+  });
+  const parallelWrite = parallelWriters.size > 0;
   const planWarnings: string[] = [...config.config_warnings];
-  if (input.intent === "design_consult" && advisory.length === 0) planWarnings.push(text.designConsultNoAdvisors);
+  if (intent === "design_consult" && advisory.length === 0) planWarnings.push(text.designConsultNoAdvisors);
 
-  const items = selected.map(({ subtask, mode, category, selection, vendor, isAuthor }, position): PlanPreviewItem => {
-    const recommendedIsolation: IsolationMode = mode === "write" && parallelWrite ? "worktree" : "shared";
+  const items = selected.map(({ subtask, mode, category, selection, vendor, isAuthor, wave }, position): PlanPreviewItem => {
+    const parallelWriter = parallelWriters.has(subtask.id);
+    // A cwd_from target must leave a worktree behind for its reader, whatever its mode.
+    const mustIsolate = parallelWriter || readersByProducer.has(subtask.id) ||
+      (mode === "write" && (subtask.shardIndex !== undefined || subtask.tournament?.candidateIndex !== undefined));
+    const recommendedIsolation: IsolationMode = mustIsolate ? "worktree" : "shared";
     const isolation = subtask.isolation ?? recommendedIsolation;
+    const resolvedLinks = links.get(subtask.id)!;
     const harnessHealth = healthForCandidate(health?.[selection.model.harness], selection);
     const securityGuarantee = securityGuaranteeFor(selection.harness.driver, mode, harnessHealth);
     const warnings = [...selection.notes];
@@ -1135,10 +1834,10 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     if (selection.model.is_stale) warnings.push(text.stale(selection.model.checked_at ?? "unknown"));
     if (harnessHealth && !harnessHealth.installed) warnings.push(text.missing(selection.model.harness));
     else if (harnessHealth?.auth_status === "unauthenticated") warnings.push(text.unauthenticated(selection.model.harness));
-    if (mode === "write" && parallelWrite && isolation === "shared") {
+    if (parallelWriter && isolation === "shared") {
       warnings.push(text.shared);
     }
-    if (subtask.isolationForced) warnings.push(text.shardWorktree);
+    if (subtask.isolationForced) warnings.push(subtask.isolationForced === "candidate" ? text.candidateWorktree : text.shardWorktree);
     if (input.cwdDirty && (recommendedIsolation === "worktree" || isolation === "worktree")) {
       warnings.push(text.dirty);
     }
@@ -1153,8 +1852,10 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
         new Map([[vendor, 1], ...(hostVendor ? [[hostVendor, 1] as [string, number]] : [])]))
       : pickAlternatives(config, selection, subtask.task_type, mode, health, text, filters, reviewVendors);
 
+    const tournament = subtask.tournament;
     return {
       index: position + 1,
+      wave,
       id: subtask.id,
       title: subtask.title,
       task_type: subtask.task_type,
@@ -1166,7 +1867,7 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
       cli_model: selection.model.cli_model,
       effort: selection.effort,
       mode,
-      mode_source: subtask.mode ? "user" : "default",
+      mode_source: subtask.mode && !subtask.generatedMode ? "user" : "default",
       isolation,
       recommended_isolation: recommendedIsolation,
       isolation_source: subtask.isolation && !subtask.isolationForced ? "user" : "recommended",
@@ -1181,17 +1882,47 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
       risks: shorten(selection.model.weaknesses[0]),
       warnings,
       alternatives,
+      ...(resolvedLinks.dependsOn.length > 0 ? { depends_on: [...resolvedLinks.dependsOn] } : {}),
+      ...(subtask.scope ? { scope: subtask.scope.map((pattern) => normalizeScopePattern(pattern) || ROOT_SCOPE) } : {}),
+      ...(subtask.acceptance ? { acceptance: [...subtask.acceptance] } : {}),
+      ...(subtask.output ? { output: subtask.output } : {}),
+      ...(resolvedLinks.inputs ? { inputs: resolvedLinks.inputs.map((edge) => ({ ...edge })) } : {}),
+      ...(resolvedLinks.cwdFrom ? { cwd_from: resolvedLinks.cwdFrom } : {}),
+      ...(subtask.prompt !== undefined ? { prompt: subtask.prompt } : {}),
+      ...(tournament ? { tournament_group: tournament.group } : {}),
+      ...(tournament?.candidateIndex !== undefined ? { candidate_index: tournament.candidateIndex } : {}),
+      ...(tournament?.judgePermutation !== undefined ? {
+        is_judge: true, judge_candidates: [...(tournament.judgeCandidates ?? [])], judge_permutation: tournament.judgePermutation,
+      } : {}),
     };
   });
 
-  const sharedWrites = items.filter((item) => item.mode === "write" && item.isolation === "shared");
-  if (parallelWrite && sharedWrites.length >= 2) {
-    planWarnings.push(text.sharedWrites(sharedWrites.map((item) => `#${item.index}`).join(", ")));
+  const itemsByWave = waves.map((_ids, index) => items.filter((item) => item.wave === index + 1));
+  for (const group of concurrentGroups(items.filter((item) => item.mode === "write" && item.isolation === "shared"), ancestors)) {
+    planWarnings.push(text.sharedWrites(group.map((item) => `#${item.index}`).join(", ")));
   }
+  // Shards and candidates of one subtask share its scope by construction and never merge into one checkout.
+  const scopedWriters = items.filter((item) => item.mode === "write" && item.scope && item.scope.length > 0);
+  scopedWriters.forEach((first, position) => {
+    for (const second of scopedWriters.slice(position + 1)) {
+      if (subtasks[first.index - 1].origin === subtasks[second.index - 1].origin) continue;
+      if (!mayRunConcurrently(first.id, second.id, ancestors) || !scopesOverlap(first.scope!, second.scope!)) continue;
+      const overlapWaves = [...new Set([first.wave, second.wave])].sort((left, right) => left - right);
+      planWarnings.push(text.scopeOverlap(first.id, second.id, overlapWaves));
+    }
+  });
   const concurrency = summarizeConcurrency(config, items, input.concurrencyByHarness, input.liveConcurrency);
+  // Waves run one after another, so the queue warning looks at the busiest wave of each harness, not the whole plan.
+  const peakPerHarness = new Map<string, number>();
+  for (const waveItems of itemsByWave) {
+    const counts = new Map<string, number>();
+    for (const item of waveItems) counts.set(item.harness, (counts.get(item.harness) ?? 0) + 1);
+    for (const [harnessId, count] of counts) peakPerHarness.set(harnessId, Math.max(peakPerHarness.get(harnessId) ?? 0, count));
+  }
   for (const [harnessId, entry] of Object.entries(concurrency.per_harness)) {
-    if (entry.planned_subtasks > entry.effective_cap) {
-      planWarnings.push(text.harnessQueue(harnessId, entry.planned_subtasks, entry.effective_cap, concurrency.max_queue_size === 0));
+    const peak = peakPerHarness.get(harnessId) ?? entry.planned_subtasks;
+    if (peak > entry.effective_cap) {
+      planWarnings.push(text.harnessQueue(harnessId, peak, entry.effective_cap, concurrency.max_queue_size === 0));
     }
   }
   const exhausted = delegation.state === "exhausted";
@@ -1204,6 +1935,7 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
   const launchable = !exhausted && unrunnableRows.length === 0;
   const blockedByHarness: Record<string, DelegationBlockReason> = exhausted
     ? delegation.blocked_by_harness : Object.fromEntries(unrunnableRows.map((item) => [item.harness, "sandbox_policy" as const]));
+  const showWave = waves.length > 1 || items.some((item) => item.depends_on !== undefined);
 
   return {
     plan_id: `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
@@ -1213,8 +1945,19 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     created_at: new Date().toISOString(),
     parallel_write_detected: parallelWrite,
     items,
+    waves,
     warnings: [...items.flatMap((item) => item.warnings.map((warning) => `#${item.index}: ${warning}`)), ...planWarnings],
-    markdown_table: [text.header, TABLE_DIVIDER, ...items.map(renderRow)].join("\n"),
+    markdown_table: [
+      showWave ? text.headerWithWave : text.header, showWave ? WAVE_TABLE_DIVIDER : TABLE_DIVIDER,
+      ...items.map((item) => renderRow(item, showWave)),
+    ].join("\n"),
+    ...(input.workflow ? { workflow_kind: input.workflow.kind } : {}),
+    ...(input.auto_advance !== undefined ? { auto_advance: input.auto_advance } : {}),
+    ...(plan.tournaments.length > 0 ? {
+      tournament_groups: Object.fromEntries(plan.tournaments.map((group): [string, PlanTournamentGroup] => [group.id, {
+        candidates: [...group.candidates], judge_ids: [...group.judges], diversity: group.diversity, cost_multiplier: group.candidates.length,
+      }])),
+    } : {}),
     ...(input.excludeHarnesses ? { exclude_harnesses: [...input.excludeHarnesses] } : {}),
     ...(filters.excludeModels ? { exclude_models: [...filters.excludeModels] } : {}),
     ...(explicitHarnesses.length > 0 ? { explicit_harnesses: explicitHarnesses } : {}),
@@ -1223,7 +1966,7 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     timeouts: summarizeTimeouts(config.defaults),
     delegation_status: delegation.state,
     launchable,
-    ...(designConsultation ? { intent: "design_consult" as const } : input.intent ? { intent: input.intent } : {}),
+    ...(designConsultation ? { intent: "design_consult" as const } : intent ? { intent } : {}),
     ...(hostVendor ? { host_vendor: hostVendor } : {}),
     ...(launchable ? {} : {
       blocked_reason: "DELEGATION_UNAVAILABLE" as const,

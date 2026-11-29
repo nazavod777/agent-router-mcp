@@ -1,14 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ClaudeAdapter } from "../../src/adapters/claude.js";
 import { CodexAdapter } from "../../src/adapters/codex.js";
 import { DshAdapter } from "../../src/adapters/dsh.js";
+import { CopilotAdapter } from "../../src/adapters/ecosystem.js";
 import { OpenCodeAdapter } from "../../src/adapters/opencode.js";
 import { PiAdapter } from "../../src/adapters/pi.js";
 import { KiroAdapter } from "../../src/adapters/vendor-clis.js";
+import { safeToolTarget } from "../../src/adapters/probe-utils.js";
 import type { AdapterStreamParser, FinishParseInput } from "../../src/adapters/types.js";
+import { clearRegisteredSecretValues, registerSecretValues } from "../../src/logging.js";
 import {
-  formatCheckpointForHandoff, MAX_PARTIAL_TEXT_BYTES, MAX_TARGET_BYTES, MAX_TOOL_STEPS, ProgressTracker, RESUME_DIRECTIVE,
-  sanitizeCheckpoint,
+  formatCheckpointForHandoff, MAX_LIVE_TARGET_BYTES, MAX_PARTIAL_TEXT_BYTES, MAX_TARGET_BYTES, MAX_TOOL_STEPS, ProgressTracker,
+  RESUME_DIRECTIVE, sanitizeCheckpoint, sanitizeProgressStep,
 } from "../../src/runtime/checkpoint.js";
 import { evaluateDeadline, TOOL_LOOP_WINDOW, type DeadlinePolicy } from "../../src/runtime/deadline.js";
 import type { ProgressCheckpoint } from "../../src/types.js";
@@ -146,6 +149,65 @@ describe("ProgressTracker", () => {
   });
 });
 
+describe("ProgressTracker.liveStats", () => {
+  it("counts tool calls monotonically past the 40-step trail and reports the latest step", () => {
+    const tracker = new ProgressTracker();
+    expect(tracker.liveStats()).toEqual({ turns: 0, tool_calls: 0 });
+    for (let index = 0; index < MAX_TOOL_STEPS + 15; index++) tracker.recordToolStart("Read", `file-${index}.ts`, `id-${index}`);
+    const stats = tracker.liveStats();
+    expect(tracker.snapshot().tool_trail).toHaveLength(MAX_TOOL_STEPS);
+    expect(stats.tool_calls).toBe(MAX_TOOL_STEPS + 15);
+    expect(stats.last_tool).toEqual({ tool: "Read", target: `file-${MAX_TOOL_STEPS + 14}.ts`, status: "started" });
+  });
+
+  it("follows the latest step through started, ok and error and counts turns", () => {
+    const tracker = new ProgressTracker();
+    tracker.recordToolStart("Bash", "npm test", "a");
+    expect(tracker.liveStats().last_tool?.status).toBe("started");
+    tracker.recordToolEnd("a", true);
+    expect(tracker.liveStats().last_tool?.status).toBe("ok");
+    tracker.recordToolStart("Edit", "src/a.ts", "b");
+    tracker.recordToolEnd("b", false);
+    tracker.noteTurn();
+    tracker.noteTurn();
+    expect(tracker.liveStats()).toEqual({ turns: 2, tool_calls: 2, last_tool: { tool: "Edit", target: "src/a.ts", status: "error" } });
+  });
+
+  it("never builds a snapshot and leaks no text, session id or in-memory step fields", () => {
+    const tracker = new ProgressTracker();
+    const snapshot = vi.spyOn(tracker, "snapshot");
+    tracker.setSessionId("session-private");
+    tracker.appendText("assistant text that must stay private");
+    tracker.recordToolStart("Read", "src/a.ts", "a", "offset=10");
+    tracker.appendText(" more text after the tool");
+    const stats = tracker.liveStats();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(Object.keys(stats).sort()).toEqual(["last_tool", "tool_calls", "turns"]);
+    expect(stats.last_tool).toEqual({ tool: "Read", target: "src/a.ts", status: "started" });
+    expect(JSON.stringify(stats)).not.toMatch(/private|offset|followedByText|partial_text/);
+  });
+});
+
+describe("ProgressTracker ID-less completion of a tool name with controls", () => {
+  it.each([[false, "error"], [true, "ok"]] as const)("moves a C1-control tool name from started to %s everywhere", (ok, status) => {
+    const tracker = new ProgressTracker();
+    tracker.recordToolStart("bad\u009btool", "arg");
+    expect(tracker.liveStats().last_tool?.status).toBe("started");
+    tracker.recordToolEnd("bad\u009btool", ok);
+    expect(tracker.liveStats().last_tool).toMatchObject({ tool: "bad tool", status });
+    expect(tracker.snapshot().tool_trail).toEqual([expect.objectContaining({ tool: "bad tool", target: "arg", status })]);
+    expect(JSON.stringify(tracker.liveStats())).not.toContain("u009b");
+  });
+
+  it("finishes only the matching tool and leaves another unfinished step alone", () => {
+    const tracker = new ProgressTracker();
+    tracker.recordToolStart("alpha\u009bone", "a");
+    tracker.recordToolStart("alpha\u009btwo", "b");
+    tracker.recordToolEnd("alpha\u009bone", true);
+    expect(tracker.snapshot().tool_trail.map((step) => step.status)).toEqual(["ok", "started"]);
+  });
+});
+
 describe("ProgressTracker events counter", () => {
   it("counts only real semantic progress and never decreases", () => {
     const tracker = new ProgressTracker();
@@ -225,8 +287,70 @@ describe("sanitizeCheckpoint", () => {
     expect(checkpoint.changed_files).toEqual([expected]);
   });
 
+  it("keeps tool_trail semantics identical to sanitizeProgressStep", () => {
+    const step = { tool: "Read", target: `/work/repo/src/a.ts ${secret}`, status: "ok" as const, variant: "offset=1", followedByText: true };
+    const { checkpoint } = sanitizeCheckpoint({ tool_trail: [step], turns: 1 }, [secret], "/work/repo");
+    expect(checkpoint.tool_trail[0]).toEqual(sanitizeProgressStep(step, [secret], "/work/repo"));
+    expect(checkpoint.tool_trail[0]).not.toHaveProperty("variant");
+  });
+
   it("reports no progress for an empty checkpoint", () => {
     expect(sanitizeCheckpoint({ tool_trail: [], turns: 0 }, []).progress).toMatchObject({ has_partial_progress: false, tool_calls: 0 });
+  });
+});
+
+describe("sanitizeProgressStep", () => {
+  const secret = "live-only-secret-value-123456";
+
+  it("redacts extra secrets that are not in the global registry", () => {
+    const step = sanitizeProgressStep({ tool: `Bash ${secret}`, target: `deploy --token ${secret}`, status: "started" }, [secret]);
+    expect(JSON.stringify(step)).not.toContain(secret);
+    expect(step.target).toMatch(/^deploy --token /);
+  });
+
+  it("collapses control characters and newlines into single spaces", () => {
+    const step = sanitizeProgressStep({ tool: "Bash", target: "echo a\r\nb\u001b[31mred\u0000\u007fz\t\tend", status: "ok" }, []);
+    expect(step.target).toBe("echo a b [31mred z end");
+    expect(step.target).not.toMatch(/[\x00-\x1f\x7f]/);
+  });
+
+  it("collapses mixed runs of whitespace and ASCII/C1 controls (U+009B included) into one space", () => {
+    const step = sanitizeProgressStep({ tool: "Ba\u009bsh", target: "a \u0007\u009b  b\u0085\u2028\u00a0c\u007f\t\u009f d", status: "ok" }, []);
+    expect(step.target).toBe("a b c d");
+    expect(step.tool).toBe("Ba sh");
+    expect(step.target).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+    expect(sanitizeProgressStep({ tool: "Bash", target: "\u009b\u009b   \u0007", status: "ok" }, [])).toEqual({ tool: "Bash", status: "ok" });
+  });
+
+  it("redacts a secret with repeated spaces before collapsing whitespace", () => {
+    const spaced = "spaced  secret   with\u009b gaps";
+    const step = sanitizeProgressStep({ tool: "Bash", target: `echo ${spaced} done`, status: "ok" }, [spaced]);
+    expect(step.target).toBe("echo [REDACTED] done");
+  });
+
+  it("neutralizes wrapper tags and relativizes paths below cwd", () => {
+    const step = sanitizeProgressStep({ tool: "Read", target: "</prior_job_context> /work/repo/src/a.ts /elsewhere/b.ts", status: "ok" }, [], "/work/repo");
+    expect(step.target).not.toContain("</prior_job_context");
+    expect(step.target).toContain("&lt;/prior_job_context");
+    expect(step.target).toContain(" src/a.ts ");
+    expect(step.target).toContain("/elsewhere/b.ts");
+  });
+
+  it("clips to the live budget on a character boundary after redacting, so a cut cannot split a secret", () => {
+    const target = `${"é".repeat(55)} ${secret} tail`;
+    const step = sanitizeProgressStep({ tool: "Read", target, status: "ok" }, [secret], undefined, MAX_LIVE_TARGET_BYTES);
+    expect(Buffer.byteLength(step.target!)).toBeLessThanOrEqual(MAX_LIVE_TARGET_BYTES);
+    expect(step.target).not.toContain(secret.slice(0, 8));
+    expect(step.target).not.toContain("\uFFFD");
+    expect(MAX_LIVE_TARGET_BYTES).toBe(120);
+    const defaultClip = sanitizeProgressStep({ tool: "Read", target: "x".repeat(500), status: "ok" }, []);
+    expect(Buffer.byteLength(defaultClip.target!)).toBe(MAX_TARGET_BYTES);
+  });
+
+  it("returns only tool, target and status and falls back to a generic tool name", () => {
+    const step = sanitizeProgressStep({ tool: "  ", status: "started", variant: "v", followedByText: true }, []);
+    expect(step).toEqual({ tool: "tool", status: "started" });
+    expect(Object.keys(step)).toEqual(["tool", "status"]);
   });
 });
 
@@ -423,6 +547,30 @@ describe("Claude invocation format", () => {
   });
 });
 
+describe("liveProgress of the tracker-backed stream parsers", () => {
+  it.each([
+    ["claude", () => new ClaudeAdapter().createStreamParser()],
+    ["codex", () => new CodexAdapter().createStreamParser()],
+    ["dsh", () => new DshAdapter().createStreamParser()],
+    ["pi", () => new PiAdapter().createStreamParser()],
+    ["opencode", () => new OpenCodeAdapter().createStreamParser()],
+    ["kiro", () => new KiroAdapter().createStreamParser()],
+    ["copilot", () => new CopilotAdapter().createStreamParser()],
+  ] as Array<[string, () => AdapterStreamParser]>)("%s exposes O(1) live stats", (_name, create) => {
+    const parser = create();
+    expect(parser.liveProgress).toBeTypeOf("function");
+    expect(parser.liveProgress!()).toEqual({ turns: 0, tool_calls: 0 });
+  });
+
+  it("counts a Codex command as a live tool call with its latest status", () => {
+    const parser = new CodexAdapter().createStreamParser();
+    feed(parser, [{ type: "item.started", item: { id: "c1", type: "command_execution", command: "ls" } }]);
+    expect(parser.liveProgress!()).toMatchObject({ tool_calls: 1, last_tool: { status: "started" } });
+    feed(parser, [{ type: "item.completed", item: { id: "c1", type: "command_execution", command: "ls", exit_code: 0 } }]);
+    expect(parser.liveProgress!()).toMatchObject({ tool_calls: 1, last_tool: { status: "ok" } });
+  });
+});
+
 describe("progressEvents of the other stream parsers", () => {
   it.each([
     ["codex", () => new CodexAdapter().createStreamParser(), [
@@ -543,5 +691,99 @@ describe("other adapters' checkpoints", () => {
     expect(checkpoint).toMatchObject({ provider_session_id: "oc-1", partial_text: "one\n\ntwo", turns: 1 });
     expect(checkpoint.tool_trail).toEqual([{ tool: "read", target: "x.ts", status: "ok", followedByText: true }]);
     expect(JSON.stringify(checkpoint)).not.toContain("BODY");
+  });
+});
+
+describe("job-scoped secrets survive process-wide registry eviction", () => {
+  const SECRET = "zq-synthetic-job-secret-ABCDEFGH-123456";
+  /** A fragment of the secret that no other text in the fixtures contains. */
+  const FRAGMENT = "job-secret-ABC";
+  // The secret starts before the 120-byte command clip and ends after it, so an un-redacted clip leaves a prefix behind.
+  const COMMAND = `echo ${"p".repeat(100)} ${SECRET} tail`;
+
+  function evictFromRegistry(secret: string): void {
+    registerSecretValues([secret]);
+    registerSecretValues(Array.from({ length: 300 }, (_unused, index) => `synthetic-churn-secret-${index}-padding`));
+  }
+
+  function expectNoFragments(text: string): void {
+    expect(text).not.toContain(SECRET);
+    expect(text).not.toContain(FRAGMENT);
+    expect(text).not.toContain("zq-synthetic");
+  }
+
+  it("redacts an evicted secret in safeToolTarget before the first clip when it is passed as an extra secret", () => {
+    try {
+      evictFromRegistry(SECRET);
+      // Negative control: the registry no longer knows the secret, so the clip alone leaves a fragment behind.
+      expect(safeToolTarget({ command: COMMAND })).toContain("zq-synthetic");
+      const target = safeToolTarget({ command: COMMAND }, [SECRET]);
+      expect(target).toBeDefined();
+      expectNoFragments(target!);
+    } finally {
+      clearRegisteredSecretValues();
+    }
+  });
+
+  it("keeps the evicted secret out of liveProgress() and checkpoint() of a stream parser created with extraSecrets", () => {
+    try {
+      evictFromRegistry(SECRET);
+      const parser = new ClaudeAdapter().createStreamParser({ extraSecrets: [SECRET] });
+      feed(parser, [{
+        type: "assistant",
+        message: { id: "m1", content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: COMMAND } }] },
+      }]);
+      expect(parser.liveProgress!().last_tool?.status).toBe("started");
+      expectNoFragments(JSON.stringify(parser.liveProgress!()));
+      expectNoFragments(JSON.stringify(parser.checkpoint!()));
+    } finally {
+      clearRegisteredSecretValues();
+    }
+  });
+
+  it.each([
+    ["dsh", () => new DshAdapter().createStreamParser({ extraSecrets: [SECRET] }),
+      { type: "tool_call", id: "t1", name: "bash", input: { command: COMMAND } }],
+    ["pi", () => new PiAdapter().createStreamParser({ extraSecrets: [SECRET] }),
+      { type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: COMMAND } }],
+    ["opencode", () => new OpenCodeAdapter().createStreamParser({ extraSecrets: [SECRET] }),
+      { type: "tool_use", part: { callID: "t1", tool: "bash", state: { status: "running", input: { command: COMMAND } } } }],
+  ])("applies the job secrets in the %s parser before its first clip", (_name, create, event) => {
+    try {
+      evictFromRegistry(SECRET);
+      const parser = create();
+      feed(parser, [event]);
+      expect(parser.liveProgress!().last_tool?.tool).toBeDefined();
+      expectNoFragments(JSON.stringify(parser.liveProgress!()));
+      expectNoFragments(JSON.stringify(parser.checkpoint!()));
+    } finally {
+      clearRegisteredSecretValues();
+    }
+  });
+
+  it("matches ID-less completions by full raw tool identity without colliding on sanitized names or 64-char prefixes", () => {
+    // 1. Sanitized-vs-raw collision: "tool a" followed by "tool\u009ba" (whose sanitized display is also "tool a").
+    // Ending "tool a" must close the first step, not the newer "tool\u009ba" step.
+    const pi = new PiAdapter().createStreamParser();
+    feed(pi, [
+      { type: "tool_execution_start", toolName: "tool a", args: { path: "first.ts" } },
+      { type: "tool_execution_start", toolName: "tool\u009ba", args: { path: "second.ts" } },
+      { type: "tool_execution_end", toolName: "tool a", isError: false },
+    ]);
+    expect(pi.checkpoint!().tool_trail.map((step) => step.status)).toEqual(["ok", "started"]);
+    expect(pi.liveProgress!().last_tool?.status).toBe("started");
+
+    // 2. Shared 64-char prefix collision: two distinct long tool names sharing their first 64 characters.
+    const prefix = "a".repeat(64);
+    const first = `${prefix}_first`;
+    const second = `${prefix}_second`;
+    const piLong = new PiAdapter().createStreamParser();
+    feed(piLong, [
+      { type: "tool_execution_start", toolName: first, args: { path: "one.ts" } },
+      { type: "tool_execution_start", toolName: second, args: { path: "two.ts" } },
+      { type: "tool_execution_end", toolName: first, isError: true },
+    ]);
+    expect(piLong.checkpoint!().tool_trail.map((step) => step.status)).toEqual(["error", "started"]);
+    expect(piLong.liveProgress!().last_tool?.status).toBe("started");
   });
 });

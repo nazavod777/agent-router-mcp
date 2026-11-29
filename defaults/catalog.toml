@@ -8,7 +8,7 @@
 # - No preset uses `max` effort: on the measured models `max` costs several times more
 #   tokens and is often no better than `high`/`xhigh`.
 # - Review and security roles go to a different vendor or lab than the author role.
-# - Every preset maps all 23 built-in roles; every preset role points to an enabled model.
+# - Every preset maps all 25 built-in roles; every preset role points to an enabled model.
 
 schema_version = 1
 
@@ -1474,7 +1474,7 @@ enabled = true
 
 # ---------------------------------------------------------------------------
 # Presets — role -> (harness, model, effort)
-# Every preset maps all 23 built-in roles. No preset uses `max` effort.
+# Every preset maps all 25 built-in roles. No preset uses `max` effort.
 # ---------------------------------------------------------------------------
 
 [presets.balanced]
@@ -1505,6 +1505,8 @@ data_sql = { harness = "claude", model = "claude-sonnet-5-5", effort = "high" }
 writing = { harness = "claude", model = "claude-opus-5-5", effort = "medium" }
 long_context = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
 quick = { harness = "claude", model = "claude-haiku-5-5", effort = "low" }
+spec_review = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
+judge = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
 
 [presets.max-quality]
 description = "Maximum quality without max traps: Fable and Opus on high, Astra and Sol on xhigh, strict review by a different vendor, Kimi K3.1 Pro and Gemini Argon on large context and facts."
@@ -1534,6 +1536,8 @@ data_sql = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
 writing = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
 long_context = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
 quick = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }
+spec_review = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
+judge = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
 
 [presets.budget]
 description = "Most results per dollar: DeepSeek Flash and V4 Pro (dsh, sandboxed), Kimi K2.7 Code, GLM-5.3, Qwen 3.8 Flash, MiniMax M3.1 Flash, MiMo v2.6 Pro; Kimi K3.1 Pro only for large context."
@@ -1563,9 +1567,11 @@ data_sql = { harness = "pi", model = "pi-kimi-k2.7-code", effort = "medium" }
 writing = { harness = "pi", model = "pi-minimax-m3.1-flash", effort = "medium" }
 long_context = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
 quick = { harness = "pi", model = "pi-minimax-m3.1-flash", effort = "low" }
+spec_review = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
+judge = { harness = "pi", model = "pi-mimo-v2.6-pro", effort = "high" }
 
 [presets.open-weights]
-description = "No Western proprietary models: DeepSeek, Kimi, GLM, Qwen 3.8, MiniMax, and MiMo across all 23 roles. Review and security go to a different lab than the code author."
+description = "No Western proprietary models: DeepSeek, Kimi, GLM, Qwen 3.8, MiniMax, and MiMo across all 25 roles. Review and security go to a different lab than the code author."
 enabled = true
 
 [presets.open-weights.roles]
@@ -1592,6 +1598,8 @@ data_sql = { harness = "pi", model = "pi-qwen3.8-max", effort = "medium" }
 writing = { harness = "pi", model = "pi-minimax-m3.1-flash", effort = "medium" }
 long_context = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
 quick = { harness = "pi", model = "pi-minimax-m3.1-flash", effort = "low" }
+spec_review = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
+judge = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
 
 [presets.ui-sprint]
 description = "Interface sprint: Fable on design and UI, Sol on frontend code, Gemini Argon on visual review from screenshots, Qwen4 Max as a second opinion, Opus on architecture and independent review of Sol's code, Terra on fast checks."
@@ -1621,6 +1629,8 @@ data_sql = { harness = "claude", model = "claude-sonnet-5-5", effort = "high" }
 writing = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
 long_context = { harness = "pi", model = "pi-gemini-4-argon", effort = "medium" }
 quick = { harness = "codex", model = "gpt-6.1-terra", effort = "low" }
+spec_review = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
+judge = { harness = "pi", model = "pi-qwen4-max", effort = "high" }
 
 [presets.security-audit]
 description = "Defensive security audit: Opus on high and Astra on xhigh check each other, GLM-5.3 gives a second opinion from a different lab, Grok 4.7 on low does fast readonly recon without refusals, Sol handles the terminal, Kimi K3.1 Pro covers large context."
@@ -1650,6 +1660,8 @@ data_sql = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
 writing = { harness = "claude", model = "claude-opus-5-5", effort = "medium" }
 long_context = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
 quick = { harness = "claude", model = "claude-haiku-5-5", effort = "low" }
+spec_review = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
+judge = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
 
 [presets.deep-refactor]
 description = "Large multi-file migrations and refactors: Fable on high makes the change, Kimi K3.1 Pro holds the repository map in 1M, Astra and Sol on xhigh handle debugging and tests, and Astra also does the independent review from another vendor."
@@ -1679,6 +1691,8 @@ data_sql = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
 writing = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }
 long_context = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
 quick = { harness = "claude", model = "claude-haiku-5-5", effort = "medium" }
+spec_review = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
+judge = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
 
 [presets.fast-sprint]
 description = "Minimal latency and fast iterations: Sonnet and Sol on medium, Haiku and Terra on small tasks, DeepSeek Flash, GLM-5.3 Highspeed, MiniMax M3.1 Flash, and Grok 4.7 on low."
@@ -1708,3 +1722,5 @@ data_sql = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" 
 writing = { harness = "pi", model = "pi-minimax-m3.1-flash", effort = "low" }
 long_context = { harness = "dsh", model = "deepseek-flash", effort = "low" }
 quick = { harness = "claude", model = "claude-haiku-5-5", effort = "low" }
+spec_review = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
+judge = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }

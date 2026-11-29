@@ -141,13 +141,23 @@ export function gitEnvironment(jobId?: string, platform: NodeJS.Platform = proce
   return env;
 }
 
-/** Git environment that ignores the system and global config, so neither can add filters, hooks or other commands. */
+/** Inherited variables that would make Git run a command of the caller's choosing to reach a remote. */
+const GIT_REMOTE_COMMAND_ENV = ["GIT_SSH", "GIT_SSH_COMMAND"];
+
+/**
+ * Git environment that ignores the system and global config, so neither can add filters, hooks or other commands. It
+ * also never talks to a remote: every transport protocol is refused (`GIT_ALLOW_PROTOCOL` empty), a partial clone's
+ * promisor remote is never lazily fetched from (`GIT_NO_LAZY_FETCH`), and inherited SSH command overrides are dropped.
+ */
 export function isolatedGitEnvironment(
   jobId?: string, platform: NodeJS.Platform = process.platform, baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const env = gitEnvironment(jobId, platform, baseEnv);
   setEnvValue(env, "GIT_CONFIG_NOSYSTEM", "1", platform);
   setEnvValue(env, "GIT_CONFIG_GLOBAL", NULL_DEVICE, platform);
+  setEnvValue(env, "GIT_ALLOW_PROTOCOL", "", platform);
+  setEnvValue(env, "GIT_NO_LAZY_FETCH", "1", platform);
+  for (const name of GIT_REMOTE_COMMAND_ENV) deleteEnvValue(env, name, platform);
   return env;
 }
 

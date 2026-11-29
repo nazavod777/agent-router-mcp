@@ -7,7 +7,8 @@ import { redactSecrets } from "../logging.js";
 import { ProgressTracker } from "../runtime/checkpoint.js";
 import { getEnvValue } from "../runtime/guard.js";
 import { truncateUtf8 } from "../runtime/output.js";
-import type { HarnessHealth, ProgressCheckpoint, RunMode, SecurityGuarantee, UsageStats } from "../types.js";
+import type { NormalizedActionEvent } from "../runtime/stuck-detector.js";
+import type { HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, UsageStats } from "../types.js";
 import { BoundedMessages, assertSandboxExtraArgs } from "./parsers.js";
 import {
   BoundedLines,
@@ -33,17 +34,26 @@ import {
   writePrivateFile,
   type JsonObject,
 } from "./probe-utils.js";
-import type {
-  AdapterStreamParser,
-  BuildInvocationInput,
-  BuiltInvocation,
-  CliAdapter,
-  FinishParseInput,
-  ParsedAdapterResult,
+import {
+  actionOutcomeSignature,
+  BoundedEventQueue,
+  type AdapterStreamParser,
+  type AssistantTurnEvent,
+  type BuildInvocationInput,
+  type BuiltInvocation,
+  type CliAdapter,
+  type FinishParseInput,
+  type ParsedAdapterResult,
+  type StreamParserOptions,
 } from "./types.js";
 
 const LABEL = "Codex CLI";
 const LAST_MESSAGE_FILE = "codex-last-message.txt";
+const OUTPUT_SCHEMA_FILE = "output-schema.json";
+/** Only the end of a failed command's output is kept for its error signature: that is where the error usually is. */
+const ERROR_OUTPUT_TAIL_CHARS = 400;
+/** A command line can be long; the stall detector only needs enough of it to tell two actions apart. */
+const MAX_ACTION_TARGET_BYTES = 512;
 const EFFORT_SYNONYMS: Record<string, string> = {
   off: "none",
   "extra-high": "xhigh",
@@ -130,6 +140,8 @@ const MAX_FILE_CHANGES_PER_EVENT = 10;
 const MAX_OPEN_ITEMS = 128;
 /** Codex items that are real model work but neither a tool call nor an assistant message. */
 const NON_TOOL_ACTIVITY_TYPES: ReadonlySet<string> = new Set(["reasoning", "web_search", "todo_list"]);
+/** Codex items whose success changes files; commands are told apart by their output hash instead. */
+const MUTATING_ITEM_TYPES: ReadonlySet<string> = new Set(["file_change"]);
 
 /** Name and safe target of a tool-like Codex item; command output and file contents are never read. */
 function toolOfItem(item: JsonObject, itemType: string): Array<{ tool: string; target?: string }> {
@@ -156,8 +168,23 @@ function itemSucceeded(item: JsonObject, itemType: string): boolean {
   return asString(item.status) !== "failed";
 }
 
+/** The text a completed item's outcome is compared by: a failed command's exit code and output tail, a tool's error or result. */
+function itemOutcomeText(item: JsonObject, itemType: string, ok: boolean): string {
+  if (itemType === "command_execution") {
+    const output = asString(item.aggregated_output) ?? "";
+    if (ok) return output;
+    const exit = typeof item.exit_code === "number" ? `exit ${item.exit_code}` : "failed";
+    return `${exit}: ${output.slice(-ERROR_OUTPUT_TAIL_CHARS)}`;
+  }
+  if (itemType === "mcp_tool_call") {
+    if (!ok) return isObject(item.error) ? asString(item.error.message) ?? "mcp tool failed" : asString(item.error) ?? "mcp tool failed";
+    return item.result === undefined ? "" : JSON.stringify(item.result);
+  }
+  return ok ? "" : asString(item.status) ?? "failed";
+}
+
 class CodexStreamParser implements AdapterStreamParser {
-  private readonly tracker = new ProgressTracker();
+  private readonly tracker: ProgressTracker;
   /** Item id -> number of steps recorded at start, so a completion ends those steps instead of adding new ones. */
   private readonly openItems = new Map<string, number>();
   private readonly rawText = new BoundedLines();
@@ -167,6 +194,24 @@ class CodexStreamParser implements AdapterStreamParser {
   private lastAgentMessage = "";
   private readonly terminalErrors = new BoundedMessages();
   private readonly transientErrors = new BoundedMessages();
+  private readonly actionEvents = new BoundedEventQueue<NormalizedActionEvent>();
+  private readonly assistantTurns = new BoundedEventQueue<AssistantTurnEvent>();
+  /** A tool item started or finished since the last reported assistant turn. */
+  private toolSinceTurn = false;
+  /** Count of successful file edits, used as each edit's revision so distinct edits never look like one repeated action. */
+  private editSeq = 0;
+
+  constructor(extraSecrets: string[] = []) {
+    this.tracker = new ProgressTracker(extraSecrets);
+  }
+
+  drainActionEvents(): NormalizedActionEvent[] {
+    return this.actionEvents.drain();
+  }
+
+  drainAssistantTurns(): AssistantTurnEvent[] {
+    return this.assistantTurns.drain();
+  }
 
   pushLine(line: string): void {
     if (!line.trim()) {
@@ -189,6 +234,9 @@ class CodexStreamParser implements AdapterStreamParser {
       case "turn.completed":
         this.turnCompleted = true;
         if (isObject(event.usage)) this.usage = codexUsage(event.usage);
+        // A turn that ended on tool calls without a final message still counts as a turn that did work.
+        if (this.toolSinceTurn) this.assistantTurns.push({ textLength: 0, hadToolCall: true });
+        this.toolSinceTurn = false;
         break;
       case "turn.failed":
         this.terminalErrors.push(errorMessageOf(event));
@@ -206,6 +254,8 @@ class CodexStreamParser implements AdapterStreamParser {
           this.lastAgentMessage = truncateUtf8(redactSecrets(text), PARSER_BUFFER_LIMIT_BYTES).text;
           this.tracker.appendText(text);
           this.tracker.noteTurn();
+          this.assistantTurns.push({ textLength: text.length, hadToolCall: this.toolSinceTurn });
+          this.toolSinceTurn = false;
         } else {
           this.trackItem(event, true);
         }
@@ -224,6 +274,10 @@ class CodexStreamParser implements AdapterStreamParser {
     return this.tracker.events();
   }
 
+  liveProgress(): LiveProgressStats {
+    return this.tracker.liveStats();
+  }
+
   private trackItem(event: JsonObject, completed: boolean): void {
     const item = isObject(event.item) ? event.item : undefined;
     const itemType = item ? asString(item.type) ?? asString(item.item_type) : undefined;
@@ -234,6 +288,7 @@ class CodexStreamParser implements AdapterStreamParser {
       this.tracker.noteActivity();
       return;
     }
+    if (steps.length > 0) this.toolSinceTurn = true;
     if (!completed) {
       if (steps.length === 0) return;
       const tracked = id !== undefined && this.openItems.size < MAX_OPEN_ITEMS;
@@ -242,6 +297,7 @@ class CodexStreamParser implements AdapterStreamParser {
       return;
     }
     const ok = itemSucceeded(item, itemType);
+    this.recordActions(item, itemType, steps, ok);
     // The id leaves the open set on every completion, so a multi-step item can never pin a slot forever.
     const startedSteps = id === undefined ? undefined : this.openItems.get(id);
     if (id !== undefined) this.openItems.delete(id);
@@ -252,6 +308,31 @@ class CodexStreamParser implements AdapterStreamParser {
     for (const step of steps) {
       this.tracker.recordToolStart(step.tool, step.target);
       this.tracker.recordToolEnd(step.tool, ok);
+    }
+  }
+
+  /**
+   * One normalized action per completed step; the target is the same safe label the progress tracker records.
+   *
+   * A successful file change is new work even when it touches the same path again: Codex reports no diff, so each one
+   * gets its own edit revision, carried as the artifact fingerprint and as the outcome the repeat check compares.
+   * Failed edits get no revision, so the same failure repeating is still detected.
+   */
+  private recordActions(item: JsonObject, itemType: string, steps: Array<{ tool: string; target?: string }>, ok: boolean): void {
+    if (steps.length === 0) return;
+    const outcomeStatus = ok ? "ok" : "error";
+    const outcomeSignature = actionOutcomeSignature(outcomeStatus, itemOutcomeText(item, itemType, ok), (text) => redactSecrets(text));
+    const productiveEdit = ok && MUTATING_ITEM_TYPES.has(itemType);
+    for (const step of steps) {
+      const editRevision = productiveEdit ? `edit#${++this.editSeq}` : undefined;
+      const signature = editRevision === undefined ? outcomeSignature : [outcomeSignature, editRevision].filter(Boolean).join(":");
+      this.actionEvents.push({
+        tool: step.tool,
+        ...(step.target !== undefined ? { target: truncateUtf8(redactSecrets(step.target), MAX_ACTION_TARGET_BYTES).text } : {}),
+        outcomeStatus,
+        ...(signature !== undefined ? { outcomeSignature: signature } : {}),
+        ...(editRevision !== undefined ? { artifactFingerprint: editRevision } : {}),
+      });
     }
   }
 
@@ -296,7 +377,9 @@ class CodexStreamParser implements AdapterStreamParser {
     if (this.structuredEvents === 0) {
       return degradedOrParseError(LABEL, input, this.rawText.text(), "no JSONL events");
     }
-    return degradedOrParseError(LABEL, input, this.lastAgentMessage, "no turn.completed event");
+    return degradedOrParseError(LABEL, input, this.lastAgentMessage, "no turn.completed event", {
+      allowStdoutErrorClassification: false,
+    });
   }
 }
 
@@ -400,6 +483,76 @@ export async function readConfiguredMcpServerNames(env: NodeJS.ProcessEnv = proc
 function disabledMcpServersOverride(names: readonly string[]): string {
   const entries = names.map((name) => `${BARE_TOML_KEY.test(name) ? name : JSON.stringify(name)}={enabled=false}`);
   return `mcp_servers={${entries.join(",")}}`;
+}
+
+/**
+ * Keywords kept in the strict schema handed to `codex exec --output-schema`. Length and range bounds, `$schema`,
+ * `propertyNames` and the like are dropped: OpenAI Structured Outputs rejects or ignores several of them, and the host
+ * validates every answer against the full contract anyway, so the strict copy only needs the shape.
+ */
+const STRICT_SCHEMA_KEYWORDS: ReadonlySet<string> = new Set(["type", "properties", "required", "items", "enum", "anyOf", "description"]);
+const NULL_SCHEMA = { type: "null" } as const;
+
+function isSchemaObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function acceptsNull(schema: Record<string, unknown>): boolean {
+  const type = schema.type;
+  return type === "null" || (Array.isArray(type) && type.includes("null"))
+    || (Array.isArray(schema.anyOf) && schema.anyOf.some((branch) => isSchemaObject(branch) && acceptsNull(branch)));
+}
+
+/** Strict copy of one schema node, or undefined when the node cannot be expressed in strict mode. */
+function strictSchemaNode(node: unknown): Record<string, unknown> | undefined {
+  if (!isSchemaObject(node)) return undefined;
+  // A map (keys chosen by the model, such as `judge.per_candidate`) has no fixed property list: strict mode cannot say it.
+  if (node.patternProperties !== undefined || node.propertyNames !== undefined
+      || node.additionalProperties === true || isSchemaObject(node.additionalProperties)) return undefined;
+  const strict: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (STRICT_SCHEMA_KEYWORDS.has(key)) strict[key] = value;
+  }
+  if (node.const !== undefined) strict.enum = [node.const];
+  if (Array.isArray(node.anyOf)) {
+    const branches = node.anyOf.map(strictSchemaNode);
+    if (branches.some((branch) => branch === undefined)) return undefined;
+    strict.anyOf = branches;
+  }
+  const types = Array.isArray(node.type) ? node.type : [node.type];
+  if (types.includes("array")) {
+    const items = strictSchemaNode(node.items);
+    if (!items) return undefined;
+    strict.items = items;
+  }
+  if (types.includes("object")) {
+    if (!isSchemaObject(node.properties)) return undefined; // A free-form object is a map too.
+    const required = new Set(Array.isArray(node.required) ? node.required : []);
+    const properties: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(node.properties)) {
+      const property = strictSchemaNode(value);
+      if (!property) return undefined;
+      // Strict mode requires every key, so an optional one is spelled "may be null"; the host reads null as absent.
+      properties[key] = required.has(key) || acceptsNull(property) ? property : { anyOf: [property, NULL_SCHEMA] };
+    }
+    strict.properties = properties;
+    strict.required = Object.keys(properties);
+    strict.additionalProperties = false;
+  }
+  // An empty schema (any value) has no strict equivalent.
+  return strict.type === undefined && strict.anyOf === undefined && strict.enum === undefined ? undefined : strict;
+}
+
+/**
+ * The contract's JSON Schema rewritten for OpenAI Structured Outputs (`codex exec --output-schema`): every object is
+ * closed (`additionalProperties: false`) and lists every property in `required`, optional properties accept `null`, and
+ * unsupported keywords are dropped. Returns undefined when the schema has a dynamic map or another shape strict mode cannot
+ * express; the caller then omits the flag and relies on the fenced `orch_result` contract alone.
+ */
+export function toStrictCodexOutputSchema(schema: Record<string, unknown>): Record<string, unknown> | undefined {
+  const strict = strictSchemaNode(schema);
+  // The root of a strict schema must be an object, never a union.
+  return strict && strict.type === "object" ? strict : undefined;
 }
 
 const MULTI_AGENT_V2_KEY = "features.multi_agent_v2";
@@ -507,6 +660,15 @@ export class CodexAdapter implements CliAdapter {
       ...(isExplicitEffort(nativeEffort) ? ["-c", `model_reasoning_effort=${JSON.stringify(nativeEffort)}`] : []),
       "-o", outputFile,
     );
+    const tempFiles = [outputFile];
+    // A contract strict mode cannot express (a dynamic map) gets no flag: the fenced orch_result block still carries it.
+    const strictSchema = input.outputSchema ? toStrictCodexOutputSchema(input.outputSchema) : undefined;
+    if (strictSchema) {
+      // Codex reads the schema from a file; it holds no secrets but stays private like every per-job file.
+      const schemaFile = await writePrivateFile(input.jobDir, OUTPUT_SCHEMA_FILE, JSON.stringify(strictSchema));
+      tempFiles.push(schemaFile);
+      args.push("--output-schema", schemaFile);
+    }
     const warnings: string[] = codexWindowsWarnings(input.cwd, input.env ?? process.env);
     if (!input.inheritMcp) {
       args.push("-c", disabledMcpServersOverride(await readConfiguredMcpServerNames(input.env)));
@@ -522,13 +684,13 @@ export class CodexAdapter implements CliAdapter {
       stdin: input.prompt,
       outputFile,
       outputMode: args.includes("--json") ? "streaming" : "buffered",
-      tempFiles: [outputFile],
+      tempFiles,
       warnings,
       nativeEffort,
     };
   }
 
-  createStreamParser(): AdapterStreamParser {
-    return new CodexStreamParser();
+  createStreamParser(options?: StreamParserOptions): AdapterStreamParser {
+    return new CodexStreamParser(options?.extraSecrets);
   }
 }

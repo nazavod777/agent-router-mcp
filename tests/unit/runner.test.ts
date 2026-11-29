@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { classifiedFailure } from "../../src/adapters/probe-utils.js";
-import type { BuildInvocationInput, BuiltInvocation, CliAdapter, FinishParseInput } from "../../src/adapters/types.js";
+import type { AdapterStreamParser, BuildInvocationInput, BuiltInvocation, CliAdapter, FinishParseInput } from "../../src/adapters/types.js";
 import * as cliLimits from "../../src/config/cli-limits.js";
 import { ConfigManager } from "../../src/config/resolver.js";
 import { logger } from "../../src/logging.js";
@@ -15,7 +15,7 @@ import { formatMcpSummary, truncateUtf8 } from "../../src/runtime/output.js";
 import * as processTree from "../../src/runtime/process-tree.js";
 import { MAX_LINE_BYTES, OrchestratorRunner, type RunJobRequest } from "../../src/runtime/runner.js";
 import { withRepoLock } from "../../src/runtime/worktree.js";
-import type { JobRecord } from "../../src/types.js";
+import type { JobPhase, JobRecord } from "../../src/types.js";
 
 const IDLE_SCRIPT = "setInterval(() => {}, 1_000)";
 const OK_SCRIPT = 'console.log(JSON.stringify("done"))';
@@ -333,6 +333,10 @@ describe("OrchestratorRunner", () => {
     postTerminationDrainMs?: number;
     /** Gives the mock parser a semantic progress counter: it advances on every stdout line equal to "progress". */
     progressCounter?: boolean;
+    /** Extra live-telemetry hooks (`progressEvents`, `liveProgress`, `checkpoint`) merged into the mock parser. */
+    liveParser?: Partial<AdapterStreamParser>;
+    /** Called inside the mock parser's `finish`, i.e. after the child exited and before the job is terminal. */
+    onFinish?: () => void;
     /** Lowers the host-wide bound on waiting jobs (256 by default) so a test can reach it. */
     maxTotalQueued?: number;
     /** Written to the user config file as is, instead of a `[defaults]` table. */
@@ -356,7 +360,7 @@ describe("OrchestratorRunner", () => {
       createStreamParser() {
         const lines: string[] = [];
         let progress = 0;
-        return {
+        const parser: AdapterStreamParser = {
           pushLine(line) {
             if (!line) return;
             const text = JSON.parse(line) as string;
@@ -366,11 +370,14 @@ describe("OrchestratorRunner", () => {
           ...(options.progressCounter ? { progressEvents: () => progress } : {}),
           sanitizeLogLine: options.sanitizeLogLine,
           finish(input) {
+            options.onFinish?.();
             finishInputs.push(input);
             if (input.exitCode && input.stderrTail) return classifiedFailure("Mock", input, undefined, "NON_ZERO_EXIT", options.failureExtra);
             return { ok: input.exitCode === 0, summary: input.outputFileContent ?? lines.join("\n") };
           },
         };
+        // Copy descriptors, not values, so a test can install a throwing getter such as `liveProgress`.
+        return Object.defineProperties(parser, Object.getOwnPropertyDescriptors(options.liveParser ?? {}));
       },
     };
     runner = new OrchestratorRunner({
@@ -618,7 +625,7 @@ describe("OrchestratorRunner", () => {
     })();
     const jobIds = [job.job_id];
     const initial = await runner.waitForStatusDetailed({ jobIds, waitMs: 0 });
-    expect(initial.activity[job.job_id]).toEqual({ output_bytes: 0 });
+    expect(initial.activity[job.job_id]).toEqual({ output_bytes: 0, phase: "executing" });
 
     const stop = new AbortController();
     const onStateChange = vi.fn();
@@ -633,7 +640,7 @@ describe("OrchestratorRunner", () => {
       const later = Date.now() + 100;
       clock.mockReturnValue(later);
       expect(runner.getJobActivity(jobIds)[job.job_id]).toEqual({
-        output_bytes: Buffer.byteLength(stdout), last_output_ms_ago: 100,
+        output_bytes: Buffer.byteLength(stdout), last_output_ms_ago: 100, phase: "executing",
       });
 
       job.child.stderr.push(Buffer.from(stderr));
@@ -650,6 +657,271 @@ describe("OrchestratorRunner", () => {
       stop.abort();
       expect(await waiting).toMatchObject({ name: "AbortError" });
     }
+  });
+
+  describe("live worker activity", () => {
+    const LIVE_SECRET = "sk-live-activity-secret-0123456789";
+    const phasesOf = (): (JobPhase | undefined)[] => {
+      const ids = runner.listJobs().map((job) => job.job_id);
+      const activity = runner.getJobActivity(ids);
+      return ids.map((id) => activity[id].phase);
+    };
+
+    it("walks queued, preparing, executing, stopping and finalizing in memory without bumping versions or waking any_change", async () => {
+      const preparing: (JobPhase | undefined)[][] = [];
+      const finalizing: (JobPhase | undefined)[][] = [];
+      await configure({
+        defaults: "max_concurrency = 1",
+        build: () => { preparing.push(phasesOf()); return {}; },
+        onFinish: () => finalizing.push(phasesOf()),
+      });
+      const first = await runner.run({ ...runRequest, prompt: IDLE_SCRIPT, async: true });
+      await waitUntilSpawned(first.job_id);
+      const second = await runner.run({ ...runRequest, prompt: afterFile(join(root, "go"), OK_SCRIPT), async: true });
+      expect(preparing[0]).toEqual(["preparing"]);
+      expect(runner.getJobActivity([first.job_id, second.job_id])).toEqual({
+        [first.job_id]: { output_bytes: 0, phase: "executing" },
+        [second.job_id]: { output_bytes: 0, phase: "queued" },
+      });
+
+      const jobIds = [first.job_id, second.job_id];
+      const versions = jobIds.map((id) => runner.getJob(id)!.version);
+      const initial = await runner.waitForStatusDetailed({ jobIds, waitMs: 0 });
+      const onStateChange = vi.fn();
+      const waiting = runner.waitForStatusDetailed({ jobIds, until: "any_change", cursor: initial.cursor, waitMs: 200, onStateChange });
+      for (let read = 0; read < 5; read++) runner.getJobActivity(jobIds);
+      const quiet = await waiting;
+      expect(quiet).toMatchObject({ wakeReason: "deadline", changedJobIds: [], cursor: initial.cursor });
+      expect(onStateChange).not.toHaveBeenCalled();
+      expect(jobIds.map((id) => runner.getJob(id)!.version)).toEqual(versions);
+
+      // Cancelling marks the running job as stopping at once; a terminal job reports no phase at all.
+      const cancelling = runner.cancelJob(first.job_id);
+      expect(runner.getJobActivity([first.job_id])[first.job_id].phase).toBe("stopping");
+      await cancelling;
+      expect(runner.getJobActivity([first.job_id])[first.job_id]).not.toHaveProperty("phase");
+
+      await waitUntilSpawned(second.job_id);
+      await writeFile(join(root, "go"), "");
+      await waitUntilFinished(second.job_id);
+      expect(finalizing.at(-1)).toEqual([undefined, "finalizing"]);
+      expect(runner.getJobActivity(jobIds)[second.job_id]).not.toHaveProperty("phase");
+      expect(phasesOf()).toEqual([undefined, undefined]);
+    });
+
+    it("reports phase 'preparing' in the snapshot that wakes an any_change wait at admission, and phase-only steps stay silent", async () => {
+      let releaseBuild: () => void = () => undefined;
+      const buildGate = new Promise<void>((resolve) => { releaseBuild = resolve; });
+      let builds = 0;
+      const finalizing: { phase: JobPhase | undefined; version: number; meta: string; snapshot: Promise<{ cursor: string }> }[] = [];
+      let secondId = "";
+      await configure({
+        defaults: "max_concurrency = 1",
+        build: async () => { if (builds++ > 0) await buildGate; return {}; },
+        onFinish: () => {
+          const current = runner.getJob(secondId);
+          if (!current || current.status !== "running" || secondId === "") return;
+          finalizing.push({
+            phase: runner.getJobActivity([secondId])[secondId].phase, version: current.version,
+            meta: readFileSync(join(current.log_path, "meta.json"), "utf8"),
+            // A zero-wait read takes its snapshot synchronously, so this is the cursor exactly while finalizing.
+            snapshot: runner.waitForStatusDetailed({ jobIds: [secondId], waitMs: 0 }),
+          });
+        },
+      });
+      const first = await runner.run({ ...runRequest, prompt: IDLE_SCRIPT, async: true });
+      await waitUntilSpawned(first.job_id);
+      const second = await runner.run({ ...runRequest, prompt: afterFile(join(root, "phase-go"), OK_SCRIPT), async: true });
+      secondId = second.job_id;
+      const jobIds = [second.job_id];
+      const initial = await runner.waitForStatusDetailed({ jobIds, waitMs: 0 });
+      expect(initial.activity[second.job_id].phase).toBe("queued");
+
+      const waiting = runner.waitForStatusDetailed({ jobIds, until: "any_change", cursor: initial.cursor, waitMs: 5_000 });
+      await runner.cancelJob(first.job_id);
+      const woken = await waiting;
+      expect(woken.wakeReason).toBe("change");
+      expect(woken.changedJobIds).toEqual([second.job_id]);
+      expect(woken.jobs[0].status).toBe("running");
+      expect(woken.activity[second.job_id].phase).toBe("preparing");
+
+      // While the build is held, reading the phase or waiting changes nothing: no version, cursor or meta.json write.
+      const metaPath = join(runner.getJob(second.job_id)!.log_path, "meta.json");
+      const heldVersion = runner.getJob(second.job_id)!.version;
+      // meta.json is written shortly after a status change; wait until it caught up with the running record.
+      const metaCaughtUp = async (version: number): Promise<string> => {
+        for (let attempt = 0; attempt < 100; attempt++) {
+          const text = await readFile(metaPath, "utf8").catch(() => "");
+          if (text && (JSON.parse(text) as { version: number }).version === version) return text;
+          await setTimeout(20);
+        }
+        throw new Error(`meta.json never reached version ${version}`);
+      };
+      const heldMeta = await metaCaughtUp(heldVersion);
+      const held = await runner.waitForStatusDetailed({ jobIds, until: "any_change", cursor: woken.cursor, waitMs: 150 });
+      expect(held).toMatchObject({ wakeReason: "deadline", changedJobIds: [], cursor: woken.cursor });
+      expect(held.activity[second.job_id].phase).toBe("preparing");
+      expect(runner.getJob(second.job_id)!.version).toBe(heldVersion);
+      expect(await readFile(metaPath, "utf8")).toBe(heldMeta);
+
+      // preparing -> executing is published only by the pid update; executing -> finalizing is phase-only.
+      releaseBuild();
+      await waitUntilSpawned(second.job_id);
+      const executing = await runner.waitForStatusDetailed({ jobIds, waitMs: 0 });
+      expect(executing.activity[second.job_id].phase).toBe("executing");
+      const executingVersion = runner.getJob(second.job_id)!.version;
+      const executingMeta = await metaCaughtUp(executingVersion);
+      await writeFile(join(root, "phase-go"), "");
+      await waitUntilFinished(second.job_id);
+      expect(finalizing).toHaveLength(1);
+      const { snapshot, ...finalizingState } = finalizing[0];
+      expect(finalizingState).toEqual({ phase: "finalizing", version: executingVersion, meta: executingMeta });
+      // The cursor, like the version and meta.json, does not move on the phase-only executing -> finalizing step.
+      expect((await snapshot).cursor).toBe(executing.cursor);
+    });
+
+    it("clears the phase of a job cancelled while it is still queued", async () => {
+      await configure({ defaults: "max_concurrency = 1" });
+      const running = await runner.run({ ...runRequest, prompt: IDLE_SCRIPT, async: true });
+      await waitUntilSpawned(running.job_id);
+      const queued = await runner.run({ ...runRequest, async: true });
+      expect(runner.getJobActivity([queued.job_id])[queued.job_id].phase).toBe("queued");
+      await runner.cancelJob(queued.job_id);
+      expect(runner.getJob(queued.job_id)!.status).toBe("cancelled");
+      expect(runner.getJobActivity([queued.job_id])[queued.job_id]).not.toHaveProperty("phase");
+      await runner.cancelJob(running.job_id);
+    });
+
+    it("returns sanitized live turns, tool calls and the last tool, and reuses them until progressEvents() moves", async () => {
+      let events = 1;
+      let liveCalls = 0;
+      let checkpointCalls = 0;
+      let target = `${root}/src/a.ts ${LIVE_SECRET}\u001b[31m\nnext`;
+      let toolCalls = 57;
+      await configure({
+        env: { MOCK_API_KEY: LIVE_SECRET },
+        liveParser: {
+          progressEvents: () => events,
+          liveProgress: () => {
+            liveCalls += 1;
+            return {
+              turns: 4, tool_calls: toolCalls,
+              last_tool: { tool: "Read", target, status: "started", variant: "offset=1", followedByText: true },
+            };
+          },
+          checkpoint: () => {
+            checkpointCalls += 1;
+            return { partial_text: `private ${LIVE_SECRET}`, tool_trail: [], turns: 4, provider_session_id: "session-private" };
+          },
+        },
+      });
+      const job = await runner.run({ ...runRequest, prompt: IDLE_SCRIPT, async: true });
+      await waitUntilSpawned(job.job_id);
+      const version = runner.getJob(job.job_id)!.version;
+      const checkpointsBefore = checkpointCalls;
+
+      const first = runner.getJobActivity([job.job_id])[job.job_id];
+      expect(first).toMatchObject({ phase: "executing", turns: 4, tool_calls: 57, last_tool: { tool: "Read", status: "started" } });
+      // The secret is redacted, the path is relative to cwd, and control characters and newlines are gone.
+      expect(first.last_tool?.target).toMatch(/^src\/a\.ts /);
+      expect(first.last_tool?.target).not.toContain(LIVE_SECRET);
+      expect(first.last_tool?.target).not.toMatch(/[\x00-\x1f\x7f]/);
+      expect(first.last_tool).not.toHaveProperty("variant");
+      expect(first.last_tool).not.toHaveProperty("followedByText");
+      const serialized = JSON.stringify(first);
+      for (const forbidden of ["partial_text", "provider_session_id", "session-private", "private", LIVE_SECRET]) {
+        expect(serialized).not.toContain(forbidden);
+      }
+      expect(liveCalls).toBe(1);
+
+      // Same progressEvents() value: the cached, already sanitized stats are reused.
+      expect(runner.getJobActivity([job.job_id])[job.job_id]).toEqual(first);
+      runner.getJobActivity([job.job_id]);
+      expect(liveCalls).toBe(1);
+
+      // The counter moved: stats are read again and the live target is clipped to 120 bytes.
+      events += 1;
+      toolCalls = 58;
+      target = `${root}/${"é".repeat(200)}`;
+      const second = runner.getJobActivity([job.job_id])[job.job_id];
+      expect(liveCalls).toBe(2);
+      expect(second.tool_calls).toBe(58);
+      expect(Buffer.byteLength(second.last_tool!.target!)).toBeLessThanOrEqual(120);
+
+      expect(checkpointCalls).toBe(checkpointsBefore);
+      expect(runner.getJob(job.job_id)!.version).toBe(version);
+      await runner.cancelJob(job.job_id);
+      expect(runner.getJobActivity([job.job_id])[job.job_id]).toEqual({ output_bytes: 0 });
+    });
+
+    it("survives a parser that throws and stops reading its live stats for that job", async () => {
+      let liveCalls = 0;
+      let healthy = false;
+      await configure({
+        liveParser: {
+          progressEvents: () => liveCalls,
+          liveProgress: () => {
+            liveCalls += 1;
+            if (!healthy) throw new Error("parser exploded");
+            return { turns: 1, tool_calls: 1 };
+          },
+        },
+      });
+      const job = await runner.run({ ...runRequest, prompt: afterFile(join(root, "finish"), OK_SCRIPT), async: true });
+      await waitUntilSpawned(job.job_id);
+      const version = runner.getJob(job.job_id)!.version;
+
+      expect(runner.getJobActivity([job.job_id])[job.job_id]).toEqual({ output_bytes: 0, phase: "executing" });
+      expect(liveCalls).toBe(1);
+      healthy = true;
+      expect(runner.getJobActivity([job.job_id])[job.job_id]).toEqual({ output_bytes: 0, phase: "executing" });
+      expect(liveCalls).toBe(1);
+      expect(runner.getJob(job.job_id)!.version).toBe(version);
+
+      await writeFile(join(root, "finish"), "");
+      expect((await waitUntilFinished(job.job_id)).status).toBe("completed");
+    });
+
+    it("treats a throwing liveProgress getter as a broken parser and keeps status working", async () => {
+      let reads = 0;
+      const liveParser: Partial<AdapterStreamParser> = {
+        progressEvents: () => 1,
+        get liveProgress() {
+          reads += 1;
+          throw new Error("getter exploded");
+        },
+      };
+      await configure({ liveParser });
+      const job = await runner.run({ ...runRequest, prompt: afterFile(join(root, "getter-finish"), OK_SCRIPT), async: true });
+      await waitUntilSpawned(job.job_id);
+      expect(runner.getJobActivity([job.job_id])[job.job_id]).toEqual({ output_bytes: 0, phase: "executing" });
+      expect(reads).toBe(1);
+      // The parser is dropped for this job: later reads no longer touch the getter.
+      expect(runner.getJobActivity([job.job_id])[job.job_id]).toEqual({ output_bytes: 0, phase: "executing" });
+      expect(reads).toBe(1);
+      await writeFile(join(root, "getter-finish"), "");
+      expect((await waitUntilFinished(job.job_id)).status).toBe("completed");
+    });
+
+    it("hands out a fresh last_tool copy so a caller cannot corrupt the cached activity", async () => {
+      await configure({
+        liveParser: {
+          progressEvents: () => 7,
+          liveProgress: () => ({ turns: 1, tool_calls: 1, last_tool: { tool: "Read", target: "a.ts", status: "started" } }),
+        },
+      });
+      const job = await runner.run({ ...runRequest, prompt: IDLE_SCRIPT, async: true });
+      await waitUntilSpawned(job.job_id);
+      const fresh = runner.getJobActivity([job.job_id])[job.job_id];
+      fresh.last_tool!.tool = "Tampered";
+      fresh.last_tool!.target = "tampered";
+      const cached = runner.getJobActivity([job.job_id])[job.job_id];
+      expect(cached.last_tool).toEqual({ tool: "Read", target: "a.ts", status: "started" });
+      expect(cached.last_tool).not.toBe(fresh.last_tool);
+      cached.last_tool!.status = "error";
+      expect(runner.getJobActivity([job.job_id])[job.job_id].last_tool?.status).toBe("started");
+      await runner.cancelJob(job.job_id);
+    });
   });
 
   it("skips the state-change hook when the wait resolves at once and fires it while a settle window defers", async () => {
@@ -2425,7 +2697,7 @@ describe("OrchestratorRunner", () => {
         .resolves.toMatchObject({ status: "completed" });
     });
 
-    it("skips the worktree diff, with a warning, when the directory was swapped for a link during the run", async () => {
+    it("skips the worktree diff and fails the write job when the directory was swapped for a link during the run", async () => {
       await configure();
       const cwd = await createRepo();
       const job = await runner.run({
@@ -2433,7 +2705,10 @@ describe("OrchestratorRunner", () => {
         prompt: 'const fs = require("node:fs"); const here = process.cwd(); fs.renameSync(here, here + ".moved"); ' +
           'fs.symlinkSync(here + ".moved", here); console.log(JSON.stringify("ok"));',
       });
-      expect(job.status).toBe("completed");
+      // A write job whose result could not be collected must never report completed (Phase 0.1/0.2 artifact capture).
+      expect(job.status).toBe("failed");
+      expect(job.error).toMatchObject({ code: "ARTIFACT_COLLECTION_FAILED", retryable: false, safe_to_reroute: false });
+      expect(job.worktree?.artifact_status).toBe("failed");
       expect(job.warnings.join(" ")).toContain("Skipped collecting the worktree diff");
       expect(job.worktree?.changed_files).toBeUndefined();
       await expect(stat(join(job.log_path, "diff.patch"))).rejects.toMatchObject({ code: "ENOENT" });

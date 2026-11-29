@@ -1,0 +1,25 @@
+# Sparse user override for the plan DAG / worktree refinery safety defaults.
+#
+# Copy to the "User config" path printed by `agrmcp config path`
+# (default: ~/.config/orchestrator-mcp/models.toml), or apply the same
+# changes with `agrmcp config set defaults.stuck_detection terminate` and
+# `agrmcp config set defaults.allow_integrate_apply false`.
+# Store ONLY the fields you change; everything else is inherited.
+#
+# Verified by tests/unit/docs-examples.test.ts.
+
+schema_version = 1
+
+[defaults]
+# What to do when a running job keeps repeating itself (the same action and
+# outcome, the same error, an A/B loop, or turns without progress):
+#   "warn" (default)  attach a stall_signal to the job, keep it running
+#   "terminate"       stop a high-confidence loop as TIMEOUT with timeout_kind "loop"
+#                     and a ready error.resume (same model, narrower prompt)
+#   "off"             disable detection
+stuck_detection = "terminate"
+
+# Review-only host: false makes orch_integrate(action: "apply") fail with
+# SANDBOX_POLICY_VIOLATION, while check, stage, and discard keep working.
+# The default is true.
+allow_integrate_apply = false

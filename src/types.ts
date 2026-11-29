@@ -37,13 +37,49 @@ export type ErrorCode =
   | "NON_ZERO_EXIT"
   | "PARSE_ERROR"
   | "WORKTREE_ERROR"
+  | "ARTIFACT_COLLECTION_FAILED"
+  | "DEPENDENCY_PENDING"
+  | "INTEGRATION_CONFLICT"
+  | "TARGET_DIRTY"
   | "CANCELLED"
   | "INTERNAL_ERROR";
 
 export type FailureScope = "model" | "harness" | "job";
 
-/** Why a job was stopped for time: its soft limit, an idle stall, or the absolute hard cap. */
-export type TimeoutKind = "soft" | "idle" | "hard";
+/** Why a job was stopped for time: its soft limit, an idle stall, the absolute hard cap, or a detected stall loop. */
+export type TimeoutKind = "soft" | "idle" | "hard" | "loop";
+
+/** Whether the files a worker changed were captured completely into a commit. */
+export type ArtifactStatus = "complete" | "incomplete" | "failed";
+/** The kind of structured output a job is contracted to return. */
+export type ContractKind = "findings" | "verdict" | "patch_report" | "plan" | "judge";
+/** Result of checking a job's output against its contract. */
+export type ContractStatus = "valid" | "invalid" | "missing";
+/** The kind of unproductive behaviour the stall detector recognised. */
+export type StallPattern = "repeated_action_outcome" | "repeated_error" | "alternating_loop" | "progressless_monologue";
+
+export type StallSignal = {
+  pattern: StallPattern;
+  /** How many times the pattern repeated when it was detected. */
+  count: number;
+  action: "warn" | "terminate";
+  /** ISO-8601 timestamp. */
+  detected_at: string;
+  summary: string;
+  high_confidence?: boolean;
+};
+
+/** One recorded verification of a candidate change; `source` says who ran the check and so how far to trust it. */
+export type VerificationEvidence = {
+  status: "passed" | "failed" | "blocked" | "unverified";
+  source: "host" | "delegated_sandbox" | "self_reported";
+  candidate_sha?: string;
+  check_id?: string;
+  summary?: string;
+  /** ISO-8601 timestamp. */
+  recorded_at: string;
+};
+
 export type ConcurrencyScope = DefaultsConfig["concurrency_scope"];
 
 export interface SuggestedAlternative {
@@ -92,6 +128,17 @@ export interface ProgressToolStep {
   status: "started" | "ok" | "error" | "unknown";
 }
 
+/** Coarse in-memory lifecycle phase of a live job; never persisted and never part of `JobRecord`. */
+export type JobPhase = "queued" | "preparing" | "executing" | "stopping" | "finalizing";
+
+/** O(1) live counters read from a running parser: no partial text, no session id, only the latest tool step. */
+export interface LiveProgressStats {
+  turns: number;
+  /** Monotonic count of tool starts in this attempt (not capped at the checkpoint's tool trail size). */
+  tool_calls: number;
+  last_tool?: ProgressToolStep;
+}
+
 /** Bounded, redacted snapshot of what a job did before it stopped; persisted as `checkpoint.json`. */
 export interface ProgressCheckpoint {
   partial_text?: string;
@@ -130,6 +177,17 @@ export interface WorktreeInfo {
   diff_stat?: string;
   changed_files?: string[];
   relative_cwd?: string;
+  /** Commit that captured the worker's final state on the worktree branch. */
+  result_commit?: string;
+  /** Tree object ID of `result_commit`: identifies the exact file content independently of commit metadata. */
+  artifact_digest?: string;
+  artifact_status?: ArtifactStatus;
+  /** True when the captured change contains binary files (the textual diff cannot reproduce them). */
+  has_binary_files?: boolean;
+  /** Paths that were untracked in the worktree before they were captured into `result_commit`. */
+  untracked_files?: string[];
+  /** True once `result_commit` has been integrated into its target checkout. */
+  integrated?: boolean;
 }
 
 export interface JobResult {
@@ -140,6 +198,14 @@ export interface JobResult {
   duration_ms: number;
   usage?: UsageStats;
   parse_degraded?: boolean;
+  /** Parsed structured output when the job was contracted to return one. */
+  structured?: unknown;
+  contract?: ContractStatus;
+  contract_errors?: string[];
+  /** Ready-to-send `orch_run` call that asks the same job to repair a missing or invalid contract output. */
+  contract_repair?: { tool: "orch_run"; args: Record<string, unknown> };
+  /** Changed paths that fall outside the job's declared `scope`. */
+  scope_violations?: string[];
 }
 
 /** Live timeout state of a job; `effective_sec` grows when activity-based extensions are granted. */
@@ -205,6 +271,13 @@ export interface JobRecord {
   result?: JobResult;
   error?: StructuredError;
   progress?: JobProgressSummary;
+  stall_signal?: StallSignal;
+  /** Whether the CLI streams events the stall detector can read; "unavailable" means semantic stalls cannot be detected. */
+  semantic_visibility?: "streaming" | "unavailable";
+  verification?: VerificationEvidence;
+  contract_kind?: ContractKind;
+  /** Paths or path prefixes the job is allowed to change. */
+  scope?: string[];
 }
 
 export type NativeSubagentsState = "enabled" | "disabled_by_config" | "disabled_by_invocation" | "disabled_by_policy" | "unknown";

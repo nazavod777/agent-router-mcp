@@ -5,7 +5,7 @@ import type { HarnessConfig } from "../config/schema.js";
 import { redactSecrets } from "../logging.js";
 import { ProgressTracker } from "../runtime/checkpoint.js";
 import { getEnvValue } from "../runtime/guard.js";
-import type { HarnessHealth, ProgressCheckpoint, RunMode, SecurityGuarantee, UsageStats } from "../types.js";
+import type { HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, UsageStats } from "../types.js";
 import { BoundedMessages, assertSandboxExtraArgs } from "./parsers.js";
 import {
   BoundedLines,
@@ -39,6 +39,7 @@ import type {
   CliAdapter,
   FinishParseInput,
   ParsedAdapterResult,
+  StreamParserOptions,
 } from "./types.js";
 
 const LABEL = "DeepSeek Harness";
@@ -114,7 +115,7 @@ const TOOL_START_TYPES: ReadonlySet<string> = new Set(["tool_call", "tool_start"
 const TOOL_END_TYPES: ReadonlySet<string> = new Set(["tool_result", "tool_end"]);
 
 class DshStreamParser implements AdapterStreamParser {
-  private readonly tracker = new ProgressTracker();
+  private readonly tracker: ProgressTracker;
   private readonly rawText = new BoundedLines();
   private structuredEvents = 0;
   private final?: FinalEvent;
@@ -122,6 +123,10 @@ class DshStreamParser implements AdapterStreamParser {
   private readonly streamedText = new BoundedText();
   private usageTotal?: UsageStats;
   private usageComplete = true;
+
+  constructor(private readonly extraSecrets: string[] = []) {
+    this.tracker = new ProgressTracker(extraSecrets);
+  }
 
   pushLine(line: string): void {
     if (!line.trim()) {
@@ -154,7 +159,7 @@ class DshStreamParser implements AdapterStreamParser {
       const id = toolCallIdOf(event);
       const input = event.input ?? event.args ?? event.arguments;
       this.tracker.recordToolStart(asString(event.name) ?? asString(event.tool) ?? asString(event.toolName) ?? "tool",
-        safeToolTarget(input), id, safeToolVariant(input));
+        safeToolTarget(input, this.extraSecrets), id, safeToolVariant(input));
     } else if (TOOL_END_TYPES.has(event.type)) {
       const id = toolCallIdOf(event)
         ?? asString(event.name) ?? asString(event.tool) ?? asString(event.toolName);
@@ -168,6 +173,10 @@ class DshStreamParser implements AdapterStreamParser {
 
   progressEvents(): number {
     return this.tracker.events();
+  }
+
+  liveProgress(): LiveProgressStats {
+    return this.tracker.liveStats();
   }
 
   private recordStepUsage(raw: unknown): void {
@@ -432,7 +441,7 @@ export class DshAdapter implements CliAdapter {
     };
   }
 
-  createStreamParser(): AdapterStreamParser {
-    return new DshStreamParser();
+  createStreamParser(options?: StreamParserOptions): AdapterStreamParser {
+    return new DshStreamParser(options?.extraSecrets);
   }
 }

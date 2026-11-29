@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
 import type { HarnessConfig, ModelConfig } from "../config/schema.js";
+import type { NormalizedActionEvent } from "../runtime/stuck-detector.js";
 import type {
   DriverKind,
   HarnessHealth,
+  LiveProgressStats,
   ProgressCheckpoint,
   RunMode,
   SecurityGuarantee,
@@ -48,6 +51,47 @@ export interface BuildInvocationInput {
    * child see identical variables. Direct callers and tests may omit it; adapters then fall back to `process.env`.
    */
   env?: NodeJS.ProcessEnv;
+  /** Draft-07 JSON Schema of the job's structured output contract; adapters with a native schema flag pass it to the CLI. */
+  outputSchema?: Record<string, unknown>;
+}
+
+/** One finished assistant message: how much text it carried and whether it called a tool. */
+export interface AssistantTurnEvent {
+  textLength: number;
+  hadToolCall: boolean;
+}
+
+/** Most stall events a parser holds between two drains; the runner drains after every stdout line. */
+const MAX_PENDING_STALL_EVENTS = 256;
+/** Longest redacted error excerpt kept as an outcome signature; the detector canonicalizes and clips it further. */
+const MAX_ERROR_SIGNATURE_CHARS = 400;
+
+/** FIFO of stall-detector events that drops its oldest entry when full, so an undrained parser stays bounded. */
+export class BoundedEventQueue<T> {
+  private items: T[] = [];
+
+  constructor(private readonly limit = MAX_PENDING_STALL_EVENTS) {}
+
+  push(item: T): void {
+    if (this.items.length >= this.limit) this.items.shift();
+    this.items.push(item);
+  }
+
+  drain(): T[] {
+    const drained = this.items;
+    this.items = [];
+    return drained;
+  }
+}
+
+/**
+ * Outcome signature of a tool result for the stall detector. Error text is redacted and bounded (the detector also
+ * removes volatile numbers from it); successful output is only hashed, so no tool output is ever retained.
+ */
+export function actionOutcomeSignature(status: "ok" | "error", text: string, redact: (text: string) => string): string | undefined {
+  if (!text) return undefined;
+  if (status === "error") return redact(text).slice(0, MAX_ERROR_SIGNATURE_CHARS);
+  return createHash("sha256").update(text).digest("hex").slice(0, 32);
 }
 
 export interface BuiltInvocation {
@@ -105,6 +149,24 @@ export interface AdapterStreamParser {
    * keepalives such as `system` or `api_retry` events never count. Only meaningful for `outputMode: "streaming"`.
    */
   progressEvents?(): number;
+  /**
+   * O(1) live counters (turns, monotonic tool calls, latest tool step) for status reads. Unlike `checkpoint()` it never
+   * builds a snapshot and never exposes assistant text; the caller must still sanitize `last_tool` before showing it.
+   */
+  liveProgress?(): LiveProgressStats;
+  /**
+   * Completed tool actions since the previous call, normalized for the stall detector (no raw output: error text is
+   * redacted and bounded, successful output is reduced to a hash). Bounded; the oldest events are dropped first.
+   */
+  drainActionEvents?(): NormalizedActionEvent[];
+  /** Finished assistant messages since the previous call. Bounded; the oldest are dropped first. */
+  drainAssistantTurns?(): AssistantTurnEvent[];
+}
+
+/** Job-scoped options for a stream parser. */
+export interface StreamParserOptions {
+  /** Job-scoped secrets redacted before any clip, in addition to the process-wide registry (which is bounded and can evict). */
+  extraSecrets?: string[];
 }
 
 export interface CliAdapter {
@@ -113,7 +175,7 @@ export interface CliAdapter {
   mapEffort(effort: string): string;
   probe(harnessId: string, harness: HarnessConfig, options?: { timeoutMs?: number }): Promise<HarnessHealth>;
   buildInvocation(input: BuildInvocationInput): Promise<BuiltInvocation>;
-  createStreamParser(): AdapterStreamParser;
+  createStreamParser(options?: StreamParserOptions): AdapterStreamParser;
 }
 
 export interface AdapterRegistryLike {

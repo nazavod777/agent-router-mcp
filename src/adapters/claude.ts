@@ -2,7 +2,8 @@ import type { HarnessConfig } from "../config/schema.js";
 import { redactSecrets } from "../logging.js";
 import { ProgressTracker } from "../runtime/checkpoint.js";
 import { truncateUtf8 } from "../runtime/output.js";
-import type { HarnessHealth, ProgressCheckpoint, RunMode, SecurityGuarantee, StructuredError, UsageStats } from "../types.js";
+import type { NormalizedActionEvent } from "../runtime/stuck-detector.js";
+import type { HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, StructuredError, UsageStats } from "../types.js";
 import { inspectClaudeReadonlyForwardedEnv } from "./claude-settings-env.js";
 import { MAX_DIAGNOSTIC_ERROR_BYTES, assertSandboxExtraArgs, isNonResultEvent, outputModeFor } from "./parsers.js";
 import {
@@ -30,13 +31,17 @@ import {
   writePrivateFile,
   type JsonObject,
 } from "./probe-utils.js";
-import type {
-  AdapterStreamParser,
-  BuildInvocationInput,
-  BuiltInvocation,
-  CliAdapter,
-  FinishParseInput,
-  ParsedAdapterResult,
+import {
+  actionOutcomeSignature,
+  BoundedEventQueue,
+  type AdapterStreamParser,
+  type AssistantTurnEvent,
+  type BuildInvocationInput,
+  type BuiltInvocation,
+  type CliAdapter,
+  type FinishParseInput,
+  type ParsedAdapterResult,
+  type StreamParserOptions,
 } from "./types.js";
 
 export { inspectClaudeReadonlyForwardedEnv } from "./claude-settings-env.js";
@@ -162,6 +167,15 @@ function findResult(value: unknown): JsonObject | undefined {
 /** Event types that only `--output-format stream-json` emits; a lone `result` object is also valid legacy output. */
 const STREAM_EVENT_TYPES: ReadonlySet<string> = new Set(["system", "assistant", "user"]);
 const MAX_ASSISTANT_ERROR_BYTES = 2_048;
+/** Tool calls still waiting for their result; beyond this the oldest is forgotten (its result then yields no stall event). */
+const MAX_OPEN_TOOL_CALLS = 128;
+
+/** Plain text of a tool_result body: a string, or the text blocks of a content array. */
+function toolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((block: unknown) => (isObject(block) && typeof block.text === "string" ? block.text : "")).join("\n");
+}
 
 /** Messages of the `errors` array a result event carries (strings or `{ message }` objects), clipped to a byte budget. */
 function resultErrorMessages(result: JsonObject): string {
@@ -181,7 +195,7 @@ function contentBlocks(event: JsonObject): JsonObject[] {
 class ClaudeStreamParser implements AdapterStreamParser {
   private readonly lines = new BoundedLines();
   private readonly rawText = new BoundedLines();
-  private readonly tracker = new ProgressTracker();
+  private readonly tracker: ProgressTracker;
   private result?: JsonObject;
   private streamEvents = 0;
   private lastMessageId?: string;
@@ -189,6 +203,44 @@ class ClaudeStreamParser implements AdapterStreamParser {
   private readonly lastAssistantText = new BoundedText();
   private readonly assistantErrors: string[] = [];
   private assistantErrorBytes = 0;
+  private readonly actionEvents = new BoundedEventQueue<NormalizedActionEvent>();
+  private readonly assistantTurns = new BoundedEventQueue<AssistantTurnEvent>();
+  /** tool_use id -> what was called, so its tool_result can be reported as one normalized action. */
+  private readonly openToolCalls = new Map<string, { tool: string; target?: string; variant?: string }>();
+  /** The assistant message whose content blocks are still arriving. */
+  private pendingTurn?: AssistantTurnEvent;
+
+  constructor(private readonly extraSecrets: string[] = []) {
+    this.tracker = new ProgressTracker(extraSecrets);
+  }
+
+  drainActionEvents(): NormalizedActionEvent[] {
+    return this.actionEvents.drain();
+  }
+
+  /**
+   * Returns only completed assistant turns. The runner drains after every line, so the message whose blocks are still
+   * arriving stays pending: flushing it here would split one multi-block message into several text-only turns.
+   */
+  drainAssistantTurns(): AssistantTurnEvent[] {
+    return this.assistantTurns.drain();
+  }
+
+  /** Ends the pending turn; called on a new message id, a non-assistant event, and `finish()`. */
+  private flushTurn(): void {
+    if (this.pendingTurn) this.assistantTurns.push(this.pendingTurn);
+    this.pendingTurn = undefined;
+  }
+
+  private recordToolResult(block: JsonObject): void {
+    const id = asString(block.tool_use_id);
+    const call = id === undefined ? undefined : this.openToolCalls.get(id);
+    if (id === undefined || !call) return;
+    this.openToolCalls.delete(id);
+    const outcomeStatus = block.is_error === true ? "error" : "ok";
+    const outcomeSignature = actionOutcomeSignature(outcomeStatus, toolResultText(block.content), (text) => redactSecrets(text));
+    this.actionEvents.push({ ...call, outcomeStatus, ...(outcomeSignature !== undefined ? { outcomeSignature } : {}) });
+  }
 
   pushLine(line: string): void {
     if (!line.trim()) {
@@ -213,6 +265,10 @@ class ClaudeStreamParser implements AdapterStreamParser {
 
   progressEvents(): number {
     return this.tracker.events();
+  }
+
+  liveProgress(): LiveProgressStats {
+    return this.tracker.liveStats();
   }
 
   /** Drops tool_result bodies (file contents, command output) from stdout.log; every other line is kept verbatim. */
@@ -247,12 +303,16 @@ class ClaudeStreamParser implements AdapterStreamParser {
     } else if (type === "assistant") {
       this.handleAssistant(event);
     } else if (type === "user") {
-      // Tool results only update the step status; their content is never stored or classified.
+      this.flushTurn();
+      // Tool results only update the step status and the stall detector's outcome; their content is never stored.
       for (const block of contentBlocks(event)) {
         const id = block.type === "tool_result" ? asString(block.tool_use_id) : undefined;
-        if (id) this.tracker.recordToolEnd(id, block.is_error !== true);
+        if (!id) continue;
+        this.tracker.recordToolEnd(id, block.is_error !== true);
+        this.recordToolResult(block);
       }
     } else if (type === "result") {
+      this.flushTurn();
       this.tracker.setSessionId(asString(event.session_id));
     }
   }
@@ -262,16 +322,27 @@ class ClaudeStreamParser implements AdapterStreamParser {
     const messageId = asString(message.id);
     // stream-json emits one assistant event per content block, all sharing one message id.
     const newMessage = messageId === undefined || messageId !== this.lastMessageId;
-    if (newMessage) this.tracker.noteTurn();
+    if (newMessage) {
+      this.tracker.noteTurn();
+      this.flushTurn();
+      this.pendingTurn = { textLength: 0, hadToolCall: false };
+    }
     this.lastMessageId = messageId;
+    const turn = this.pendingTurn ??= { textLength: 0, hadToolCall: false };
     const texts: string[] = [];
     for (const block of contentBlocks(event)) {
       if (block.type === "text" && typeof block.text === "string") {
         texts.push(block.text);
         this.tracker.appendText(block.text);
+        turn.textLength += block.text.length;
       } else if (block.type === "tool_use") {
         const name = asString(block.name) ?? "tool";
-        this.tracker.recordToolStart(name, safeToolTarget(block.input), asString(block.id), safeToolVariant(block.input));
+        const target = safeToolTarget(block.input, this.extraSecrets);
+        const variant = safeToolVariant(block.input);
+        const id = asString(block.id);
+        this.tracker.recordToolStart(name, target, id, variant);
+        turn.hadToolCall = true;
+        if (id !== undefined) this.rememberToolCall(id, { tool: name, ...(target ? { target } : {}), ...(variant ? { variant } : {}) });
       }
     }
     if (texts.length > 0) {
@@ -288,7 +359,13 @@ class ClaudeStreamParser implements AdapterStreamParser {
     }
   }
 
+  private rememberToolCall(id: string, call: { tool: string; target?: string; variant?: string }): void {
+    if (this.openToolCalls.size >= MAX_OPEN_TOOL_CALLS) this.openToolCalls.delete(this.openToolCalls.keys().next().value!);
+    this.openToolCalls.set(id, call);
+  }
+
   finish(input: FinishParseInput): ParsedAdapterResult {
+    this.flushTurn();
     const streamMode = this.streamEvents > 0;
     // Pretty-printed or multi-line single JSON payload.
     if (!this.result && !streamMode && this.lines.length > 1) this.result = findResult(tryParseJson(this.lines.text()));
@@ -482,7 +559,7 @@ export class ClaudeAdapter implements CliAdapter {
     };
   }
 
-  createStreamParser(): AdapterStreamParser {
-    return new ClaudeStreamParser();
+  createStreamParser(options?: StreamParserOptions): AdapterStreamParser {
+    return new ClaudeStreamParser(options?.extraSecrets);
   }
 }

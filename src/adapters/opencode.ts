@@ -8,7 +8,7 @@ import type { ProgressTracker } from "../runtime/checkpoint.js";
 import { getEnvValue } from "../runtime/guard.js";
 import { assertSandboxExtraArgs, createNdjsonParser, outputModeFor, versionAtLeast } from "./parsers.js";
 import { adapterError, asNumber, asString, compactUsage, execProbe, healthNow, isExplicitEffort, isObject, mapEffortWith, PARSER_BUFFER_LIMIT_BYTES, probeBinaryAndVersion, readOptionalConfigText, requireLaunch, safeToolTarget, safeToolVariant } from "./probe-utils.js";
-import type { BuildInvocationInput, BuiltInvocation, CliAdapter } from "./types.js";
+import type { BuildInvocationInput, BuiltInvocation, CliAdapter, StreamParserOptions } from "./types.js";
 
 const LABEL = DRIVER_METADATA.opencode.label;
 const permissions = [
@@ -262,7 +262,7 @@ const MAX_FINISHED_CALLS = 256;
  * step that every later event of the same call id updates in place. A `pending` part has no input yet, so the step
  * starts at the first later event, which already carries the target.
  */
-function trackTool(tracker: ProgressTracker, finished: Set<string>, part: Record<string, unknown>): void {
+function trackTool(tracker: ProgressTracker, finished: Set<string>, part: Record<string, unknown>, extraSecrets: string[]): void {
   const state = isObject(part.state) ? part.state : {};
   const callId = asString(part.callID) ?? asString(part.id);
   const name = asString(part.tool) ?? "tool";
@@ -272,13 +272,13 @@ function trackTool(tracker: ProgressTracker, finished: Set<string>, part: Record
   if (callId === undefined) {
     // Without an id events of one call cannot be told apart, so only the final one counts.
     if (terminal) {
-      tracker.recordToolStart(name, safeToolTarget(state.input), undefined, safeToolVariant(state.input));
+      tracker.recordToolStart(name, safeToolTarget(state.input, extraSecrets), undefined, safeToolVariant(state.input));
       tracker.recordToolEnd(name, status === "completed");
     }
     return;
   }
   if (status === "pending" && !tracker.isOpen(callId)) return;
-  if (!tracker.isOpen(callId)) tracker.recordToolStart(name, safeToolTarget(state.input), callId, safeToolVariant(state.input));
+  if (!tracker.isOpen(callId)) tracker.recordToolStart(name, safeToolTarget(state.input, extraSecrets), callId, safeToolVariant(state.input));
   if (!terminal) return;
   tracker.recordToolEnd(callId, status === "completed");
   if (finished.size >= MAX_FINISHED_CALLS) finished.delete(finished.values().next().value!);
@@ -351,7 +351,7 @@ export class OpenCodeAdapter implements CliAdapter {
     };
   }
 
-  createStreamParser() {
+  createStreamParser(options?: StreamParserOptions) {
     return createNdjsonParser({
       label: LABEL,
       initial: () => ({ seen: new Set<string>(), finishedCalls: new Set<string>(), idBytes: 0, last: "", text: "", textBytes: 0 }),
@@ -360,7 +360,7 @@ export class OpenCodeAdapter implements CliAdapter {
         const part = isObject(event.part) ? event.part : {};
         state.tracker.setSessionId(asString(event.sessionID));
         if (event.type === "tool_use" || event.type === "tool") {
-          trackTool(state.tracker, state.data.finishedCalls, part);
+          trackTool(state.tracker, state.data.finishedCalls, part, state.extraSecrets);
           return;
         }
         if (event.type === "text" || event.type === "message") {
@@ -408,6 +408,6 @@ export class OpenCodeAdapter implements CliAdapter {
           state.errors[0] = state.forceAuthError ? `Authentication required: ${message}` : message;
         }
       },
-    });
+    }, options);
   }
 }

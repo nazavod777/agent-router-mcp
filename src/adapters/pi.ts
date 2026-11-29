@@ -1,7 +1,7 @@
 import type { HarnessConfig, ModelConfig } from "../config/schema.js";
 import { redactSecrets } from "../logging.js";
 import { ProgressTracker } from "../runtime/checkpoint.js";
-import type { HarnessHealth, ProgressCheckpoint, RunMode, SecurityGuarantee, UsageStats } from "../types.js";
+import type { HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, UsageStats } from "../types.js";
 import { BoundedMessages, assertNoForbiddenReadonlyArgs, outputModeFor } from "./parsers.js";
 import {
   BoundedLines,
@@ -33,6 +33,7 @@ import type {
   CliAdapter,
   FinishParseInput,
   ParsedAdapterResult,
+  StreamParserOptions,
 } from "./types.js";
 
 const LABEL = "Pi";
@@ -99,7 +100,7 @@ function textOf(content: unknown): string {
 }
 
 class PiStreamParser implements AdapterStreamParser {
-  private readonly tracker = new ProgressTracker();
+  private readonly tracker: ProgressTracker;
   private readonly rawText = new BoundedLines();
   private structuredEvents = 0;
   private lastAssistant?: AssistantMessage;
@@ -108,6 +109,10 @@ class PiStreamParser implements AdapterStreamParser {
   private aborted = false;
   private readonly errors = new BoundedMessages();
   private usage?: UsageStats;
+
+  constructor(private readonly extraSecrets: string[] = []) {
+    this.tracker = new ProgressTracker(extraSecrets);
+  }
 
   pushLine(line: string): void {
     if (!line.trim()) {
@@ -129,7 +134,7 @@ class PiStreamParser implements AdapterStreamParser {
         break;
       case "tool_execution_start":
         this.tracker.recordToolStart(
-          asString(event.toolName) ?? "tool", safeToolTarget(event.args), asString(event.toolCallId), safeToolVariant(event.args),
+          asString(event.toolName) ?? "tool", safeToolTarget(event.args, this.extraSecrets), asString(event.toolCallId), safeToolVariant(event.args),
         );
         break;
       case "tool_execution_end":
@@ -180,6 +185,10 @@ class PiStreamParser implements AdapterStreamParser {
 
   progressEvents(): number {
     return this.tracker.events();
+  }
+
+  liveProgress(): LiveProgressStats {
+    return this.tracker.liveStats();
   }
 
   private recordAssistant(message: JsonObject): void {
@@ -336,7 +345,7 @@ export class PiAdapter implements CliAdapter {
     };
   }
 
-  createStreamParser(): AdapterStreamParser {
-    return new PiStreamParser();
+  createStreamParser(options?: StreamParserOptions): AdapterStreamParser {
+    return new PiStreamParser(options?.extraSecrets);
   }
 }

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { outputModeFor, withInlineSystemContext, writePromptFile } from "./parsers.js";
 import { adapterError, BoundedLines, isExplicitEffort, isObject, mapEffortWith, readOptionalConfigText, tryParseJson } from "./probe-utils.js";
 import { createAssistantEventParser, ExperimentalAdapter } from "./vendor-clis.js";
-import type { AdapterStreamParser, BuildInvocationInput } from "./types.js";
+import type { AdapterStreamParser, BuildInvocationInput, StreamParserOptions } from "./types.js";
 
 const MAX_COPILOT_MCP_CONFIG_BYTES = 1024 * 1024;
 const MAX_DENIED_MCP_SERVERS = 64;
@@ -76,13 +76,14 @@ export class CopilotAdapter extends ExperimentalAdapter {
     return this.finalize(result);
   }
 
-  override createStreamParser(): AdapterStreamParser {
-    const events = createAssistantEventParser(this.label);
+  override createStreamParser(options?: StreamParserOptions): AdapterStreamParser {
+    const events = createAssistantEventParser(this.label, options);
     let firstLine = true;
     let pretty: BoundedLines | undefined;
     return {
       checkpoint: () => events.checkpoint(),
       progressEvents: () => events.progressEvents(),
+      liveProgress: () => events.liveProgress(),
       pushLine(line) {
         if (!line.trim()) return;
         if (firstLine && line.trim() === "{") pretty = new BoundedLines();
@@ -164,7 +165,7 @@ export class KimiAdapter extends ExperimentalAdapter {
     return this.finalize(result);
   }
 
-  override createStreamParser() { return createAssistantEventParser(this.label); }
+  override createStreamParser(options?: StreamParserOptions) { return createAssistantEventParser(this.label, options); }
 }
 
 export class VibeAdapter extends ExperimentalAdapter {

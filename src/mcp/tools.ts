@@ -12,18 +12,22 @@ import type { HarnessConfig } from "../config/schema.js";
 import { resolveModelAlias, type ConfigManager, type ConfigSnapshot, type ResolvedModel } from "../config/resolver.js";
 import { createSecretRedactor, logger, redactSecrets } from "../logging.js";
 import {
-  buildPlanPreview, delegationAvailability, MAX_SHARDS, PlanPreviewError, suggestRuntimeAlternatives, type DelegationAvailability,
+  ARTIFACT_INPUT_PARTS, buildPlanPreview, delegationAvailability, MAX_CANDIDATES, MAX_SHARDS, PlanPreviewError,
+  suggestRuntimeAlternatives, TOURNAMENT_DIVERSITIES, type DelegationAvailability,
   type PlanLiveConcurrency, type PlanPreviewResult, type PlanSubtaskInput,
 } from "../planner/preview.js";
+import { WORKFLOW_KINDS, type WorkflowSpec } from "../planner/workflows.js";
 import { ROLES, UNKNOWN_VENDOR, getRoleDefinition, inferVendorFamily, keywordsForRole, resolveRoleId } from "../roles/registry.js";
 import { resolveHarnessConcurrency } from "../runtime/concurrency.js";
-import { validateCwd, type ValidatedCwd } from "../runtime/guard.js";
+import { CONTRACT_KINDS } from "../runtime/contracts.js";
+import { allowedRootsFromEnv, revalidateCwd, validateCwd, type ValidatedCwd } from "../runtime/guard.js";
 import type { LogPart } from "../runtime/job-store.js";
 import { truncateUtf8 } from "../runtime/output.js";
+import type { PlanProgressSummary } from "../runtime/plan-ledger.js";
 import { deriveSessionKey, sessionDisplayId } from "../runtime/session-key.js";
 import {
-  defaultFailureScope, type JobActivity, type OrchestratorRunner, type QueueExplanation, type RunJobRequest, type WaitForStatusOptions,
-  type WaitForStatusResult,
+  defaultFailureScope, type IntegrateResponse, type JobActivity, type OrchestratorRunner, type QueueExplanation,
+  type RunJobRequest, type WaitForStatusOptions, type WaitForStatusResult,
 } from "../runtime/runner.js";
 import type { ErrorCode, HarnessConcurrencyInfo, HarnessHealth, JobRecord, RunMode, StructuredError } from "../types.js";
 import { RunIdempotencyLedger, runFingerprint, type IdempotentRun } from "./idempotency.js";
@@ -37,7 +41,8 @@ export interface ToolDependencies {
   adapterRegistry: AdapterRegistryLike;
   runner: Pick<OrchestratorRunner<PlanPreviewResult>, "savePlan" | "getPlan" | "getRuntimeDegradations" | "clearRuntimeDegradations" | "run" | "getJob" | "listJobs" |
     "waitForStatus" | "readLogs" | "cancelJob" | "shutdown"> &
-    Partial<Pick<OrchestratorRunner<PlanPreviewResult>, "waitForStatusDetailed" | "getJobActivity" | "getConcurrencySnapshot" | "explainQueue">>;
+    Partial<Pick<OrchestratorRunner<PlanPreviewResult>, "waitForStatusDetailed" | "getJobActivity" | "getConcurrencySnapshot" | "explainQueue" |
+      "savePlanDurable" | "getPersistedPlan" | "getPlanProgress" | "integrate" | "launchReady" | "cancelPlan" | "getJudgeLabelMap">>;
   /** Interval between `notifications/progress` heartbeats while orch_status holds (default 15000). */
   progressIntervalMs?: number;
   /** Hold cap for clients that send no progress token, and the first ramp step for those that do (default 40000). */
@@ -71,9 +76,14 @@ const LEARNED_CAP_RECOVERY_FACTOR = 1.5;
 const MIN_EXPLICIT_HOLD_CAP_MS = 1_000;
 const HEALTH_PROBE_CEILING_MS = 2_000;
 const MAX_PROGRESS_RUNNING_JOBS = 3;
+const PROGRESS_INITIAL_FRAME_MS = 1_000;
 /** How long a progress notification may stay unflushed once its hold is over; a stalled stdout reader must not hold the reply. */
 const PROGRESS_FLUSH_GRACE_MS = 1_000;
 const STATUS_SUMMARY_BYTES = 1_024;
+const STATUS_STRUCTURED_BYTES = 4_096;
+const STATUS_LABEL_READ_CONCURRENCY = 8;
+const MIN_CANDIDATES = 2;
+const MAX_STAGED_TARGETS = 200;
 const MAX_LOG_CHUNK_BYTES = 24_000;
 const OVERSIZED_ERROR: StructuredError = {
   code: "INTERNAL_ERROR",
@@ -130,6 +140,14 @@ const CATALOG_SHAPE = {
 const OVERRIDE_SHAPE = { harness: optStr(), model: optStr(), effort: optStr() };
 const OVERRIDE_KEYS = Object.keys(OVERRIDE_SHAPE);
 
+const ARTIFACT_INPUT_SHAPE = { from: optStr({ blank: "keep" }), part: looseEnum(ARTIFACT_INPUT_PARTS) };
+const ARTIFACT_INPUT_KEYS = Object.keys(ARTIFACT_INPUT_SHAPE);
+const TOURNAMENT_SHAPE = {
+  candidates: optInt().describe(`Number of competing write attempts, ${MIN_CANDIDATES}..${MAX_CANDIDATES}.`),
+  diversity: looseEnum(TOURNAMENT_DIVERSITIES),
+  judge_permutations: optInt().describe("One or two blind judges."),
+};
+
 const SUBTASK_SHAPE = {
   id: optStr({ blank: "keep" }).describe("Unique subtask ID."),
   title: optStr().describe("Subtask title in English for model-to-model orchestration. Defaults to id."),
@@ -139,12 +157,32 @@ const SUBTASK_SHAPE = {
   // The 1..8 range is enforced in toPlanSubtasks so an out-of-range count gets a precise INVALID_INPUT, not a generic schema error.
   shards: optInt().describe(`Split into N independent shards, 1..${MAX_SHARDS} (ids <id>#1..<id>#N). Write shards always run in worktrees.`),
   override: optObj(z.looseObject(OVERRIDE_SHAPE)),
+  depends_on: optStrList(),
+  scope: optStrList(),
+  acceptance: optStrList(),
+  output: looseEnum(CONTRACT_KINDS),
+  inputs: optObjList(z.looseObject(ARTIFACT_INPUT_SHAPE)),
+  cwd_from: optStr(),
+  prompt: optStr().describe("Stored English prompt for single runs, batch launch, or auto-advance."),
+  ...TOURNAMENT_SHAPE,
 };
 
 /** Loose so a misplaced key (for example `model` instead of `override.model`) is reported in `ignored_arguments`, not dropped silently. */
 const SUBTASK_INPUT = z.looseObject(SUBTASK_SHAPE);
 const SUBTASK_KEYS = Object.keys(SUBTASK_SHAPE);
 const SUBTASK_KEY_HINTS = { harness: "override.harness", model: "override.model", effort: "override.effort" } as const;
+
+const WORKFLOW_SHAPE = {
+  kind: looseEnum(WORKFLOW_KINDS),
+  subject: optStr().describe("Short title for the generated subtasks."),
+  scope: optStrList(),
+  acceptance: optStrList(),
+  ...TOURNAMENT_SHAPE,
+  explorers: optInt(),
+  author_task_type: optStr(),
+  author_prompt: optStr().describe("Stored English prompt for entry subtasks."),
+};
+const WORKFLOW_KEYS = Object.keys(WORKFLOW_SHAPE);
 
 const PLAN_PREVIEW_SHAPE = {
   exclude_harnesses: optStrList().describe("Skip these harnesses when selecting models (e.g. after quota/auth failure)."),
@@ -153,7 +191,9 @@ const PLAN_PREVIEW_SHAPE = {
   host_vendor: optStr().describe('Vendor family of the host agent (e.g. "anthropic", "openai", "google", "deepseek", "zai"); used to warn when advisors share it.'),
   intent: looseEnum(["general", "design_consult"], { design: "design_consult", consult: "design_consult", consultation: "design_consult" })
     .describe('"design_consult" warns when any advisor matches host_vendor or advisors collapse to one vendor. Omitted: a readonly architecture + second_opinion pair counts as a consultation; "general" never does.'),
-  subtasks: optObjList(SUBTASK_INPUT).describe("Required. At least one subtask: [{ id, task_type, title? }]."),
+  subtasks: optObjList(SUBTASK_INPUT).describe("At least one { id, task_type, title? } unless workflow is supplied; extra subtasks can depend on workflow nodes."),
+  workflow: optObj(z.looseObject(WORKFLOW_SHAPE)),
+  auto_advance: optBool(),
   preset: optStr().describe('Routing preset ID. Always defaults to "balanced" when omitted or blank; do not ask the user to choose a preset.'),
   cwd: optStr(),
   refresh_health: optBool(false),
@@ -165,7 +205,7 @@ const RUN_SHAPE = {
   harness: optStr(),
   model: optStr().describe("Optional with plan_id and subtask_id; filled from the saved plan."),
   effort: optStr(),
-  prompt: optStr({ blank: "keep" }).describe("Write in English for model-to-model orchestration. Required unless continuing a job."),
+  prompt: optStr({ blank: "keep" }).describe("Write in English. Omit for a stored prompt, a blind judge, a batch launch, or a continuation."),
   system_context: optStr().describe("Write in English for model-to-model orchestration."),
   cwd: optStr({ blank: "keep" }).describe("Working directory; filled from plan_id or continue_from_job_id when omitted."),
   mode: looseEnum(MODES, MODE_ALIASES).describe("Optional with plan_id and subtask_id; filled from the saved plan."),
@@ -174,6 +214,11 @@ const RUN_SHAPE = {
   base_ref: optStr(),
   plan_id: optStr(),
   subtask_id: optStr(),
+  launch: looseEnum(["single", "ready"], { batch: "ready", wave: "ready", all_ready: "ready" }),
+  output: looseEnum(CONTRACT_KINDS),
+  scope: optStrList(),
+  acceptance: optStrList(),
+  cwd_from: optStr(),
   continue_from_job_id: optStr()
     .describe("Opt-in: continue from a completed/failed/timed-out job in the same plan_id or context_id via a portable compact handoff."),
   fresh: optBool().describe("Discard saved progress of an earlier timed-out attempt of the same plan_id and subtask_id and start over."),
@@ -209,7 +254,18 @@ const LOGS_SHAPE = {
   limit_bytes: optInt({ min: 0 }),
 };
 
-const CANCEL_SHAPE = { job_id: optStr(), cleanup_worktree: optBool(false), force_cleanup: optBool(false) };
+const CANCEL_SHAPE = { job_id: optStr(), plan_id: optStr(), cleanup_worktree: optBool(false), force_cleanup: optBool(false) };
+const INTEGRATE_SHAPE = {
+  action: looseEnum(["check", "stage", "apply", "discard"], {
+    verify: "check", preview: "check", merge: "stage", clean: "discard", cleanup: "discard",
+  }).describe("Required integration action."),
+  plan_id: optStr(),
+  job_ids: optStrList(),
+  job_id: optStrList().describe("Alias of job_ids: one job ID or a list."),
+  integration_id: optStr(),
+  target_cwd: optStr(),
+  cleanup: optBool(false),
+};
 
 const CATALOG_INPUT = z.looseObject(CATALOG_SHAPE);
 const PLAN_PREVIEW_INPUT = z.looseObject(PLAN_PREVIEW_SHAPE);
@@ -217,12 +273,14 @@ const RUN_INPUT = z.looseObject(RUN_SHAPE);
 const STATUS_INPUT = z.looseObject(STATUS_SHAPE);
 const LOGS_INPUT = z.looseObject(LOGS_SHAPE);
 const CANCEL_INPUT = z.looseObject(CANCEL_SHAPE);
+const INTEGRATE_INPUT = z.looseObject(INTEGRATE_SHAPE);
 const CATALOG_KEYS = Object.keys(CATALOG_SHAPE);
 const PLAN_PREVIEW_KEYS = Object.keys(PLAN_PREVIEW_SHAPE);
 const RUN_KEYS = Object.keys(RUN_SHAPE);
 const STATUS_KEYS = Object.keys(STATUS_SHAPE);
 const LOGS_KEYS = Object.keys(LOGS_SHAPE);
 const CANCEL_KEYS = Object.keys(CANCEL_SHAPE);
+const INTEGRATE_KEYS = Object.keys(INTEGRATE_SHAPE);
 
 function json(value: unknown): string {
   const redact = createSecretRedactor();
@@ -435,8 +493,10 @@ function catalogModelCard(id: string, model: ResolvedModel, harnessReady: boolea
 
 function worktreeSummary(worktree?: JobRecord["worktree"]): JobRecord["worktree"] {
   if (!worktree) return undefined;
-  const { path, branch, base_commit, dirty, relative_cwd } = worktree;
-  return { path, branch, base_commit, dirty, relative_cwd };
+  const { path, branch, base_commit, dirty, relative_cwd, result_commit, artifact_digest, artifact_status,
+    has_binary_files, untracked_files, integrated } = worktree;
+  return { path, branch, base_commit, dirty, relative_cwd, result_commit, artifact_digest, artifact_status,
+    has_binary_files, untracked_files, integrated };
 }
 
 /** Keeps what a caller needs to fix a malformed call (missing fields, a working example), bounded so it cannot flood a reply. */
@@ -462,6 +522,11 @@ function resumeHint(error: StructuredError): Pick<StructuredError, "resume"> {
   return resume && JSON.stringify(resume).length <= MAX_RESUME_CHARS ? { resume } : {};
 }
 
+function checkpointDetails(error: StructuredError) {
+  const jobId = error.details?.partial_checkpoint_job_id;
+  return typeof jobId === "string" ? { partial_checkpoint_job_id: jobId } : undefined;
+}
+
 function errorSummary(error?: StructuredError): StructuredError | undefined {
   if (!error) return undefined;
   const { code, message, retryable, failure_scope, safe_to_reroute, suggested_alternatives, delegation_state, retry_same_model,
@@ -476,8 +541,9 @@ function errorSummary(error?: StructuredError): StructuredError | undefined {
     ...(timeout_kind === undefined ? {} : { timeout_kind }),
     ...(has_partial_progress === undefined ? {} : { has_partial_progress }),
     ...resumeHint(error),
-    ...invalidInputDetails(error, MAX_INVALID_INPUT_EXAMPLE_CHARS),
-    ...(error.code === "TIMEOUT" && error.details ? { details: error.details } : {}),
+    details: (error.code === "TIMEOUT" || error.code === "DEPENDENCY_PENDING" || error.code === "TARGET_DIRTY" || error.code === "INTEGRATION_CONFLICT")
+      ? error.details
+      : invalidInputDetails(error, MAX_INVALID_INPUT_EXAMPLE_CHARS)?.details ?? checkpointDetails(error),
   };
 }
 
@@ -492,7 +558,7 @@ function errorCore(error?: StructuredError): StructuredError | undefined {
     ...(timeout_kind === undefined ? {} : { timeout_kind }),
     ...(has_partial_progress === undefined ? {} : { has_partial_progress }),
     ...resumeHint(error),
-    ...invalidInputDetails(error, TIGHT_INVALID_INPUT_EXAMPLE_CHARS),
+    details: invalidInputDetails(error, TIGHT_INVALID_INPUT_EXAMPLE_CHARS)?.details ?? checkpointDetails(error),
   };
 }
 
@@ -503,12 +569,74 @@ function slimExtra(extra: object): object {
   return { ...extra, delegation: rest };
 }
 
-/** Identifiers plus decisive error fields of one job; used when the full summary does not fit the budget. */
-function tightJobSummary(job: JobRecord, rendered: object): object {
+/** Identifiers and decisive fields used when a full job summary does not fit. */
+function tightJobSummary(job: JobRecord, rendered: object, core: object = { error: errorCore(job.error) }): object {
   const { job_id, version, status, harness, model, plan_id, subtask_id, log_path } = job;
-  const error = errorCore(job.error);
-  const extras = "last_output_ms_ago" in rendered ? { last_output_ms_ago: rendered.last_output_ms_ago } : {};
-  return { job_id, version, status, harness, model, plan_id, subtask_id, log_path, ...extras, ...(error ? { error } : {}) };
+  const live = "activity" in rendered && rendered.activity && typeof rendered.activity === "object" ? rendered.activity : undefined;
+  const phase = live && "phase" in live && typeof live.phase === "string" ? live.phase : undefined;
+  const extras = {
+    ...("last_output_ms_ago" in rendered ? { last_output_ms_ago: rendered.last_output_ms_ago } : {}),
+    ...(phase === undefined ? {} : { activity: { phase } }),
+  };
+  return { job_id, version, status, harness, model, plan_id, subtask_id, log_path, ...extras, ...core };
+}
+
+/** Preserve the decision of a large contract without returning invalid, sliced JSON. */
+function structuredResultCore(value: unknown): Record<string, string> | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const result = value as Record<string, unknown>;
+  const core: Record<string, string> = {};
+  for (const key of ["decision", "verdict", "winner"]) {
+    const field = result[key];
+    if (typeof field === "string") core[key] = field;
+  }
+  return Object.keys(core).length > 0 ? core : undefined;
+}
+
+/** The fields a caller needs to act on a status row even when optional details do not fit. */
+function statusJobCore(job: JobRecord) {
+  const { job_id, status, contract_kind } = job;
+  const { contract, structured } = job.result ?? {};
+  const core = structuredResultCore(structured);
+  const structuredTruncated = structured !== undefined && (core === undefined || Object.keys(core).length !== Object.keys(structured as object).length);
+  return {
+    job_id, status, contract_kind, error: errorCore(job.error),
+    result: contract === undefined && structured === undefined ? undefined
+      : { contract, structured: core, ...(structuredTruncated ? { structured_truncated: true } : {}) },
+  };
+}
+
+function statusResult(result: JobRecord["result"], summaryBytes: number, structuredBytes: number) {
+  if (!result) return undefined;
+  const { contract, structured, contract_errors, contract_repair, scope_violations, ...prose } = result;
+  const summary = truncateUtf8(redactSecrets(prose.summary), summaryBytes);
+  const structuredTruncated = structured !== undefined && Buffer.byteLength(json(structured)) > structuredBytes;
+  return {
+    contract, structured: structuredTruncated ? structuredResultCore(structured) : structured,
+    ...(structuredTruncated ? { structured_truncated: true } : {}),
+    contract_errors, contract_repair, scope_violations,
+    ...prose, summary: summary.text, truncated: prose.truncated || summary.truncated,
+  };
+}
+
+function compactPlanProgress(progress: PlanProgressSummary, actionCount: number, includeStaleReviews = true) {
+  const { plan_id, total_nodes, completed_nodes, running_nodes, queued_nodes, failed_nodes, pending_nodes, next_actions, stale_reviews } = progress;
+  return { plan_id, total_nodes, completed_nodes, running_nodes, queued_nodes, failed_nodes, pending_nodes,
+    ...(includeStaleReviews ? { stale_reviews } : { stale_review_count: stale_reviews?.length }),
+    next_actions: next_actions.slice(0, actionCount), truncated: true };
+}
+
+function compactIntegration(result: IntegrateResponse) {
+  const { action, plan_id, integration_id, check, stage, apply, discard, already_integrated } = result;
+  return {
+    action, plan_id, integration_id, already_integrated, truncated: true,
+    check: check && { ok: check.ok, target_head: check.target_head, conflict_count: check.conflicts.length,
+      dirty_path_count: check.dirty_target_paths.length, ready_count: check.candidates.filter(({ ready }) => ready).length },
+    stage: stage?.ok === true ? { ok: true, path: stage.path, candidate_sha: stage.candidate_sha }
+      : stage && { ok: false, error_code: stage.error_code, conflicting_job_id: stage.conflicting_job_id },
+    apply: apply && { applied: apply.applied, candidate_sha: apply.candidate_sha },
+    discard: discard && { removed_count: discard.results.filter(({ removed }) => removed).length, total_count: discard.results.length },
+  };
 }
 
 function isTerminalJob(job: JobRecord): boolean {
@@ -525,29 +653,151 @@ function formatDuration(ms: number): string {
   return `${seconds}s`;
 }
 
-/** One-line live status for progress heartbeats, e.g. "1/3 done · codex/gpt-6.2-sol running 1m42s (output 4s ago)". */
-function describeProgress(jobs: JobRecord[], activity: Record<string, JobActivity>, nowMs: number): string {
+const PROGRESS_SEGMENT_MAX_BYTES = 180;
+const PROGRESS_LINE_MAX_BYTES = 512;
+const PROGRESS_SUBTASK_MAX_BYTES = 32;
+const PROGRESS_MIN_TARGET_BYTES = 4;
+/** ASCII controls, C1 controls (including U+009B) and every whitespace character, matched as one mixed run. */
+const CONTROL_AND_SPACE_RUNS = /[\x00-\x1f\x7f-\x9f\s]+/g;
+
+/** One line of plain text: runs of whitespace and ASCII/C1 control characters become single spaces. */
+function collapseLine(text: string): string {
+  return text.replace(CONTROL_AND_SPACE_RUNS, " ").trim();
+}
+
+/** An already-masked header (`X-API-Key: [REDACTED]`): the shape `redactSecrets` would match again to the end of the line. */
+const MASKED_HEADER_VALUE = /\b((?:Authorization|X-API-Key)(?:\\?["'])?)\s*:\s*\[REDACTED\]/gi;
+
+/**
+ * Redacts first (a registered secret may contain repeated spaces), then normalizes whitespace and controls. A masked
+ * header loses its colon, so the final `redactSecrets` over the assembled progress line cannot match `X-API-Key: ` again
+ * and swallow the fields that follow it (`[error]`, `stall:`, output age, other jobs, overflow and queued suffixes).
+ */
+function redactedLine(text: string): string {
+  return collapseLine(redactSecrets(text)).replace(MASKED_HEADER_VALUE, "$1 [REDACTED]");
+}
+
+/** The compact live fields of a non-terminal job (never terminal ones, never assistant text); undefined when nothing is known. */
+function liveActivitySummary(job: JobRecord, activity: Record<string, JobActivity>) {
+  if (isTerminalJob(job)) return undefined;
+  const act = activity[job.job_id];
+  if (!act) return undefined;
+  const { phase, turns, tool_calls, last_tool, last_output_ms_ago } = act;
+  const summary = {
+    ...(phase === undefined ? {} : { phase }),
+    ...(turns === undefined ? {} : { turns }),
+    ...(tool_calls === undefined ? {} : { tool_calls }),
+    ...(last_tool === undefined ? {} : { last_tool }),
+    ...(last_output_ms_ago === undefined ? {} : { last_output_ms_ago }),
+  };
+  return Object.keys(summary).length > 0 ? summary : undefined;
+}
+
+const PROGRESS_MIN_TOOL_BYTES = 8;
+const PROGRESS_SEPARATOR = " · ";
+
+/** Clips to a UTF-8 byte budget (never splitting a character) and drops trailing whitespace; a non-positive budget yields "". */
+function clipBytes(text: string, maxBytes: number): string {
+  return maxBytes > 0 ? truncateUtf8(text, maxBytes).text.trimEnd() : "";
+}
+
+/**
+ * The `<harness>/<model> running ...` segment of one running job, at most `maxBytes` bytes. Raw text is redacted before
+ * whitespace is collapsed. The required fields (running time, non-executing phase, counters, tool status, stall signal,
+ * output age) are reserved first; the variable-length fields then get what is left, in priority order: the model label
+ * (clipped only when the required fields would not fit), `subtask_id` (always a balanced `[...]` or omitted), the tool
+ * name, and finally `last_tool.target`. Nothing required is ever pushed out of the cap.
+ */
+function describeRunningJob(job: JobRecord, act: JobActivity | undefined, nowMs: number, maxBytes: number = PROGRESS_SEGMENT_MAX_BYTES): string {
+  const elapsed = formatDuration(nowMs - Date.parse(job.started_at ?? job.created_at));
+  const label = `${redactedLine(job.harness)}/${redactedLine(job.model)}`;
+  const fullSubtask = job.subtask_id ? clipBytes(redactedLine(job.subtask_id), PROGRESS_SUBTASK_MAX_BYTES) : "";
+  const fullTool = act?.last_tool ? redactedLine(act.last_tool.tool) : "";
+  let fullTarget = act?.last_tool?.target ? redactedLine(act.last_tool.target) : "";
+  // Combining a tool like `Authorization` with a target starting with `:` can form a header during assembly; redact and
+  // neutralize that boundary before budgeting so the final `redactSecrets` pass cannot swallow later fields or suffixes.
+  if (fullTool && fullTarget) {
+    const combined = redactedLine(`${fullTool} ${fullTarget}`);
+    if (combined !== `${fullTool} ${fullTarget}`) {
+      fullTarget = combined.startsWith(`${fullTool} `) ? combined.slice(fullTool.length + 1) : combined;
+    }
+  }
+  const statusSuffix = act?.last_tool && act.last_tool.status !== "ok" ? ` [${act.last_tool.status}]` : "";
+  const details: string[] = [];
+  if (act?.phase && act.phase !== "executing") details.push(act.phase);
+  const turns = act?.turns ?? 0;
+  const calls = act?.tool_calls ?? 0;
+  if (turns > 0 && calls > 0) details.push(`${turns}t/${calls} calls`);
+  else if (calls > 0) details.push(`${calls} calls`);
+  else if (turns > 0) details.push(`${turns} turns`);
+  const lastToolSlot = act?.last_tool ? details.length : -1;
+  if (act?.last_tool) details.push("");
+  if (job.stall_signal) details.push(`stall:${redactedLine(job.stall_signal.pattern)}`);
+  details.push(act?.last_output_ms_ago === undefined ? "no output yet" : `output ${formatDuration(act.last_output_ms_ago)} ago`);
+  const assemble = (text: { label: string; subtask: string; tool: string; target: string }) => {
+    if (lastToolSlot >= 0) {
+      const toolCall = redactedLine(`${text.tool}${text.target ? ` ${text.target}` : ""}`);
+      details[lastToolSlot] = `last ${toolCall}${statusSuffix}`;
+    }
+    return collapseLine(`${text.label} running ${elapsed}${text.subtask ? ` [${text.subtask}]` : ""} (${details.join(", ")})`);
+  };
+  const size = (text: Parameters<typeof assemble>[0]) => Buffer.byteLength(assemble(text));
+  const fields = { label: "", subtask: "", tool: clipBytes(fullTool, PROGRESS_MIN_TOOL_BYTES), target: "" };
+  // 1. Label: whole unless the required fields would not fit beside it (the separating space costs one byte).
+  fields.label = clipBytes(label, maxBytes - size(fields) - 1);
+  // 2. Subtask: needs 3 bytes for " [" and "]"; omitted when nothing is left.
+  fields.subtask = clipBytes(fullSubtask, maxBytes - size(fields) - 3);
+  // 3. Tool name: may grow beyond its reserved minimum, but the status suffix and the later fields stay reserved.
+  fields.tool = clipBytes(fullTool, Buffer.byteLength(fields.tool) + maxBytes - size(fields));
+  // 4. Target: only when a useful amount of room (plus its separating space) is left.
+  const targetBudget = maxBytes - size(fields) - 1;
+  if (fullTarget && targetBudget >= PROGRESS_MIN_TARGET_BYTES) {
+    fields.target = clipBytes(fullTarget, targetBudget);
+    if (size(fields) > maxBytes) fields.target = "";
+  }
+  return truncateUtf8(redactSecrets(assemble(fields)), maxBytes).text;
+}
+
+/**
+ * One-line live status for progress heartbeats, e.g. "1/3 done · codex/gpt-6.2-sol running 1m42s [a] (executing...)".
+ * Bounded to 512 bytes: the prefix, the overflow/queued suffixes and every separator are reserved first, and the shown
+ * running jobs split the rest evenly (at most 180 bytes each), so no job segment or suffix is cut off by the line cap.
+ */
+export function describeProgress(jobs: JobRecord[], activity: Record<string, JobActivity>, nowMs: number): string {
+  const done = jobs.filter(isTerminalJob).length;
   const running = jobs.filter((job) => job.status === "running");
   const queued = jobs.filter((job) => job.status === "queued").length;
-  const parts = [`${jobs.filter(isTerminalJob).length}/${jobs.length} done`];
-  for (const job of running.slice(0, MAX_PROGRESS_RUNNING_JOBS)) {
-    const elapsed = formatDuration(nowMs - Date.parse(job.started_at ?? job.created_at));
-    const ago = activity[job.job_id]?.last_output_ms_ago;
-    parts.push(`${job.harness}/${job.model} running ${elapsed} (${ago === undefined ? "no output yet" : `output ${formatDuration(ago)} ago`})`);
+  // A keepalive can fire while the reply is still being enriched after the wait: say so instead of naming dead jobs.
+  if (running.length === 0 && queued === 0) {
+    return truncateUtf8(redactSecrets(redactedLine(`${done}/${jobs.length} done · finalizing response`)), PROGRESS_LINE_MAX_BYTES).text;
   }
-  if (running.length > MAX_PROGRESS_RUNNING_JOBS) parts.push(`+${running.length - MAX_PROGRESS_RUNNING_JOBS} more running`);
-  if (queued > 0) parts.push(`${queued} queued`);
-  return redactSecrets(parts.join(" · "));
+  const prefix = `${done}/${jobs.length} done`;
+  const shownRunning = running.slice(0, MAX_PROGRESS_RUNNING_JOBS);
+  const suffixes = [
+    running.length > MAX_PROGRESS_RUNNING_JOBS ? `+${running.length - MAX_PROGRESS_RUNNING_JOBS} more running` : undefined,
+    queued > 0 ? `${queued} queued` : undefined,
+  ].filter((suffix): suffix is string => suffix !== undefined);
+  const separatorCount = shownRunning.length + suffixes.length;
+  const fixedBytes = [prefix, ...suffixes].reduce((total, part) => total + Buffer.byteLength(part), 0)
+    + separatorCount * Buffer.byteLength(PROGRESS_SEPARATOR);
+  const availableForJobs = Math.max(0, PROGRESS_LINE_MAX_BYTES - fixedBytes);
+  const perJobBudget = shownRunning.length === 0
+    ? 0 : Math.min(PROGRESS_SEGMENT_MAX_BYTES, Math.floor(availableForJobs / shownRunning.length));
+  const segments = shownRunning.map((job) => describeRunningJob(job, activity[job.job_id], nowMs, perJobBudget));
+  return truncateUtf8(redactSecrets(redactedLine([prefix, ...segments, ...suffixes].join(PROGRESS_SEPARATOR))), PROGRESS_LINE_MAX_BYTES).text;
 }
 
 /** Short stand-in for a running job that did not change since the caller's cursor. */
 function runningStub(job: JobRecord, activity: Record<string, JobActivity>, queue?: QueueExplanation) {
-  const { job_id, version, status, harness, model, subtask_id, plan_id, session_id, timeout } = job;
+  const { job_id, version, status, harness, model, subtask_id, plan_id, session_id, timeout,
+    stall_signal, semantic_visibility, verification, contract_kind } = job;
   return {
     job_id, version, status, harness, model, subtask_id, plan_id, last_output_ms_ago: activity[job_id]?.last_output_ms_ago,
+    activity: liveActivitySummary(job, activity),
     ...(session_id === undefined ? {} : { session_id }),
     ...(timeout === undefined ? {} : { timeout }),
     ...(queue === undefined ? {} : { queue }),
+    stall_signal, semantic_visibility, verification, contract_kind,
   };
 }
 
@@ -576,6 +826,7 @@ export function startProgressHeartbeat(
     closed = true;
     framePending = false;
     clearInterval(timer);
+    clearTimeout(initialTimer);
   };
   const dispatch = () => {
     const progress = Math.max(lastProgress + 1, Math.round(performance.now() - startedAt));
@@ -617,6 +868,11 @@ export function startProgressHeartbeat(
   };
   const timer = setInterval(send, Math.max(1, intervalMs));
   timer.unref();
+  // A long interval would leave a fresh hold silent; one early frame shows live activity. `stop()` before it fires emits nothing.
+  const initialTimer = intervalMs > PROGRESS_INITIAL_FRAME_MS
+    ? setTimeout(() => { if (!closed && lastProgress === 0) send(); }, PROGRESS_INITIAL_FRAME_MS)
+    : undefined;
+  initialTimer?.unref();
   return { send, stop };
 }
 
@@ -636,8 +892,8 @@ function liveConcurrencyFor(
 
 function jobSummary(job: JobRecord, queue?: QueueExplanation) {
   const { job_id, version, status, harness, model, effort, mode, isolation, label, result, log_path, error,
-    plan_id, subtask_id, started_at, finished_at, context_id, continued_from, session_id, timeout } = job;
-  const summary = result && truncateUtf8(redactSecrets(result.summary), STATUS_SUMMARY_BYTES);
+    plan_id, subtask_id, started_at, finished_at, context_id, continued_from, session_id, timeout,
+    stall_signal, semantic_visibility, verification, contract_kind } = job;
   const duration_ms = result?.duration_ms ?? (started_at && finished_at
     ? Date.parse(finished_at) - Date.parse(started_at) : undefined);
   return {
@@ -647,8 +903,9 @@ function jobSummary(job: JobRecord, queue?: QueueExplanation) {
     ...(session_id === undefined ? {} : { session_id }),
     ...(timeout === undefined ? {} : { timeout }),
     ...(queue === undefined ? {} : { queue }),
+    stall_signal, semantic_visibility, verification, contract_kind,
     worktree: worktreeSummary(job.worktree),
-    result: result && summary && { ...result, summary: summary.text, truncated: result.truncated || summary.truncated },
+    result: statusResult(result, STATUS_SUMMARY_BYTES, STATUS_STRUCTURED_BYTES),
     log_path,
     error: errorSummary(error),
   };
@@ -766,19 +1023,47 @@ function withAlternatives(error: StructuredError, selection: FailedSelection, co
   }) };
 }
 
-/** One `NestedArgs` per subtask, so keys the subtask schema does not declare are reported as `subtasks[i].<key>`. */
-function subtaskNestedArgs(subtasks: Array<z.infer<typeof SUBTASK_INPUT>> | undefined): NestedArgs[] {
-  return (subtasks ?? []).flatMap((subtask, index): NestedArgs[] => [
+/** Report unknown keys at the same nesting level where the caller supplied them. */
+function previewNestedArgs(args: z.infer<typeof PLAN_PREVIEW_INPUT>): NestedArgs[] {
+  const subtasks = (args.subtasks ?? []).flatMap((subtask, index): NestedArgs[] => [
     { path: `subtasks[${index}].`, raw: subtask, knownKeys: SUBTASK_KEYS, hints: SUBTASK_KEY_HINTS },
     // The override schema is loose so a typo such as `harnes` is reported instead of vanishing.
     ...(subtask.override ? [{ path: `subtasks[${index}].override.`, raw: subtask.override, knownKeys: OVERRIDE_KEYS }] : []),
+    ...(subtask.inputs ?? []).map((input, inputIndex) => ({
+      path: `subtasks[${index}].inputs[${inputIndex}].`, raw: input, knownKeys: ARTIFACT_INPUT_KEYS,
+    })),
   ]);
+  return args.workflow ? [...subtasks, { path: "workflow.", raw: args.workflow, knownKeys: WORKFLOW_KEYS }] : subtasks;
+}
+
+function tournamentOptions(
+  { candidates, diversity, judge_permutations }: z.infer<z.ZodObject<typeof TOURNAMENT_SHAPE>>, path: string,
+): Pick<PlanSubtaskInput, "candidates" | "diversity" | "judge_permutations"> {
+  if (candidates !== undefined && (candidates < MIN_CANDIDATES || candidates > MAX_CANDIDATES)) {
+    throw invalidInputError(`${path}.candidates must be an integer from ${MIN_CANDIDATES} to ${MAX_CANDIDATES}.`);
+  }
+  if (judge_permutations !== undefined && judge_permutations !== 1 && judge_permutations !== 2) {
+    throw invalidInputError(`${path}.judge_permutations must be 1 or 2.`);
+  }
+  return { candidates, diversity, judge_permutations };
+}
+
+function toWorkflow(workflow: z.infer<z.ZodObject<typeof WORKFLOW_SHAPE>> | undefined): WorkflowSpec | undefined {
+  if (workflow === undefined) return undefined;
+  const { kind, subject, scope, acceptance, explorers, author_task_type, author_prompt } = workflow;
+  if (kind === undefined) {
+    throw invalidInputError("workflow.kind is required.", ["workflow.kind"], { workflow: { kind: "ultraplan" } });
+  }
+  return {
+    kind, title: subject, prompt: author_prompt, scope, acceptance, explorers, author_task_type,
+    ...tournamentOptions(workflow, "workflow"),
+  };
 }
 
 /** Validates the lenient subtask list and fills defaults, so the planner always receives complete `PlanSubtaskInput` items. */
-function toPlanSubtasks(subtasks: Array<z.infer<typeof SUBTASK_INPUT>> | undefined): PlanSubtaskInput[] {
-  if (!subtasks?.length) {
-    throw invalidInputError("subtasks is required: pass at least one subtask with id and task_type.", ["subtasks"], PREVIEW_EXAMPLE);
+function toPlanSubtasks(subtasks: Array<z.infer<typeof SUBTASK_INPUT>> = [], workflow?: WorkflowSpec): PlanSubtaskInput[] {
+  if (subtasks.length === 0 && workflow === undefined) {
+    throw invalidInputError("Pass at least one subtask with id and task_type, or a workflow.", ["subtasks"], PREVIEW_EXAMPLE);
   }
   const missing = subtasks.flatMap((subtask, index) => [
     ...(subtask.id?.trim() ? [] : [`subtasks[${index}].id`]),
@@ -788,18 +1073,25 @@ function toPlanSubtasks(subtasks: Array<z.infer<typeof SUBTASK_INPUT>> | undefin
     throw invalidInputError("Every subtask needs a non-empty id and task_type.", missing, PREVIEW_EXAMPLE);
   }
   return subtasks.map((subtask, index): PlanSubtaskInput => {
-    const { id, title, task_type, mode, isolation, shards, override } = subtask;
+    const { id, title, task_type, mode, isolation, shards, override, depends_on, scope, acceptance, output, cwd_from, prompt } = subtask;
     if (shards !== undefined && (shards < 1 || shards > MAX_SHARDS)) {
       throw invalidInputError(`subtasks[${index}].shards must be an integer from 1 to ${MAX_SHARDS}.`, undefined, SHARDS_EXAMPLE);
     }
     // Only declared override keys reach the planner; the loose schema keeps typos solely so they can be reported.
-    const overrideFields = Object.fromEntries(Object.entries(pickKnown(override ?? {}, OVERRIDE_KEYS)).filter(([, value]) => value !== undefined));
+    const overrideFields = { harness: override?.harness, model: override?.model, effort: override?.effort };
+    const inputs = subtask.inputs?.map(({ from, part }, inputIndex) => {
+      const path = `subtasks[${index}].inputs[${inputIndex}]`;
+      if (!from?.trim() || part === undefined) {
+        throw invalidInputError(`${path} needs a producer ID in from and an artifact part.`,
+          [...(!from?.trim() ? [`${path}.from`] : []), ...(part === undefined ? [`${path}.part`] : [])]);
+      }
+      return { from, part };
+    });
     return {
       id: id!, title: title?.trim() ? title : id!, task_type: task_type!,
-      ...(mode === undefined ? {} : { mode }),
-      ...(isolation === undefined ? {} : { isolation }),
-      ...(shards === undefined ? {} : { shards }),
-      ...(Object.keys(overrideFields).length > 0 ? { override: overrideFields } : {}),
+      mode, isolation, shards, depends_on, scope, acceptance, output, inputs, cwd_from, prompt,
+      ...tournamentOptions(subtask, `subtasks[${index}]`),
+      ...(Object.values(overrideFields).some((value) => value !== undefined) ? { override: overrideFields } : {}),
     };
   });
 }
@@ -812,17 +1104,19 @@ const SHARDS_EXAMPLE = { subtasks: [{ id: "audit", task_type: "review", shards: 
 const LOGS_EXAMPLE = { job_id: "<job_id>", part: "summary" };
 const CANCEL_EXAMPLE = { job_id: "<job_id>" };
 const STATUS_EXAMPLE = { job_ids: ["<job_id>"], until: "any_terminal" };
+const LAUNCH_EXAMPLE = { plan_id: "<plan_id>", launch: "ready" };
+const INTEGRATE_EXAMPLE = { action: "check", job_ids: ["<job_id>"] };
 
 /** Merges `job_ids` and its `job_id` alias into one canonical list; blank IDs and two different lists are caller mistakes. */
-function resolveStatusJobIds(args: { job_ids?: string[]; job_id?: string[] }): string[] | undefined {
+function resolveJobIds(args: { job_ids?: string[]; job_id?: string[] }, example: Record<string, unknown>): string[] | undefined {
   const lists = [args.job_ids, args.job_id].filter((list): list is string[] => list !== undefined);
   if (lists.some((list) => list.some((id) => id.trim() === ""))) {
-    throw invalidInputError("Job IDs must not be blank.", ["job_ids"], STATUS_EXAMPLE);
+    throw invalidInputError("Job IDs must not be blank.", ["job_ids"], example);
   }
   if (lists.length === 2) {
     const [first, second] = lists.map((list) => new Set(list));
     if (first.size !== second.size || [...first].some((id) => !second.has(id))) {
-      throw invalidInputError("job_ids and job_id list different jobs; pass only job_ids.", undefined, STATUS_EXAMPLE);
+      throw invalidInputError("job_ids and job_id list different jobs; pass only job_ids.", undefined, example);
     }
   }
   return lists[0];
@@ -880,6 +1174,8 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
   const worktreesDir = deps.worktreesDir ?? getWorktreesDir();
   // Outlives the runner's plan cache and its terminal-job pruning, so a retried client_request_id keeps meaning the same job.
   const runLedger = new RunIdempotencyLedger();
+  // A staged ID can be applied without a plan ID. Keep the validated checkout available for that call.
+  const stagedTargets = new Map<string, string>();
   const rampStepsMs = [
     initialHoldCapMs, ...INTERMEDIATE_HOLD_CAPS_MS.filter((step) => step > initialHoldCapMs && step < maxHoldCapMs), maxHoldCapMs,
   ];
@@ -1137,7 +1433,8 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     inputSchema: PLAN_PREVIEW_INPUT,
   }, (args) => respond(args, PLAN_PREVIEW_KEYS, async (config, budget, ignored) => {
     const contextId = normalizeContextId(args.context_id);
-    const subtasks = toPlanSubtasks(args.subtasks);
+    const workflow = toWorkflow(args.workflow);
+    const subtasks = toPlanSubtasks(args.subtasks, workflow);
     try {
       if (args.refresh_health) runner.clearRuntimeDegradations();
       const [healthByHarness, cwd] = await Promise.all([
@@ -1148,7 +1445,8 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         { refresh: args.refresh_health, ...(cwd ? { cwd: cwd.realCwd } : {}) });
       const locale = args.locale ?? config.defaults.locale ?? "en";
       const liveConcurrency = cwd ? liveConcurrencyFor(runner, config, cwd, contextId, worktreesDir) : undefined;
-      const preview = buildPlanPreview({ config, healthByHarness, subtasks, preset: args.preset, locale, cwdDirty: cwd?.isDirty,
+      const preview = buildPlanPreview({ config, healthByHarness, subtasks, workflow, auto_advance: args.auto_advance,
+        preset: args.preset, locale, cwdDirty: cwd?.isDirty,
         excludeHarnesses: args.exclude_harnesses, excludeModels: args.exclude_models, runtimeDegradations: runner.getRuntimeDegradations(),
         host_vendor: args.host_vendor, intent: args.intent, concurrencyByHarness,
         ...(liveConcurrency ? { liveConcurrency } : {}) });
@@ -1157,8 +1455,11 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         expires_at: new Date(Date.parse(preview.created_at) + PLAN_TTL_MS).toISOString() };
       const items = plan.items.map((item) => {
         const { id, title, task_type: role, mode, isolation, harness, harness_installed, model, effort, tier,
-          cost_tier, selection_source, warnings, alternatives } = item;
-        return { id, title, role, mode, isolation, harness, harness_installed, harness_ready: isReady(healthByHarness[harness]),
+          cost_tier, selection_source, warnings, alternatives, wave, depends_on, scope, acceptance, output, inputs,
+          cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation } = item;
+        return { id, title, role, wave, depends_on, scope, acceptance, output, inputs, cwd_from, prompt,
+          tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation,
+          mode, isolation, harness, harness_installed, harness_ready: isReady(healthByHarness[harness]),
           model, effort, tier, cost_tier, selection_source, reason: item.pros, warnings,
           ...(warnings.length ? { alternatives } : {}) };
       });
@@ -1182,13 +1483,18 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       const { markdown_table: _table, ...withoutTable } = plan;
       const { warnings: _warnings, ...withoutWarnings } = withoutTable;
       const bareItems = items.map(({ alternatives: _alternatives, ...item }) => item);
+      const shortItems = bareItems.map(({ prompt, ...item }) => ({ ...item, ...(prompt === undefined ? {} : { prompt_stored: true }) }));
       const result = budget.firstFitting([
         { ...plan, ...ignored, items },
         { ...withoutTable, ...ignored, items },
         { ...withoutWarnings, ...ignored, items },
         { ...withoutWarnings, ...ignored, items: bareItems },
+        { ...withoutWarnings, ...ignored, items: shortItems },
       ]);
-      if (!result.isError) runner.savePlan(plan);
+      if (!result.isError) {
+        if (runner.savePlanDurable) await runner.savePlanDurable(plan);
+        else runner.savePlan(plan);
+      }
       return result;
     } catch (cause) {
       if (cause instanceof PlanPreviewError && cause.structured.code === "DELEGATION_UNAVAILABLE") {
@@ -1202,16 +1508,29 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       if (cause instanceof PlanPreviewError) return budget.result({ ...ignored, error: cause.structured }, true);
       throw cause;
     }
-  }, MAX_OUTPUT_BYTES, subtaskNestedArgs(args.subtasks)));
+  }, MAX_OUTPUT_BYTES, previewNestedArgs(args)));
 
   server.registerTool("orch_run", {
-    description: "Run one planned subtask via a CLI harness. Omit timeout_sec: active streaming jobs are extended automatically and stalled ones " +
+    description: "Run one subtask via a CLI harness or launch ready plan nodes in a batch. Omit timeout_sec: active streaming jobs are extended automatically and stalled ones " +
       "are stopped as idle. Shard tasks touching more than ~8 files or several subsystems into separate subtasks. " +
-      "On TIMEOUT branch on error.timeout_kind (soft | idle | hard) and prefer error.resume.",
+      "On TIMEOUT branch on error.timeout_kind (soft | idle | hard | loop) and prefer error.resume.",
     inputSchema: RUN_INPUT,
   }, (args, extra) => respond(args, RUN_KEYS, async (config, budget, ignored) => {
+    if (args.launch === "ready") {
+      if (args.plan_id === undefined) throw invalidInputError("plan_id is required for a ready launch.", ["plan_id"], LAUNCH_EXAMPLE);
+      if (!runner.launchReady) throw new Error("This runner does not support ready launches.");
+      const { plan_id, launched, skipped } = await runner.launchReady(args.plan_id, {
+        cwd: args.cwd, client_request_id_prefix: args.client_request_id,
+      });
+      const header = { plan_id, launch: "ready" as const };
+      return budget.firstFitting([
+        { ...ignored, ...header, launched: launched.map((job) => jobSummary(job)), skipped },
+        { ...ignored, ...header, launched: launched.map((job) => tightJobSummary(job, {})), skipped },
+        { ...header, launched_count: launched.length, skipped_count: skipped.length, truncated: true },
+      ]);
+    }
     // The loose input schema keeps unknown keys; only declared arguments may reach the runner.
-    const request = pickKnown(args, RUN_KEYS);
+    const { launch: _launch, ...request } = pickKnown(args, RUN_KEYS);
     // A blank ID is left for the runner to reject; any other one is answered from the ledger before the plan is even looked up.
     const clientRequestId = request.client_request_id?.trim() ? request.client_request_id : undefined;
     const fingerprint = runFingerprint(request);
@@ -1219,6 +1538,18 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     if (earlier) return replayRun(earlier, request, extra.signal, config, budget, ignored);
     let job: JobRecord;
     try {
+      let plan = request.plan_id === undefined ? undefined : runner.getPlan(request.plan_id);
+      if (request.plan_id !== undefined && plan === undefined) {
+        const persisted = await runner.getPersistedPlan?.(request.plan_id);
+        if (persisted && request.cwd_from !== undefined) plan = runner.getPlan(request.plan_id);
+      }
+      if (request.cwd_from !== undefined) {
+        const plannedItem = plan?.items.find(({ id }) => id === request.subtask_id);
+        if (plannedItem?.cwd_from !== request.cwd_from) {
+          throw invalidInputError("cwd_from must match the saved subtask's cwd_from. Set it on the subtask in orch_plan_preview.");
+        }
+      }
+      // The runner hydrates stored prompts and blind judge prompts before checking for a missing prompt.
       job = await runner.run({ ...request, signal: extra.signal });
     } catch (cause) {
       const original = asStructuredError(cause);
@@ -1253,7 +1584,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       "When pending_count > 0 or unseen_count > 0, call again with the returned next.args.",
     inputSchema: STATUS_INPUT,
   }, (args, extra) => respond(args, STATUS_KEYS, async (config, budget, ignored) => {
-    const jobIds = resolveStatusJobIds(args);
+    const jobIds = resolveJobIds(args, STATUS_EXAMPLE);
     const readQueueInfo = () => runner.explainQueue?.() ?? new Map<string, QueueExplanation>();
     // Refreshed when a reply is built, so a reply that followed a long hold never reports the queue as it was before.
     let queueInfo = readQueueInfo();
@@ -1266,33 +1597,98 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       ...(unknownJobIds.length > 0 ? { unknown_job_ids: boundedIds(unknownJobIds) } : {}),
       ...(args.wait_ms !== undefined && args.wait_ms > MAX_WAIT_MS ? { warnings: [`wait_ms was lowered to the maximum of ${MAX_WAIT_MS}.`] } : {}),
     };
+    /** Full summary plus the compact live fields for a non-terminal job; terminal rows stay as they are. */
+    const liveRender = (activity: Record<string, JobActivity>) => (job: JobRecord): object => isTerminalJob(job)
+      ? jobSummary(job, queueInfo.get(job.job_id))
+      : { ...jobSummary(job, queueInfo.get(job.job_id)), last_output_ms_ago: activity[job.job_id]?.last_output_ms_ago,
+        activity: liveActivitySummary(job, activity) };
+    const readActivity = (jobs: JobRecord[]) => runner.getJobActivity?.(jobs.map((job) => job.job_id)) ?? {};
     function snapshot(jobs: JobRecord[]): JobRecord[] {
       const ids = jobIds && new Set(jobIds);
       return jobs.filter((job) => (!ids || ids.has(job.job_id)) && (planId === undefined || job.plan_id === planId));
     }
     async function summarize(
       jobs: JobRecord[], metadata: object | ((omitted: JobRecord[]) => object), render: (job: JobRecord) => object = (job) => jobSummary(job, queueInfo.get(job.job_id)),
+      liveActivity?: Record<string, JobActivity>,
     ): Promise<CallToolResult> {
       const scope: DelegationScope = planId !== undefined ? { kind: "plan", planId }
         : jobIds === undefined ? { kind: "session" } : { kind: "job" };
-      const { jobs: enriched, delegation } = await enrichJobs(jobs, config, scope);
+      const [{ jobs: enriched, delegation }, progress] = await Promise.all([
+        enrichJobs(jobs, config, scope),
+        planId === undefined ? undefined : runner.getPlanProgress?.(planId),
+      ]);
       const describeMetadata = (omitted: JobRecord[]) => typeof metadata === "function" ? metadata(omitted) : metadata;
       // A huge `blocked_by_harness` must never push the hard-stop signal out of the response.
       const fullDelegation = delegation && budget.fits(json({ ...describeMetadata(jobs), delegation, jobs: [] }))
         ? delegation : delegation && { ...delegation, blocked_by_harness: undefined };
+      let planProgress: PlanProgressSummary | ReturnType<typeof compactPlanProgress> | undefined;
       const payload = (items: object[]) => ({
         ...notice,
         ...describeMetadata(jobs.slice(items.length)),
         ...(fullDelegation ? { delegation: fullDelegation } : {}),
+        ...(planProgress ? { plan_progress: planProgress } : {}),
         jobs: items,
         ...(items.length < jobs.length ? { omitted_jobs: jobs.length - items.length } : {}),
       });
       queueInfo = readQueueInfo();
       const rendered = enriched.map(render);
-      // Even one job summary may exceed a tiny budget; fall back to the decisive fields so no job vanishes silently.
-      const items = jobs.length > 0 && budget.pageSize(rendered, payload) === 0
-        ? enriched.map((job, index) => tightJobSummary(job, rendered[index])) : rendered;
-      return budget.list(items, payload);
+      const coreItems = enriched.map((job) => ({ ...statusJobCore(job), judge_label_map: undefined as Record<string, string> | undefined }));
+      // Only the leading rows that could fit even without label maps need a disk read.
+      const pageLimit = Math.max(1, budget.pageSize(coreItems, payload));
+      const candidates = enriched.slice(0, pageLimit);
+      const readLabels = runner.getJudgeLabelMap?.bind(runner);
+      if (readLabels) {
+        const judgeIndexes = candidates.flatMap((job, index) => job.status === "completed" &&
+          (job.contract_kind === "judge" || job.role === "judge") ? [index] : []);
+        for (let offset = 0; offset < judgeIndexes.length; offset += STATUS_LABEL_READ_CONCURRENCY) {
+          await Promise.all(judgeIndexes.slice(offset, offset + STATUS_LABEL_READ_CONCURRENCY).map(async (index) => {
+            const labels = await readLabels(candidates[index].job_id);
+            if (labels === undefined) return;
+            coreItems[index].judge_label_map = labels;
+            rendered[index] = { ...rendered[index], judge_label_map: labels };
+          }));
+        }
+      }
+      // Drop prose before structured results, then fall back to identifiers and decisive fields if needed.
+      let compact: object[] | undefined;
+      const compactItems = () => compact ??= candidates.map((job, index) => ({
+        ...rendered[index], result: statusResult(job.result, 0, STATUS_STRUCTURED_BYTES),
+      }));
+      let tight: object[] | undefined;
+      const tightItems = () => tight ??= candidates.map((job, index) => tightJobSummary(job, rendered[index], {
+        ...coreItems[index], stall_signal: job.stall_signal,
+      }));
+      const itemFormats = [() => rendered.slice(0, pageLimit), compactItems, tightItems, () => coreItems.slice(0, pageLimit)];
+      // A complete page can fit even when one item with its continuation arguments would not.
+      const fitsStatusPage = (items: object[]) => budget.fits(json(payload(items.slice(0, 1)))) ||
+        (items.length > 1 && budget.fits(json(payload(items))));
+      // Optional extra: added only to a page that already shows every job and still fits, so it never displaces a row or moves the cursor.
+      const progressSummary = liveActivity && jobs.some((job) => !isTerminalJob(job)) ? describeProgress(jobs, liveActivity, Date.now()) : undefined;
+      const deliver = (items: object[]): CallToolResult => {
+        if (progressSummary !== undefined && items.length === jobs.length) {
+          const withSummary = { ...payload(items), progress_summary: progressSummary };
+          if (budget.fits(json(withSummary))) return budget.result(withSummary);
+        }
+        return budget.list(items, payload);
+      };
+      if (progress) {
+        // Let job paging drive the cursor. Even a huge plan must leave room for the first visible job.
+        const progressOptions = [progress, compactPlanProgress(progress, 1), compactPlanProgress(progress, 0)];
+        if (progress.stale_reviews?.length) progressOptions.push(compactPlanProgress(progress, 0, false));
+        for (const getItems of itemFormats) {
+          const items = getItems();
+          for (const candidate of progressOptions) {
+            planProgress = candidate;
+            if (fitsStatusPage(items)) return deliver(items);
+          }
+        }
+      }
+      planProgress = undefined;
+      for (const getItems of itemFormats) {
+        const items = getItems();
+        if (fitsStatusPage(items)) return deliver(items);
+      }
+      return budget.result({ ...(delegation ? { delegation: { state: delegation.state } } : {}), error: OVERSIZED_ERROR }, true);
     }
     /** The event an omitted job would be reported for: its last change, or (terminal waits) the moment it finished. */
     function relevantSeq(result: WaitForStatusResult, job: JobRecord): number | undefined {
@@ -1336,7 +1732,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       const render = (job: JobRecord): object => {
         if (isTerminalJob(job)) return jobSummary(job);
         if (hasCursor && !changed.has(job.job_id)) return runningStub(job, result.activity, queueInfo.get(job.job_id));
-        return { ...jobSummary(job, queueInfo.get(job.job_id)), last_output_ms_ago: result.activity[job.job_id]?.last_output_ms_ago };
+        return liveRender(result.activity)(job);
       };
       return summarize(ordered, (omitted) => {
         const cursor = safeCursor(result, omitted);
@@ -1363,7 +1759,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
             },
           } : {}),
         };
-      }, render);
+      }, render, result.activity);
     }
 
     const holdsUntilTerminal = args.until !== "any_change";
@@ -1381,7 +1777,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       const signal = AbortSignal.any([extra.signal, hold.controller.signal]);
       const describe = () => {
         const jobs = snapshot(runner.listJobs());
-        return describeProgress(jobs, runner.getJobActivity?.(jobs.map((job) => job.job_id)) ?? {}, Date.now());
+        return describeProgress(jobs, readActivity(jobs), Date.now());
       };
       const heartbeat = progressToken === undefined
         ? undefined : startProgressHeartbeat(extra, progressToken, progressIntervalMs, describe);
@@ -1404,9 +1800,11 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
           endHold(scopeKey, hold);
         }
         if (!result) {
-          return await summarize(snapshot(runner.listJobs()), {
+          const cancelledJobs = snapshot(runner.listJobs());
+          const activity = readActivity(cancelledJobs);
+          return await summarize(cancelledJobs, {
             cancelled_wait: true, wake_reason: "cancelled", held_ms: Math.round(performance.now() - hold.startedAt),
-          });
+          }, liveRender(activity), activity);
         }
         // A clean full-length hold proves the next ramp step is safe for this host.
         if (result.wakeReason === "deadline" && waitMs === capMs && explicitHoldCapMs(config) === 0) {
@@ -1416,6 +1814,9 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
           }
           if (learnedCapMs !== undefined && capMs === learnedCapMs) noteCleanLearnedCapHold();
         }
+        // Nothing was waited for and every job is already terminal: a keepalive during slow reply enrichment would only
+        // race the reply (a late frame after the response is an unknown progress token for the SDK), so stop it now.
+        if (result.heldMs === 0 && result.jobs.every(isTerminalJob)) await heartbeat?.stop();
         return await summarizeWait(result);
       } finally {
         // Enriching failures can take another probe round. Keep reporting until the reply is ready.
@@ -1434,6 +1835,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     const cursorResult = args.cursor === undefined ? undefined : await waitDetailed({
       jobIds, planId, sinceVersion: args.since_version, waitMs: 0, until: args.until, cursor: args.cursor, settleMs,
     });
+    const instantActivity = readActivity(jobs);
     return summarize(jobs, (omitted) => {
       const cursor = cursorResult && safeCursor(cursorResult, omitted);
       return {
@@ -1441,7 +1843,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         active_count: allJobs.filter((job) => job.status === "running").length,
         queued_count: allJobs.filter((job) => job.status === "queued").length,
       };
-    });
+    }, liveRender(instantActivity), instantActivity);
   }));
 
   server.registerTool("orch_logs", {
@@ -1465,11 +1867,80 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
   }));
 
   server.registerTool("orch_cancel", {
-    description: "Cancel a queued or running job and optionally clean up its worktree.",
+    description: "Cancel a job or pause a plan's auto-advance and cancel its active jobs. Worktree cleanup is optional.",
     inputSchema: CANCEL_INPUT,
   }, (args) => respond(args, CANCEL_KEYS, async (_config, budget, ignored) => {
-    if (args.job_id === undefined) throw invalidInputError("job_id is required.", ["job_id"], CANCEL_EXAMPLE);
-    const job = await runner.cancelJob(args.job_id, { cleanupWorktree: args.cleanup_worktree, forceCleanup: args.force_cleanup });
-    return job ? budget.job(job, false, ignored) : budget.result({ ...ignored, error: missingJob(args.job_id) }, true);
+    if (args.job_id !== undefined) {
+      const job = await runner.cancelJob(args.job_id, { cleanupWorktree: args.cleanup_worktree, forceCleanup: args.force_cleanup });
+      return job ? budget.job(job, false, ignored) : budget.result({ ...ignored, error: missingJob(args.job_id) }, true);
+    }
+    if (args.plan_id === undefined) throw invalidInputError("job_id or plan_id is required.", ["job_id"], CANCEL_EXAMPLE);
+    if (!runner.cancelPlan) throw new Error("This runner does not support plan cancellation.");
+    const summary = await runner.cancelPlan(args.plan_id, { cleanup_worktree: args.cleanup_worktree, force_cleanup: args.force_cleanup });
+    const { cancelled_job_ids, ...header } = summary;
+    return budget.firstFitting([
+      { ...ignored, ...summary },
+      { ...header, cancelled_count: cancelled_job_ids.length, truncated: true },
+    ]);
+  }));
+
+  server.registerTool("orch_integrate", {
+    description: "Check, stage, apply, or discard completed worktree job results safely without running project code.",
+    inputSchema: INTEGRATE_INPUT,
+  }, (args, extra) => respond(args, INTEGRATE_KEYS, async (_config, budget, ignored) => {
+    const { action, plan_id, integration_id, target_cwd, cleanup } = args;
+    if (action === undefined) throw invalidInputError("action is required.", ["action"], INTEGRATE_EXAMPLE);
+    const job_ids = resolveJobIds(args, INTEGRATE_EXAMPLE);
+    if (plan_id === undefined && !job_ids?.length && integration_id === undefined) {
+      throw invalidInputError("Pass a plan_id, job_ids, or integration_id.", ["plan_id or job_ids or integration_id"], INTEGRATE_EXAMPLE);
+    }
+    if (action === "apply" && integration_id === undefined) {
+      throw invalidInputError("apply requires the integration_id returned by stage.", ["integration_id"],
+        { action: "apply", integration_id: "<integration_id>" });
+    }
+    if (integration_id !== undefined && job_ids?.length && (action === "apply" || action === "discard")) {
+      throw invalidInputError("Use integration_id by itself to select staged jobs for apply or discard.", undefined,
+        { action, integration_id: "<integration_id>" });
+    }
+    if (!runner.integrate) throw new Error("This runner does not support integration.");
+    const roots = allowedRootsFromEnv(process.env);
+    let targetCwd = target_cwd ?? (action === "apply" && integration_id !== undefined ? stagedTargets.get(integration_id) : undefined);
+    if (targetCwd === undefined && action !== "discard" && roots.length > 0) {
+      // The runner integrates at the repository root. Resolve the default here too when the root must be allowlisted.
+      const cached = plan_id === undefined ? undefined : runner.getPlan(plan_id);
+      const planCwd = cached && "cwd" in cached && typeof cached.cwd === "string" ? cached.cwd
+        : plan_id === undefined ? undefined : (await runner.getPersistedPlan?.(plan_id))?.cwd;
+      targetCwd = planCwd ?? (plan_id === undefined && job_ids?.length ? runner.getJob(job_ids[0])?.cwd : undefined);
+      if (targetCwd === undefined) {
+        throw invalidInputError("Pass target_cwd when the integration checkout cannot be determined within the allowed roots.",
+          ["target_cwd"], { ...INTEGRATE_EXAMPLE, target_cwd: "/abs/project" });
+      }
+    }
+    if (targetCwd !== undefined) {
+      const validated = await validateCwd(targetCwd, roots);
+      targetCwd = validated.gitTopLevel ?? validated.realCwd;
+      await revalidateCwd(targetCwd, roots);
+    }
+    let result: IntegrateResponse;
+    try {
+      result = await runner.integrate({
+        action, plan_id, job_ids: job_ids?.length ? job_ids : undefined, integration_id, target_cwd: targetCwd, cleanup, signal: extra.signal,
+      });
+    } catch (cause) {
+      const error = asStructuredError(cause);
+      return budget.firstFitting([{ ...ignored, error }, { error: errorCore(error) }], true);
+    }
+    if (result.stage?.ok && result.integration_id !== undefined && targetCwd !== undefined) {
+      stagedTargets.set(result.integration_id, targetCwd);
+      if (stagedTargets.size > MAX_STAGED_TARGETS) stagedTargets.delete(stagedTargets.keys().next().value!);
+    }
+    const isError = ("ok" in result && result.ok === false) || result.check?.ok === false || result.stage?.ok === false ||
+      result.discard?.results.some(({ removed }) => !removed) === true;
+    const full = { ...ignored, ...result };
+    if (budget.fits(json(full))) return budget.result(full, isError);
+    return budget.firstFitting([
+      compactIntegration(result),
+      { action, integration_id: result.integration_id, ok: !isError, truncated: true },
+    ], isError);
   }));
 }

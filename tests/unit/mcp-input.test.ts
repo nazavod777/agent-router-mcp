@@ -244,10 +244,10 @@ describe("orch_* tools accept lenient arguments over MCP", () => {
     return { data: JSON.parse(text) as T, text, isError: reply.isError === true };
   }
 
-  it("publishes flat input schemas for all six tools", async () => {
+  it("publishes flat input schemas for all seven tools", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual([
-      "orch_cancel", "orch_catalog", "orch_logs", "orch_plan_preview", "orch_run", "orch_status",
+      "orch_cancel", "orch_catalog", "orch_integrate", "orch_logs", "orch_plan_preview", "orch_run", "orch_status",
     ]);
     for (const tool of tools) {
       const schema = JSON.stringify(tool.inputSchema);

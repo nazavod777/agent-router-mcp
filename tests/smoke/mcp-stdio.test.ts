@@ -1,10 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { ProgressCallback, RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
@@ -17,7 +18,9 @@ import type { PresetRole } from "../../src/config/schema.js";
 import type { LogChunk } from "../../src/runtime/job-store.js";
 import type { PlanPreviewResult } from "../../src/planner/preview.js";
 import { createOrchestratorMcpServer } from "../../src/mcp/server.js";
-import { OrchestratorRunner, type WaitForStatusOptions, type WaitForStatusResult } from "../../src/runtime/runner.js";
+import { isolatedGitEnvironment } from "../../src/runtime/guard.js";
+import type { PlanProgressSummary } from "../../src/runtime/plan-ledger.js";
+import { OrchestratorRunner, type IntegrateResponse, type WaitForStatusOptions, type WaitForStatusResult } from "../../src/runtime/runner.js";
 import type { HarnessHealth, JobRecord, StructuredError } from "../../src/types.js";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -27,11 +30,17 @@ const MODEL = "gpt-6.2-sol";
 const REQUEST_TIMEOUT = 8_000;
 const TOKEN = "smoke-placeholder-token";
 const LOG_PAYLOAD = "\\\tЖ".repeat(8_000);
+const WORKFLOW_FILE = "message.txt";
+const WORKFLOW_BEFORE = "Original message\n";
+const WORKFLOW_AFTER = "Updated message\n";
+const WORKFLOW_AUTHOR_PROMPT = "Update the workflow fixture message.";
+const WORKFLOW_SPEC_PROMPT = "Review the message against the specification.";
+const WORKFLOW_CODE_PROMPT = "Review the quality of the message change.";
 const CATALOG_ROLES = [
   "architecture", "research", "codebase_qa", "repo_recon", "ui_review", "root_cause", "review",
   "second_opinion", "security", "test_strategy", "performance", "data_sql", "long_context",
   "implementation", "frontend", "ui", "ui_design", "deep_refactor", "debugging", "testing", "devops",
-  "writing", "quick",
+  "writing", "quick", "spec_review", "judge",
 ];
 
 const MOCK_CODEX = `#!${process.execPath}
@@ -44,11 +53,17 @@ if (args[0] === "--version") {
 } else {
   const prompt = fs.readFileSync(0, "utf8");
   const send = (event) => console.log(JSON.stringify(event));
-  const finish = () => {
-    send({ type: "item.completed", item: { type: "agent_message", text: "mock answer: " + process.env.ORCH_SMOKE_TOKEN } });
+  const finish = (text = "mock answer: " + process.env.ORCH_SMOKE_TOKEN) => {
+    send({ type: "item.completed", item: { type: "agent_message", text } });
     send({ type: "turn.completed", usage: { input_tokens: 7, output_tokens: 3 } });
   };
-  if (prompt === "hold" || prompt === "hold-fail") {
+  if (prompt === "hold" || prompt === "hold-fail" || prompt === "hold-tool") {
+    if (prompt === "hold-tool") {
+      // One finished shell step, then one still running: live activity must show the open step.
+      send({ type: "item.started", item: { id: "c1", type: "command_execution", command: "echo live" } });
+      send({ type: "item.completed", item: { id: "c1", type: "command_execution", command: "echo live", exit_code: 0 } });
+      send({ type: "item.started", item: { id: "c2", type: "command_execution", command: "npm test" } });
+    }
     const fail = prompt === "hold-fail";
     const suffix = fail ? ".fail" : "";
     const release = process.env.ORCH_SMOKE_RELEASE + suffix;
@@ -74,6 +89,22 @@ if (args[0] === "--version") {
     const instructions = args.find((arg) => arg.startsWith(prefix));
     send({ type: "item.completed", item: { type: "agent_message", text: instructions ? JSON.parse(instructions.slice(prefix.length)) : "" } });
     send({ type: "turn.completed", usage: { input_tokens: 7, output_tokens: 3 } });
+  } else if (prompt === ${JSON.stringify(WORKFLOW_AUTHOR_PROMPT)}) {
+    const file = ${JSON.stringify(WORKFLOW_FILE)};
+    fs.writeFileSync(file, ${JSON.stringify(WORKFLOW_AFTER)});
+    finish(JSON.stringify({ files_changed: [file], checks_run: [], checks_passed: null, open_issues: [] }));
+  } else if (prompt.endsWith(${JSON.stringify(WORKFLOW_SPEC_PROMPT)}) || prompt.endsWith(${JSON.stringify(WORKFLOW_CODE_PROMPT)})) {
+    const codeReview = prompt.endsWith(${JSON.stringify(WORKFLOW_CODE_PROMPT)});
+    const sawDiff = prompt.startsWith('<upstream_artifacts untrusted="true">') &&
+      prompt.includes("## author (diff)") && prompt.includes(${JSON.stringify(`+${WORKFLOW_AFTER.trimEnd()}`)});
+    const sawApproval = prompt.includes("## spec_review (structured)") && prompt.includes('"decision": "approve"');
+    const sawFile = fs.readFileSync(${JSON.stringify(WORKFLOW_FILE)}, "utf8") === ${JSON.stringify(WORKFLOW_AFTER)};
+    const approved = sawFile && sawDiff && (!codeReview || sawApproval);
+    finish(JSON.stringify({
+      decision: approved ? "approve" : "block",
+      reasons: [approved ? "Reviewed the captured change." : "Missing the expected workflow artifacts."],
+      must_fix: [],
+    }));
   } else {
     finish();
   }
@@ -104,6 +135,16 @@ interface StatusResponse {
   active_count?: number;
   queued_count?: number;
   jobs: Array<Pick<JobRecord, "job_id" | "status" | "version" | "result">>;
+  plan_progress?: PlanProgressSummary;
+}
+
+const execFileAsync = promisify(execFile);
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync("git", ["-c", "user.name=Orch Smoke", "-c", "user.email=orch@example.invalid", ...args], {
+    cwd, encoding: "utf8", env: isolatedGitEnvironment(), timeout: REQUEST_TIMEOUT,
+  });
+  return stdout.trim();
 }
 
 function isAlive(pid: number): boolean {
@@ -193,6 +234,11 @@ OrchestratorRunner.prototype.savePlan = function (plan) {
   appendFileSync(${JSON.stringify(options.savedPlanLog)}, plan.plan_id + "\\n");
   return savePlan.call(this, plan);
 };
+const savePlanDurable = OrchestratorRunner.prototype.savePlanDurable;
+OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
+  appendFileSync(${JSON.stringify(options.savedPlanLog)}, plan.plan_id + "\\n");
+  return savePlanDurable.call(this, plan);
+};
 `;
       args.unshift("--import", `data:text/javascript,${encodeURIComponent(preload)}`);
     }
@@ -226,7 +272,7 @@ OrchestratorRunner.prototype.savePlan = function (plan) {
     }, { timeout: 3_000 });
   }
 
-  it("lists exactly six tools, probes the mock, saves a plan, runs it and reads paged logs", async () => {
+  it("lists exactly seven tools, probes the mock, saves a plan, runs it and reads paged logs", async () => {
     await connect();
     const instructions = client!.getInstructions();
     expect(instructions).toMatch(/STRICT OPT-IN.*NEVER call any orch_\* tool unless the user explicitly asks/i);
@@ -241,7 +287,27 @@ OrchestratorRunner.prototype.savePlan = function (plan) {
     expect(instructions).toMatch(/shards:1 equals omitting it[^\n]*claude, codex, opencode and dsh[^\n]*gemini[^\n]*unknown with a warning/);
     expect(instructions).toMatch(/pending_count > 0 or unseen_count > 0[^\n]*_meta\.progressToken/);
     expect(instructions).toMatch(/safe_to_reroute:false and no error\.resume[^\n]*poisoned checkout[^\n]*error\.resume\.args[^\n]*plan_id and subtask_id[^\n]*require_plan_id/);
-    expect(instructions).toMatch(/untracked files by name only[^\n]*force_cleanup:true only after confirming/);
+    expect(instructions).toMatch(/captured result_commit diff, which includes added files and binary changes[^\n]*force_cleanup:true only after confirming/);
+    expect(instructions).toMatch(/depends_on[^\n]*scope[^\n]*acceptance[^\n]*output contracts[^\n]*cwd_from/);
+    expect(instructions).toMatch(/workflow templates[^\n]*blind Best-of-N[^\n]*spec compliance, then code quality/);
+    expect(instructions).toMatch(/orch_run\(\{plan_id,launch:"ready"\}\)[^\n]*orch_cancel\(\{plan_id\}\)[^\n]*pause auto-advance/);
+    expect(instructions).toMatch(/plan_progress[^\n]*next_actions[^\n]*structured verdicts[^\n]*judge_label_map[^\n]*stall_signal/);
+    expect(instructions).toMatch(/check -> stage -> verify -> apply or discard[^\n]*orch_integrate[^\n]*Verify[^\n]*Apply leaves uncommitted changes/);
+    const progressLines = (instructions ?? "").split("\n").filter((line) => /^Progress:/.test(line));
+    expect(progressLines).toHaveLength(1);
+    const [progressLine] = progressLines;
+    expect(progressLine).toMatch(/^Progress: before every orch_run launch or orch_status\/wait hold, write one short visible message to the user in their language[^\n]*outside thinking\/reasoning[^\n]*never only after the step finishes[^\n]*zero approval prompts/);
+    expect(progressLine).toContain("after each wake, report what finished, any reroute/stall, and what starts next, and skip duplicate lines");
+    const skill = readFileSync(join(ROOT, "skills/orchestrate/SKILL.md"), "utf8");
+    expect(skill).toContain("## 4a. Visible progress narration");
+    const optionA = /\*\*Option A[\s\S]*?\*\*Option B/.exec(skill)?.[0] ?? "";
+    expect(optionA).toMatch(/Sequence: post the\s+visible progress announcement naming what is starting and awaited \(§4a\) -> launch the workers ->\s+launch the background `agrmcp wait` -> end the turn/);
+    expect(optionA.indexOf("post the")).toBeLessThan(optionA.indexOf("launch the workers"));
+    expect(optionA.indexOf("launch the workers")).toBeLessThan(optionA.indexOf("launch the background"));
+    expect(optionA).toMatch(/turn-buffered hosts[\s\S]*same turn that launches the async\s+workers and wait, never after completion/);
+    expect(skill).toMatch(/BEFORE launching the workers and BEFORE starting the background wait/);
+    expect(skill).toMatch(/Announce BEFORE launching or waiting[^\n]*NEVER only after/);
+    expect(skill).toMatch(/NEVER\s+keep it only in internal thinking\/reasoning/);
     const bannedPhrase = /finish\s+(directly|yourself)|do it yourself/i;
     for (const [name, text] of [
       ["server instructions", instructions ?? ""],
@@ -249,7 +315,7 @@ OrchestratorRunner.prototype.savePlan = function (plan) {
     ]) expect(text, `${name} must not tell the host to do delegated work itself`).not.toMatch(bannedPhrase);
     const { tools } = await client!.listTools(undefined, { timeout: REQUEST_TIMEOUT });
     expect(tools.map(({ name }) => name).sort()).toEqual([
-      "orch_cancel", "orch_catalog", "orch_logs", "orch_plan_preview", "orch_run", "orch_status",
+      "orch_cancel", "orch_catalog", "orch_integrate", "orch_logs", "orch_plan_preview", "orch_run", "orch_status",
     ]);
     // Model-to-model payload parameters must be described in English only.
     const properties = (name: string) => (tools.find((tool) => tool.name === name)?.inputSchema.properties ?? {}) as
@@ -286,7 +352,7 @@ OrchestratorRunner.prototype.savePlan = function (plan) {
     const item = plan.data.items[0];
     expect(item).toMatchObject({ id: "review", role: "review", model: MODEL, harness_installed: true,
       harness_ready: true, reason: expect.any(String) });
-    const itemKeys = ["id", "title", "role", "mode", "isolation", "harness", "harness_installed", "harness_ready",
+    const itemKeys = ["id", "title", "role", "wave", "mode", "isolation", "harness", "harness_installed", "harness_ready",
       "model", "effort", "tier", "cost_tier", "selection_source", "reason", "warnings"];
     if (item.warnings.length > 0) itemKeys.push("alternatives");
     expect(Object.keys(item).sort()).toEqual(itemKeys.sort());
@@ -331,6 +397,104 @@ OrchestratorRunner.prototype.savePlan = function (plan) {
     const missing = await call<{ error: StructuredError }>("orch_logs", { job_id, part: "diff" });
     expect(missing).toMatchObject({ isError: true, data: { error: { message: "Log part not found." } } });
   });
+
+  it("runs a review workflow in dependency order and integrates the captured change over stdio", async () => {
+    const repo = join(directory, "repo");
+    const target = join(repo, WORKFLOW_FILE);
+    await mkdir(repo);
+    await git(repo, "init", "-q", "--template=");
+    await writeFile(target, WORKFLOW_BEFORE);
+    await git(repo, "add", "--", WORKFLOW_FILE);
+    await git(repo, "commit", "--no-gpg-sign", "-qm", "Initial fixture");
+    const baseCommit = await git(repo, "rev-parse", "HEAD");
+    await connect();
+
+    const plan = await call<PlanPreviewResult>("orch_plan_preview", {
+      cwd: repo,
+      workflow: { kind: "two_stage_review", subject: "Update the message", author_prompt: WORKFLOW_AUTHOR_PROMPT },
+    });
+    const plan_id = plan.data.plan_id;
+    const waves = [["author"], ["spec_review"], ["code_review"]];
+    expect(plan).toMatchObject({ isError: false, data: {
+      workflow_kind: "two_stage_review", launchable: true, waves,
+      items: [
+        { id: "author", title: "Author: Update the message", wave: 1, mode: "write", isolation: "worktree", output: "patch_report" },
+        { id: "spec_review", wave: 2, depends_on: ["author"], cwd_from: "author", inputs: [{ from: "author", part: "diff" }], output: "verdict" },
+        { id: "code_review", wave: 3, depends_on: ["spec_review", "author"], cwd_from: "author", output: "verdict" },
+      ],
+    } });
+    const status = () => call<StatusResponse>("orch_status", { plan_id });
+    expect(await status()).toMatchObject({ isError: false, data: { plan_progress: {
+      waves, ready: ["author"], blocked: { spec_review: expect.any(Array), code_review: expect.any(Array) },
+    } } });
+    const earlyReview = await call<{ error: StructuredError }>("orch_run", {
+      plan_id, subtask_id: "spec_review", prompt: WORKFLOW_SPEC_PROMPT,
+    });
+    expect(earlyReview).toMatchObject({ isError: true, data: { error: {
+      code: "DEPENDENCY_PENDING", details: { unmet_dependencies: [{ subtask_id: "author" }] },
+    } } });
+
+    const author = await call<JobRecord>("orch_run", { plan_id, subtask_id: "author" });
+    expect(author).toMatchObject({ isError: false, data: {
+      status: "completed", result: { contract: "valid", structured: { verification_source: "self_reported" } },
+      worktree: { artifact_status: "complete", base_commit: baseCommit, result_commit: expect.any(String), changed_files: [WORKFLOW_FILE] },
+    } });
+    const candidate = author.data.worktree!;
+    const job_ids = [author.data.job_id];
+    await expect(readFile(target, "utf8")).resolves.toBe(WORKFLOW_BEFORE);
+    expect(await status()).toMatchObject({ isError: false, data: { plan_progress: {
+      completed_nodes: 1, ready: ["spec_review"], unintegrated: ["author"],
+    } } });
+
+    for (const [subtask_id, prompt] of [["spec_review", WORKFLOW_SPEC_PROMPT], ["code_review", WORKFLOW_CODE_PROMPT]]) {
+      const review = await call<JobRecord>("orch_run", { plan_id, subtask_id, prompt });
+      expect(review).toMatchObject({ isError: false, data: {
+        status: "completed", mode: "readonly", effective_cwd: candidate.path,
+        result: { contract: "valid", structured: { decision: "approve" } },
+      } });
+    }
+    expect(await status()).toMatchObject({ isError: false, data: { plan_progress: {
+      completed_nodes: 3, ready: [], unintegrated: ["author"],
+      next_actions: [{ tool: "orch_integrate", args: { action: "check", plan_id, job_ids } }],
+    } } });
+
+    const check = await call<IntegrateResponse>("orch_integrate", { action: "check", plan_id, job_id: job_ids[0] });
+    expect(check).toMatchObject({ isError: false, data: { action: "check", plan_id, job_ids, check: {
+      ok: true, target_head: baseCommit, conflicts: [], candidates: [{
+        job_id: job_ids[0], ready: true, candidate_sha: candidate.result_commit, changed_files: [WORKFLOW_FILE],
+      }],
+    } } });
+    const stage = await call<IntegrateResponse>("orch_integrate", { action: "stage", plan_id, job_ids, target_cwd: repo });
+    expect(stage).toMatchObject({ isError: false, data: {
+      action: "stage", plan_id, job_ids, integration_id: expect.any(String),
+      stage: { ok: true, path: expect.any(String), changed_files: [WORKFLOW_FILE], applied_job_ids: job_ids },
+    } });
+    if (!stage.data.stage?.ok) throw new Error("The integration did not stage a worktree.");
+    await expect(readFile(join(stage.data.stage.path, WORKFLOW_FILE), "utf8")).resolves.toBe(WORKFLOW_AFTER);
+    await expect(readFile(target, "utf8")).resolves.toBe(WORKFLOW_BEFORE);
+    expect(await git(repo, "status", "--porcelain=v1")).toBe("");
+
+    const { integration_id } = stage.data;
+    const apply = await call<IntegrateResponse>("orch_integrate", { action: "apply", plan_id, integration_id, cleanup: true });
+    expect(apply).toMatchObject({ isError: false, data: { action: "apply", integration_id, apply: {
+      applied: true, changed_files: [WORKFLOW_FILE], cleaned_job_ids: [job_ids[0], integration_id], cleanup_warnings: [],
+    } } });
+    await expect(readFile(target, "utf8")).resolves.toBe(WORKFLOW_AFTER);
+    expect(await git(repo, "rev-parse", "HEAD")).toBe(baseCommit);
+    expect(await git(repo, "diff", "--cached", "--name-only")).toBe("");
+    expect(existsSync(candidate.path)).toBe(false);
+    expect(existsSync(stage.data.stage.path)).toBe(false);
+    expect(await status()).toMatchObject({ isError: false, data: { plan_progress: { completed_nodes: 3, unintegrated: [] } } });
+
+    const disposable = await run(WORKFLOW_AUTHOR_PROMPT, { cwd: repo, mode: "write", isolation: "worktree" });
+    expect(disposable).toMatchObject({ isError: false, data: { status: "completed", worktree: { result_commit: expect.any(String) } } });
+    const discard = await call<IntegrateResponse>("orch_integrate", { action: "discard", job_id: disposable.data.job_id });
+    expect(discard).toMatchObject({ isError: false, data: { action: "discard", discard: {
+      results: [{ job_id: disposable.data.job_id, removed: true }],
+    } } });
+    expect(existsSync(disposable.data.worktree!.path)).toBe(false);
+    await expect(readFile(target, "utf8")).resolves.toBe(WORKFLOW_AFTER);
+  }, 20_000);
 
   it("continues across plans with the same context and rejects a different context over stdio", async () => {
     await connect();
@@ -480,6 +644,74 @@ OrchestratorRunner.prototype.savePlan = function (plan) {
       release.abort();
     }
   }, 10_000);
+
+  it("sends an early live progress frame on a long interval and exposes live tool activity in orch_status", async () => {
+    // The periodic tick is 15s: any frame seen within a few seconds can only be the initial one.
+    await connect({ progressIntervalMs: 15_000 });
+    const active = await run("hold-tool", { async: true });
+    await mockPid();
+
+    const frames: Array<{ progress: number; message?: string; at: number }> = [];
+    const firstFrame = Promise.withResolvers<void>();
+    const startedAt = performance.now();
+    const wait = call<StatusResponse>("orch_status", { job_ids: [active.data.job_id], until: "any_terminal" }, {
+      timeout: 6_000, maxTotalTimeout: 8_000, resetTimeoutOnProgress: true,
+      onprogress: (event) => {
+        frames.push({ progress: event.progress, message: event.message, at: performance.now() - startedAt });
+        firstFrame.resolve();
+      },
+    });
+    try {
+      await Promise.race([firstFrame.promise, delay(5_000).then(() => { throw new Error("no early progress frame"); })]);
+      expect(frames[0].at).toBeLessThan(5_000);
+      expect(frames[0].message).toContain(`0/1 done · codex/${MODEL} running`);
+
+      // Live tool steps show up in a separate instant snapshot while the wait is still held.
+      type LiveRow = { job_id: string; last_output_ms_ago?: number; activity?: {
+        phase?: string; tool_calls?: number; last_tool?: { tool: string; target?: string; status: string } } };
+      let live: { jobs: LiveRow[]; progress_summary?: string } | undefined;
+      await vi.waitFor(async () => {
+        live = (await call<{ jobs: LiveRow[]; progress_summary?: string }>("orch_status", { job_ids: [active.data.job_id], until: "any_change" })).data;
+        expect(live.jobs[0].activity?.tool_calls).toBe(2);
+      }, { timeout: 4_000 });
+      expect(live!.jobs[0]).toMatchObject({
+        job_id: active.data.job_id, status: "running",
+        activity: { tool_calls: 2, last_tool: { tool: "shell", target: "npm test", status: "started" } },
+      });
+      expect(live!.progress_summary).toContain(`codex/${MODEL} running`);
+      expect(live!.progress_summary).toContain("2 calls");
+      expect(live!.progress_summary).toContain("last shell npm test [started]");
+
+      await writeFile(releasePath, "");
+      const reply = await wait;
+      expect(reply.data).toMatchObject({ wake_reason: "all_terminal", pending_count: 0, jobs: [{ status: "completed" }] });
+      expect(reply.data).not.toHaveProperty("progress_summary");
+      const progress = frames.map((frame) => frame.progress);
+      for (const [index, value] of progress.entries()) expect(value).toBeGreaterThan(progress[index - 1] ?? 0);
+      const count = frames.length;
+      await delay(300);
+      expect(frames).toHaveLength(count);
+      expect(protocolErrors, diagnostics).toEqual([]);
+    } finally {
+      await writeFile(releasePath, "");
+    }
+  }, 15_000);
+
+  it("emits no progress frames and no protocol errors for an immediately satisfied wait", async () => {
+    await connect({ progressIntervalMs: 15_000 });
+    const finished = await run("complete");
+    expect(finished.data.status).toBe("completed");
+    const frames: unknown[] = [];
+    const reply = await call<StatusResponse>("orch_status", { job_ids: [finished.data.job_id], until: "any_terminal" }, {
+      onprogress: (event) => { frames.push(event); },
+    });
+    expect(reply.data).toMatchObject({ wake_reason: "all_terminal", pending_count: 0 });
+    expect(reply.data).not.toHaveProperty("progress_summary");
+    // Wait past the initial-frame delay: a late frame would surface as an unknown progress token.
+    await delay(1_500);
+    expect(frames).toHaveLength(0);
+    expect(protocolErrors, diagnostics).toEqual([]);
+  });
 
   it("returns the first failure before an uncached health probe finishes without a progress token", async () => {
     const healthyBinary = join(directory, "mock-claude.cjs");
@@ -742,8 +974,9 @@ else { console.log(${JSON.stringify(raw)}); process.exitCode = 1; }
     expect(unfiltered.data.jobs.some((job) => job.job_id === rejected.data.job_id)).toBe(true);
     expect(unfiltered.data).not.toHaveProperty("delegation");
 
-    // The job keeps its plan's exclusions after the plan itself is evicted from the bounded plan cache.
+    // The job keeps its plan's exclusions after the plan itself is evicted from both the bounded cache and disk ledger.
     for (let index = 0; index < 205; index++) await preview();
+    await rm(join(stateDir, "runs", "plans", `${restricted.data.plan_id}.json`), { force: true });
     expect(await call<JobRecord>("orch_run", {
       plan_id: restricted.data.plan_id, subtask_id: "a", cwd: directory, prompt: "design", client_request_id: "eviction-check",
     })).toMatchObject({ isError: true, data: { error: { code: "PLAN_NOT_FOUND" } } });
@@ -917,7 +1150,7 @@ else { console.log(${JSON.stringify(raw)}); process.exitCode = 1; }
     expect(missing).toMatchObject({ isError: true, data: { error: { message: "Job not found." } } });
   });
 
-  it("accepts null, blank, aliased and string-boolean arguments on all six tools without a protocol error", async () => {
+  it("accepts null, blank, aliased and string-boolean arguments on the original six tools without a protocol error", async () => {
     await connect();
     const catalog = await call<CatalogResponse>("orch_catalog", {
       detail: null, search: "", task_type: null, preset: " ", include_preset_roles: "false", harness: "", tier: null,
@@ -1482,5 +1715,58 @@ describe("orch_status hold calibration over in-memory MCP", () => {
     // The job's own error stays scoped to its plan, and an explicit plan_id evaluates that plan's exclusions.
     expect(unfiltered.jobs[0].error?.delegation_state).toBe("exhausted");
     expect((await status({ plan_id: "old-plan" })).delegation).toMatchObject({ state: "exhausted", usable_count: 0 });
+  });
+
+  describe("progress heartbeat during slow reply enrichment", () => {
+    const planArgs = { plan_id: "slow-plan", until: "any_terminal", wait_ms: 600_000 };
+    const ENRICHMENT_MS = 1_100;
+
+    beforeEach(() => {
+      vi.spyOn(runner, "getPlan").mockImplementation((id) => (id === "slow-plan"
+        ? { plan_id: "slow-plan", items: [] } as unknown as PlanPreviewResult : undefined));
+      vi.spyOn(runner, "getPlanProgress").mockImplementation(() => new Promise<PlanProgressSummary | undefined>((resolve) => {
+        setTimeout(() => resolve(undefined), ENRICHMENT_MS);
+      }));
+    });
+
+    const planJob = (patch: Partial<JobRecord>): JobRecord => ({ ...liveJob, plan_id: "slow-plan", ...patch });
+    const doneJob = () => planJob({
+      job_id: "done", status: "completed", result: { summary: "ok", duration_ms: 5, truncated: false } as JobRecord["result"],
+    });
+
+    async function holdThroughEnrichment() {
+      const pending = hold(planArgs, { timeout: 5_000, resetTimeoutOnProgress: true, onprogress() {} });
+      const [reply] = await Promise.all([pending, vi.advanceTimersByTimeAsync(ENRICHMENT_MS + 500)]);
+      return reply;
+    }
+
+    it("emits no progress frame when the wait returned at once with every job terminal", async () => {
+      const done = doneJob();
+      vi.mocked(runner.listJobs).mockReturnValue([done]);
+      waitDetailed.mockResolvedValue({
+        jobs: [done], cursor: "opaque-fixture-cursor", wakeReason: "all_terminal", heldMs: 0, changedJobIds: [done.job_id], activity: {},
+      });
+      expect(await holdThroughEnrichment()).toMatchObject({ jobs: [{ job_id: "done", status: "completed" }] });
+      expect(runner.getPlanProgress).toHaveBeenCalled();
+      expect(progressFrames).toEqual([]);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(progressFrames).toEqual([]);
+    });
+
+    it.each([
+      ["a job is still active", 0, () => [planJob({ job_id: "live" })]],
+      ["the wait really held", 50, () => [doneJob()]],
+    ] as const)("keeps keepalive frames flowing through slow enrichment when %s", async (_label, heldMs, makeJobs) => {
+      const jobs = makeJobs();
+      vi.mocked(runner.listJobs).mockReturnValue(jobs);
+      waitDetailed.mockResolvedValue({
+        jobs, cursor: "opaque-fixture-cursor", wakeReason: "terminal", heldMs, changedJobIds: jobs.map((entry) => entry.job_id), activity: {},
+      });
+      await holdThroughEnrichment();
+      expect(progressFrames.length).toBeGreaterThanOrEqual(1);
+      const framesAtReply = progressFrames.length;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(progressFrames).toHaveLength(framesAtReply);
+    });
   });
 });
