@@ -175,6 +175,7 @@ describe("progress-preserving retries", () => {
     await writeFile(join(root, "override.toml"), "[defaults]\nrequire_plan_id = true\nmax_timeout_sec = 4\n");
     runner.savePlan({ plan_id: "plan-h", cwd: root, items: [{ ...ITEM }] });
     const timedOut = await runner.run({ plan_id: "plan-h", subtask_id: "one", prompt: IDLE_SCRIPT, timeout_sec: 1 });
+    expect(timedOut.status).toBe("timed_out");
     expect(timedOut.error?.resume).toEqual({
       tool: "orch_run",
       args: { continue_from_job_id: timedOut.job_id, plan_id: "plan-h", subtask_id: "one", timeout_sec: 2 },

@@ -1,4 +1,4 @@
-import { execFile, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcessWithoutNullStreams, type ExecFileOptionsWithStringEncoding } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { win32 } from "node:path";
@@ -7,6 +7,10 @@ import { setTimeout } from "node:timers/promises";
 const POLL_MS = 50;
 const DEFAULT_GRACE_MS = 5_000;
 const KILL_WAIT_MS = 1_000;
+/** macOS only: headroom for SIGKILL to land and for an unreaped zombie to be reaped on a loaded (CI) machine. */
+const DARWIN_KILL_WAIT_MS = 2_500;
+/** macOS: extra polls granted in one phase so escapees found right at the deadline are still checked for exit. */
+const MAX_LATE_ESCAPEE_RECHECKS = 3;
 const TASKKILL_TIMEOUT_MS = 10_000;
 const JOB_ID_ENV = "ORCH_JOB_ID";
 const JOB_CHAIN_ENV = "ORCH_JOB_CHAIN";
@@ -14,6 +18,11 @@ const JOB_CHAIN_SEPARATOR = ",";
 const PS_PATH = "/bin/ps";
 /** macOS/BSD `ps`: `-a` all users, `-x` include detached/no-TTY processes, `-E` append environment, `-ww` unlimited width. */
 const PS_ENVIRONMENT_ARGS = ["-axEww", "-o", "pid=,command="];
+/** Same listing plus the process state and group, so zombies (unreaped, unable to run) can be told from live processes. */
+const PS_SNAPSHOT_ARGS = ["-axEww", "-o", "pid=,stat=,pgid=,command="];
+const PS_SNAPSHOT_LINE = /^\s*(\d+)\s+(\S+)\s+(\d+)(?:\s+(.*))?$/;
+/** BSD/macOS `ps` marks a zombie with `Z` in the state column. */
+const BSD_ZOMBIE_STATE = "Z";
 const PS_TIMEOUT_MS = 5_000;
 const PS_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 /** `taskkill` exit code for "the process was not found" (the root PID is already gone). */
@@ -127,6 +136,83 @@ export function parsePsEnvironmentListing(output: string, jobId: string, exclude
     if (tokensBelongToJob(match[2]!.split(/\s+/), jobId)) pids.push(pid);
   }
   return pids;
+}
+
+export interface DarwinPsSnapshot {
+  /** True when a live (non-zombie) process still belongs to the process group. */
+  groupHasLiveMembers: boolean;
+  /**
+   * True when a zombie row of the process group was parsed: affirmative evidence that the group's remaining members
+   * cannot execute. A group that is simply absent from the listing (or whose row is malformed) is NOT zombie-only.
+   */
+  groupHasZombieMembers: boolean;
+  /** Every live (non-zombie) PID parsed from the listing, marked or not: the identity-free "still running" evidence. */
+  livePids: Set<number>;
+  /** Live (non-zombie) processes carrying the job marker, wherever their process group is. */
+  markedLivePids: number[];
+}
+
+/**
+ * Parses `ps -axEww -o pid=,stat=,pgid=,command=` output (macOS/BSD). Zombies are never live members or escapees: they keep
+ * their PID and group until the parent reaps them but cannot execute. Returns undefined when no row parses at all: an
+ * empty or garbled snapshot must never be mistaken for "no live processes". Exported for offline tests.
+ */
+export function parseDarwinPsSnapshot(
+  output: string, pgid: number, jobId: string, excludePids?: ReadonlySet<number>,
+): DarwinPsSnapshot | undefined {
+  let rows = 0;
+  let groupHasLiveMembers = false;
+  let groupHasZombieMembers = false;
+  const livePids = new Set<number>();
+  const markedLivePids: number[] = [];
+  for (const line of output.split("\n")) {
+    const match = PS_SNAPSHOT_LINE.exec(line);
+    if (!match) continue;
+    rows += 1;
+    const inGroup = Number(match[3]) === pgid;
+    if (match[2]!.includes(BSD_ZOMBIE_STATE)) {
+      if (inGroup) groupHasZombieMembers = true;
+      continue;
+    }
+    const pid = Number(match[1]);
+    const command = match[4] ?? "";
+    livePids.add(pid);
+    if (inGroup) groupHasLiveMembers = true;
+    if (pid === process.pid || excludePids?.has(pid)) continue;
+    if (line.includes(jobId) && tokensBelongToJob(command.split(/\s+/), jobId)) markedLivePids.push(pid);
+  }
+  return rows === 0 ? undefined : { groupHasLiveMembers, groupHasZombieMembers, livePids, markedLivePids };
+}
+
+/** Runs `ps` without blocking the event loop; resolves with its stdout and rejects on any failure. */
+export type DarwinPsRunner = (file: string, args: string[], options: ExecFileOptionsWithStringEncoding) => Promise<string>;
+/** One `ps -axEww -o pid=,stat=,pgid=,command=` listing; undefined when unavailable. */
+export type DarwinProcessLister = () => Promise<string | undefined>;
+
+const runPsAsync: DarwinPsRunner = (file, args, options) => new Promise((resolve, reject) => {
+  execFile(file, args, options, (error, stdout) => (error ? reject(error) : resolve(stdout)));
+});
+
+/** Environment for `ps` without the job markers, so the listing never reports the `ps` process itself as a job member. */
+function psEnvironment(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env[JOB_ID_ENV];
+  delete env[JOB_CHAIN_ENV];
+  return env;
+}
+
+/**
+ * macOS process listing through the asynchronous `execFile` (never `spawnSync`): while `ps` runs, libuv keeps handling
+ * SIGCHLD, so exited children are reaped instead of lingering as zombies. Undefined when `ps` fails.
+ */
+export async function listDarwinProcessesAsync(execPs: DarwinPsRunner = runPsAsync): Promise<string | undefined> {
+  try {
+    return await execPs(PS_PATH, PS_SNAPSHOT_ARGS, {
+      encoding: "utf8", timeout: PS_TIMEOUT_MS, maxBuffer: PS_MAX_BUFFER_BYTES, windowsHide: true, env: psEnvironment(),
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 /** macOS has no /proc: ask `ps` for same-user processes together with their environment. Empty when `ps` fails. */
@@ -454,6 +540,8 @@ export async function terminateProcessTree(opts: {
   listWindowsProcesses?: WindowsProcessLister;
   /** Windows: the root process has already exited, so its PID is never targeted (it may have been reused). */
   rootExited?: boolean;
+  /** Test seam: replaces the asynchronous `ps` listing used by the macOS strategy. */
+  listDarwinProcesses?: DarwinProcessLister;
 }): Promise<TerminationResult> {
   if (!supportsProcessGroups(opts.platform ?? process.platform)) return terminateWindowsTree(opts);
 
@@ -461,7 +549,10 @@ export async function terminateProcessTree(opts: {
   if (!Number.isSafeInteger(pgid) || pgid <= 1) throw new Error("Invalid detached process group.");
   const exclude = new Set([opts.pid]);
 
-  async function terminate(value: "SIGTERM" | "SIGKILL", waitMs: number): Promise<boolean> {
+  const isDarwin = (opts.platform ?? process.platform) === "darwin";
+  const listDarwinProcesses = opts.listDarwinProcesses ?? (() => listDarwinProcessesAsync());
+
+  async function terminateLinux(value: "SIGTERM" | "SIGKILL", waitMs: number): Promise<boolean> {
     signal(-pgid, value);
     const signaled = new Set<number>();
     const deadline = performance.now() + waitMs;
@@ -481,11 +572,89 @@ export async function terminateProcessTree(opts: {
     }
   }
 
+  /** Marked escapees found so far, kept across the SIGTERM and SIGKILL phases so none escapes the escalation. */
+  const trackedEscapees = new Set<number>();
+
+  /**
+   * Whether the process group still has live members. `kill(-pgid, 0)` also succeeds for an unreaped zombie, so a positive
+   * probe is overridden only by affirmative evidence that the group holds nothing but zombies. A missing snapshot trusts the
+   * probe, and a vanished group that `ps` still shows live members for is a conflict: report it live so the next poll rechecks.
+   */
+  function darwinGroupIsLive(snapshot: DarwinPsSnapshot | undefined): boolean {
+    const probeAlive = signal(-pgid, 0);
+    if (snapshot === undefined) return probeAlive;
+    if (probeAlive) return snapshot.groupHasLiveMembers || !snapshot.groupHasZombieMembers;
+    return snapshot.groupHasLiveMembers;
+  }
+
+  /**
+   * macOS: the group and the marked escapees are judged from an asynchronous `ps` snapshot, so zombies awaiting reaping do
+   * not count as live. Without a usable snapshot only the signal probes decide, and the group and every tracked escapee
+   * must all be gone, so a live process is never declared dead.
+   */
+  async function terminateDarwin(value: "SIGTERM" | "SIGKILL", waitMs: number): Promise<boolean> {
+    signal(-pgid, value);
+    const signaledInPhase = new Set<number>();
+    let deadline = performance.now() + waitMs;
+    let lateRechecks = 0;
+
+    for (;;) {
+      const output = await listDarwinProcesses().catch(() => undefined);
+      const snapshot = output === undefined ? undefined : parseDarwinPsSnapshot(output, pgid, opts.jobId, exclude);
+      let signaledNew = 0;
+      if (snapshot !== undefined) {
+        for (const pid of snapshot.markedLivePids) trackedEscapees.add(pid);
+        // An escapee that is gone (or a zombie) in a fresh snapshot is reconciled out: its PID is never signalled again.
+        for (const pid of trackedEscapees) {
+          if (!snapshot.livePids.has(pid)) {
+            trackedEscapees.delete(pid);
+            signaledInPhase.delete(pid);
+          }
+        }
+        // Only escapees whose job marker was just verified are signalled, so a reused PID never receives the signal.
+        for (const pid of snapshot.markedLivePids) {
+          if (signaledInPhase.has(pid)) continue;
+          if (!signal(pid, 0)) {
+            trackedEscapees.delete(pid);
+            continue;
+          }
+          if (signal(pid, value)) {
+            signaledInPhase.add(pid);
+            signaledNew += 1;
+          } else {
+            trackedEscapees.delete(pid);
+          }
+        }
+      } else {
+        // No listing: nothing can be verified, so no new signal is sent and a tracked escapee counts as gone only on ESRCH.
+        for (const pid of trackedEscapees) {
+          if (!signal(pid, 0)) {
+            trackedEscapees.delete(pid);
+            signaledInPhase.delete(pid);
+          }
+        }
+      }
+      // A tracked escapee that lost its marker stays live in the snapshot, so it keeps being checked rather than assumed gone.
+      const escapeesGone = trackedEscapees.size === 0;
+      if (signaledNew === 0 && escapeesGone && !darwinGroupIsLive(snapshot)) return true;
+      if (deadline - performance.now() <= 0) {
+        // A slow `ps` can use up the whole wait: give signals that were only just delivered another poll to take effect.
+        if (signaledNew === 0 || lateRechecks >= MAX_LATE_ESCAPEE_RECHECKS) return false;
+        lateRechecks += 1;
+        deadline = performance.now() + POLL_MS;
+      }
+      await setTimeout(Math.min(Math.max(0, deadline - performance.now()), POLL_MS));
+    }
+  }
+
+  const terminate = isDarwin ? terminateDarwin : terminateLinux;
+  const killWaitMs = isDarwin ? DARWIN_KILL_WAIT_MS : KILL_WAIT_MS;
+
   if (await terminate("SIGTERM", Math.max(0, opts.graceMs ?? DEFAULT_GRACE_MS))) {
     return { signalSent: "SIGTERM", terminated: true };
   }
-  if (!(await terminate("SIGKILL", KILL_WAIT_MS))) {
-    throw new Error(`Process group ${pgid} is still alive ${KILL_WAIT_MS}ms after SIGKILL.`);
+  if (!(await terminate("SIGKILL", killWaitMs))) {
+    throw new Error(`Process group ${pgid} is still alive ${killWaitMs}ms after SIGKILL.`);
   }
   return { signalSent: "SIGKILL", terminated: true };
 }

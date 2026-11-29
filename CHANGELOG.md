@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
+Persistent Plan DAGs, Worktree Refinery, Best-of-N tournaments, run observability, live progress visibility, and macOS process-tree hardening.
+
+### Added
+
+- **Persistent Plan DAGs & Ledger**: `orch_plan_preview` persists versioned plan graphs (`depends_on`, `allow_partial_failure`, `skip_on_upstream_failure`, `max_retries`, `expected_output`) to `ORCH_STATE_DIR/plans/` with `plan_ref` / `plan_id` validation, automatic topological scheduling, dependency context handoff, and atomic cross-process file locking.
+- **Structured Output Contracts**: five built-in output schemas (`review_v1`, `design_consult_v1`, `patch_summary_v1`, `research_v1`, `test_report_v1`) validated via Zod with strict repair prompts, `expected_output` enforcement, and `orch_status` structured contract reporting.
+- **Declarative Workflow Templates**: five built-in templates (`two_stage_review`, `fan_out_synthesize`, `plan_implement_review`, `best_of_n`, `spec_driven`) selectable in `orch_plan_preview` (`workflow`, `workflow_params`) with role-aware model routing and cross-vendor review guarantees.
+- **Worktree Refinery (`orch_integrate`)**: seventh MCP tool (`check`, `merge`, `discard`) that validates dependency readiness, runs optional verification commands inside an isolated worktree, checks clean mergeability, applies patches safely, and cleans up integrated worktrees.
+- **Blind Best-of-N Tournaments**: parallel multi-candidate execution with anonymized diffs (`candidate_a`, `candidate_b`, …) handed to a cross-vendor judge using `review_v1`.
+- **Stuck-Loop Detector**: catches repetitive tool/output loops early and surfaces structured `STUCK_LOOP` failure reasons instead of burning timeouts.
+- **Run Observability & Telemetry**: `agrmcp runs`, `agrmcp stats`, and `agrmcp worktrees [list|clean]` CLI commands, persistent per-run telemetry and token/cost accounting, and a read-only **Runs & Plans** tab in the Settings UI with DAG graph view, run timeline, log/diff drawer, cost analytics, and worktree inspection.
+- **Live Worker Activity & Progress Visibility**: O(1) `ProgressTracker` with sanitized `current_step`, `JobPhase`, `getJobActivity()`, enriched `orch_status` (`activity`, `progress_summary`), dual-cap `describeProgress` formatting, early 1 s progress heartbeat, and pre-step visible narration guidance in `skills/orchestrate/SKILL.md` (`§4a`) and MCP server instructions.
+- **Expanded Offline Test Suite**: grown to **62 files and 3,377 tests** (+692 tests over `v0.1.1`), covering Plan DAGs, contracts, workflow templates, Worktree Refinery, stuck-loop detection, CLI observability, Settings UI Runs & Plans, live progress visibility, and macOS/Windows process-tree edge cases.
+
+### Fixed
+
+- **macOS (`darwin`) process-tree termination**: replaced blocking `spawnSync("/bin/ps")` inside the polling loop with non-blocking asynchronous `execFile("/bin/ps", ["-axEww", "-o", "pid=,stat=,pgid=,command="])`, preventing `libuv` event-loop starvation during `SIGCHLD` zombie reaping on loaded macOS runners; added zombie-aware snapshot parsing, identity-verified escapee tracking across `SIGTERM`/`SIGKILL` with delivery-time `ESRCH` reconciliation, and a Darwin-scoped `DARWIN_KILL_WAIT_MS` (2,500 ms) while keeping Linux/Windows `KILL_WAIT_MS` at 1,000 ms.
+- Adapter hardening across Claude, Codex, DSH, OpenCode, Pi, and vendor CLIs for structured streaming activity extraction and clean termination handoffs.
+
 ## [0.1.1] - 2026-11-28
 
 Windows and cross-platform hardening release.
@@ -60,6 +81,7 @@ First open-source release.
 - Settings UI: loopback-only binding, `Host` validation, one-time bootstrap token with a 5-minute TTL, `HttpOnly; SameSite=Strict` cookie, `Sec-Fetch-Site: same-origin`, and an `X-Orch-Token` required on all `/api/*` calls.
 - Zero telemetry: no outbound network requests from the router itself.
 
-[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/nazavod777/agent-router-mcp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/nazavod777/agent-router-mcp/releases/tag/v0.1.0
