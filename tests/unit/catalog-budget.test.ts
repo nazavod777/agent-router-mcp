@@ -1,6 +1,6 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -15,6 +15,8 @@ import type { HarnessHealth } from "../../src/types.js";
 const BRIEF_BUDGET_BYTES = 8_000;
 const FULL_BUDGET_BYTES = 24_000;
 const LONG_BINARY_DIRECTORY = "/home/someone/.nvm/versions/node/v22.12.0/lib/node_modules/@vendor/cli/bin";
+const CONFIG_FILE_NAME = "override.toml";
+const REPORTED_CONFIG_ROOT = "/synthetic/orch-catalog-budget";
 
 interface CatalogReply {
   harnesses: Array<Record<string, unknown> & { harness: string }>;
@@ -48,10 +50,9 @@ describe("catalog byte budgets with every harness ready", () => {
     };
   }
 
-  /** Starts an in-memory server over a config file holding `toml`, optionally placed in a directory of the given path. */
-  async function start(toml = "", configDirectory = root): Promise<void> {
-    await mkdir(configDirectory, { recursive: true });
-    const configPath = join(configDirectory, "override.toml");
+  /** Starts an in-memory server over a short config path, with an optional synthetic path for catalog metadata. */
+  async function start(toml = "", reportedUserPath?: string): Promise<void> {
+    const configPath = join(root, CONFIG_FILE_NAME);
     await writeFile(configPath, toml);
     const configManager = new ConfigManager({ userPath: configPath });
     const fake: AdapterRegistryLike = {
@@ -63,7 +64,15 @@ describe("catalog byte budgets with every harness ready", () => {
       configManager, adapterRegistry: fake, runsDir: join(root, "runs"), worktreesDir: join(root, "worktrees"), locksDir: join(root, "locks"),
       allowedCwdRoots: [root], env: {}, cliLimits: { home: join(root, "home"), cacheTtlMs: 0 },
     });
-    const server = createOrchestratorMcpServer({ configManager, adapterRegistry: fake, runner, settleMs: 0 });
+    const catalogConfigManager = reportedUserPath === undefined ? configManager : new Proxy(configManager, {
+      get(target, property) {
+        if (property === "userPath") return reportedUserPath;
+        // Loading and reloading must use the real manager's on-disk path.
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const server = createOrchestratorMcpServer({ configManager: catalogConfigManager, adapterRegistry: fake, runner, settleMs: 0 });
     client = new Client({ name: "catalog-budget", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
@@ -272,8 +281,14 @@ describe("catalog byte budgets with every harness ready", () => {
   });
 
   it("drops the static brief facts instead of failing when long paths leave no room for a model card", async () => {
-    const deep = join(root, ...Array.from({ length: 5 }, (_, index) => String.fromCharCode(97 + index).repeat(200)));
-    await start("", deep);
+    const segments = Array.from({ length: 5 }, (_, index) => String.fromCharCode(97 + index).repeat(200));
+    const reportedUserPath = posix.join(REPORTED_CONFIG_ROOT, ...segments, CONFIG_FILE_NAME);
+    expect(reportedUserPath.length).toBeGreaterThan(1_024);
+    await start("", reportedUserPath);
+    const filtered = await catalog({ harness: "codex", limit: 1 });
+    expect(filtered.isError, filtered.text.slice(0, 600)).toBe(false);
+    expect(filtered.data).toHaveProperty("user_config_path", reportedUserPath);
+
     const reply = await catalog({ limit: 1 });
     expect(reply.isError).toBe(false);
     // Empty pages (zero search matches or offset past end) must also compact instead of returning INTERNAL_ERROR.
@@ -300,12 +315,16 @@ describe("catalog byte budgets with every harness ready", () => {
         version: `cli ${"1.2.3-nightly+build.abcdef0123456789 ".repeat(40)}`,
         runtime_warning: Array.from({ length: 12 }, (_, index) => `model-${index}: RATE_LIMITED (${"429 too many requests ".repeat(6)}), until 2026-11-30T12:00:00.000Z.`).join(" "),
       };
-      const fileName = "override.toml";
-      const padding = configPathChars - root.length - fileName.length - 2;
+      const padding = configPathChars - REPORTED_CONFIG_ROOT.length - CONFIG_FILE_NAME.length - 2;
       const segments = Array.from({ length: Math.ceil(padding / 101) }, (_, index) => String.fromCharCode(97 + index).repeat(100));
-      const directory = join(root, segments.join("/").slice(0, padding).replace(/\/$/, "x"));
-      expect(join(directory, fileName)).toHaveLength(configPathChars);
-      await start("", directory);
+      const directory = segments.join("/").slice(0, padding).replace(/\/$/, "x");
+      const reportedUserPath = posix.join(REPORTED_CONFIG_ROOT, directory, CONFIG_FILE_NAME);
+      expect(reportedUserPath).toHaveLength(configPathChars);
+      await start("", reportedUserPath);
+
+      const filtered = await catalog({ detail: "full", harness: "codex", limit: 1 });
+      expect(filtered.isError, filtered.text.slice(0, 600)).toBe(false);
+      expect(filtered.data).toHaveProperty("user_config_path", reportedUserPath);
 
       for (const args of [{}, { limit: 1 }, { include_unavailable: true, limit: 100 }]) {
         const brief = await catalog(args);
@@ -315,10 +334,13 @@ describe("catalog byte budgets with every harness ready", () => {
         expect(brief.data.models.length).toBeGreaterThan(0);
         expect(brief.data).toHaveProperty("eco_legend");
         for (const entry of brief.data.harnesses) expect(entry, entry.harness).toHaveProperty("eco", expect.stringMatching(/^[a-z?]{4}\/[a-z?]{4}$/));
+        if (configPathChars === 1_600) expect(brief.data).not.toHaveProperty("user_config_path");
         // When the metadata had to go, the page says where to find it, and config warnings stay a list.
         if (!("user_config_path" in brief.data)) {
           expect(brief.data).toHaveProperty("metadata_trimmed", expect.stringContaining("agrmcp config show"));
           expect(brief.data).toHaveProperty("config_warnings", []);
+        } else {
+          expect(brief.data).toHaveProperty("user_config_path", reportedUserPath);
         }
       }
 
