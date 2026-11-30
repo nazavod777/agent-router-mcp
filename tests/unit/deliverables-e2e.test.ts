@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AdapterRegistryLike, CliAdapter } from "../../src/adapters/types.js";
 import { ConfigManager } from "../../src/config/resolver.js";
@@ -14,6 +16,15 @@ import type { JobRecord } from "../../src/types.js";
 const CATALOG_PATH = join(import.meta.dirname, "../../defaults/catalog.toml");
 const WAIT_TIMEOUT_MS = 8_000;
 const POLL_MS = 20;
+/**
+ * Held-author test budget: parallel readiness poll (WAIT_TIMEOUT_MS) + MCP wake wait << held worker deadline < Vitest timeout,
+ * so a slow runner can neither time the held mock worker out early nor hang past the test timeout.
+ */
+const HELD_WAKE_WAIT_MS = 10_000;
+const HELD_WORKER_DEADLINE_SEC = 40;
+const HELD_AUTHOR_TEST_TIMEOUT_MS = 50_000;
+/** Headroom above the server-side wake wait for the SDK request timeout, so teardown never waits on the 60s SDK default. */
+const HELD_WAKE_SDK_TIMEOUT_MS = HELD_WAKE_WAIT_MS + 5_000;
 const TERMINAL = new Set(["completed", "failed", "timed_out", "cancelled"]);
 const PLAN_RESULT = { steps: [], risks: [], rejected_options: [] };
 const PATCH_RESULT = { files_changed: ["site/index.html"], requirements_covered: ["R1"], checks_run: [], checks_passed: true, open_issues: [] };
@@ -46,7 +57,13 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
   let markedDeliverables: readonly string[];
   /** The exact prompt the coherence worker received, captured by the stub adapter. */
   let coherencePrompt: string | undefined;
+  /** When set, marked write authors report this file list in patch_report instead of the file they really wrote. */
+  let reportedFiles: string[] | undefined;
+  /** Write authors of these deliverables write a ready marker, then stay running until their release marker exists. */
+  let heldAuthors: readonly string[];
 
+  const readyFileOf = (id: string) => join(root, `author-ready-${id}`);
+  const releaseFileOf = (id: string) => join(root, `author-release-${id}`);
   const markedDeliverableOf = (prompt: string): string | undefined =>
     markedDeliverables.find((id) => prompt.includes(`Deliverable ${id} (`));
   const marker = (id: string, kind: "DIFF" | "PATCH" | "VERDICT") => `${id.toUpperCase()}_${kind}_MARKER`;
@@ -64,7 +81,7 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
     if (mode === "write") {
       return marked === undefined
         ? PATCH_RESULT
-        : { ...PATCH_RESULT, files_changed: [`${marked}/notes.txt`], requirements_covered: [marker(marked, "PATCH")] };
+        : { ...PATCH_RESULT, files_changed: reportedFiles ?? [`${marked}/notes.txt`], requirements_covered: [marker(marked, "PATCH")] };
     }
     if (marked !== undefined) return { ...APPROVE, reasons: [marker(marked, "VERDICT")] };
     if (prompt.includes("Review the deliverables below together")) return APPROVE;
@@ -89,6 +106,8 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
     holdDeliverable = undefined;
     markedDeliverables = [];
     coherencePrompt = undefined;
+    reportedFiles = undefined;
+    heldAuthors = [];
     gateFile = join(root, "release-verifier");
     const adapter: CliAdapter = {
       driver: "claude",
@@ -105,8 +124,13 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
         const writeLargeFile = marked === undefined ? "" :
           `const fs = require("node:fs"); fs.mkdirSync(${JSON.stringify(join(input.cwd, marked))}, { recursive: true }); ` +
           `fs.writeFileSync(${JSON.stringify(join(input.cwd, marked, "notes.txt"))}, ${JSON.stringify(largeFileFor(marked))}); `;
+        const heldAuthor = input.mode === "write" ? heldAuthors.find((id) => input.prompt.includes(`Deliverable ${id} (`)) : undefined;
         // A held verifier polls for the gate file the test creates, so the test decides when it finishes.
-        const script = held
+        const script = heldAuthor !== undefined
+          ? `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(readyFileOf(heldAuthor))}, "ready"); ` +
+            `const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(releaseFileOf(heldAuthor))})) { clearInterval(timer); ` +
+            `${writeLargeFile}process.stdout.write(${JSON.stringify(output)} + "\\n"); } }, 20);`
+          : held
           ? `const fs = require("node:fs"); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(gateFile)})) { ` +
             `clearInterval(timer); process.stdout.write(${JSON.stringify(output)} + "\\n"); } }, 20);`
           : `${writeLargeFile}process.stdout.write(${JSON.stringify(output)} + "\\n")`;
@@ -157,8 +181,8 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
     await rm(root, { recursive: true, force: true });
   });
 
-  async function call(name: string, args: Record<string, unknown>): Promise<{ isError: boolean; data: any }> {
-    const reply = await client.callTool({ name, arguments: args });
+  async function call(name: string, args: Record<string, unknown>, options?: RequestOptions): Promise<{ isError: boolean; data: any }> {
+    const reply = await client.callTool({ name, arguments: args }, undefined, options);
     const text = (reply.content as Array<{ text: string }>)[0].text;
     return { isError: reply.isError === true, data: JSON.parse(text) };
   }
@@ -387,4 +411,96 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
       expect(block).toContain(`## ${id}.author (diff)`);
     }
   });
+  it("exposes ground-truth worktree counts on the pre-review wake even when patch_report disagrees, and never on the readonly reviewer", async () => {
+    markedDeliverables = ["d1"];
+    heldAuthors = ["d1", "d2"];
+    reportedFiles = ["ghost/claimed.txt", "ghost/other.txt"];
+    let wakePromise: ReturnType<typeof call> | undefined;
+    const wakeAbort = new AbortController();
+    // The default 6s worker deadline is too short for held workers on a slow runner; this test raises it for its own jobs only.
+    await writeFile(join(root, "override.toml"), `[defaults]\nmax_timeout_sec = ${HELD_WORKER_DEADLINE_SEC}\ndefault_timeout_sec = ${HELD_WORKER_DEADLINE_SEC}\n`);
+    try {
+      const preview = await call("orch_plan_preview", {
+        cwd, workflow: { kind: "two_stage_review", deliverables: [
+          { id: "d1", title: "Module one", prompt: "Write the notes of module one.", scope: ["d1/**"] },
+          { id: "d2", title: "Module two", prompt: "Write the notes of module two.", scope: ["d2/**"] },
+        ], coherence: false },
+      });
+      expect(preview.isError, JSON.stringify(preview.data)).toBe(false);
+      const planId = preview.data.plan_id as string;
+      type WakeRow = { subtask_id: string; status: string; worktree?: Record<string, unknown> };
+      const before = new Set(jobsOf(planId).map((job) => job.job_id));
+      const launch = await call("orch_run", { plan_id: planId, launch: "ready", cwd });
+      expect(launch.isError, JSON.stringify(launch.data)).toBe(false);
+      const launched = jobsOf(planId).filter((job) => !before.has(job.job_id)).map((job) => job.subtask_id!).sort();
+      expect(launched).toEqual(["d1.author", "d2.author"]);
+
+      // Both authors are held running, so the wait below genuinely blocks until d1 alone is released.
+      await Promise.all(["d1", "d2"].map((id) => waitFor(() => existsSync(readyFileOf(id)) || undefined, `held author ${id} to start`)));
+      const statusOf = (id: string) => jobsOf(planId).find((job) => job.subtask_id === id)?.status;
+      expect([statusOf("d1.author"), statusOf("d2.author")]).toEqual(["running", "running"]);
+      const watchers = (runner as unknown as { watchers: Set<unknown> }).watchers;
+      const baselineWatchers = watchers.size;
+      const waitStartedAt = Date.now();
+      wakePromise = call(
+        "orch_status", { plan_id: planId, until: "any_terminal", wait_ms: HELD_WAKE_WAIT_MS },
+        { signal: wakeAbort.signal, timeout: HELD_WAKE_SDK_TIMEOUT_MS },
+      );
+      // The wait is registered with the runner and nothing is terminal yet, so only the release below can wake it.
+      wakePromise.catch(() => undefined);
+      await waitFor(() => watchers.size > baselineWatchers || undefined, "orch_status to register its wait");
+      expect(statusOf("d1.author")).toBe("running");
+      await writeFile(releaseFileOf("d1"), "go");
+      const wake = await wakePromise;
+      expect(wake.isError, JSON.stringify(wake.data)).toBe(false);
+      expect(wake.data.wake_reason).toBe("terminal");
+      // The completion notification woke the hold well before the server-side wait deadline, not the deadline itself.
+      expect(Date.now() - waitStartedAt).toBeLessThan(HELD_WAKE_WAIT_MS - 1_000);
+      const authorRow = (wake.data.jobs as WakeRow[]).find((row) => row.subtask_id === "d1.author");
+      expect(authorRow).toMatchObject({ status: "completed", mode: "write", isolation: "worktree" });
+      expect((wake.data.jobs as WakeRow[]).find((row) => row.subtask_id === "d2.author")?.status).toBe("running");
+
+      const author = jobsOf(planId).find((job) => job.subtask_id === "d1.author")!;
+      expect(author).toMatchObject({ status: "completed", mode: "write", isolation: "worktree", worktree: { artifact_status: "complete" } });
+      expect((author.result?.structured as { files_changed: string[] }).files_changed).toEqual(["ghost/claimed.txt", "ghost/other.txt"]);
+      expect(author.worktree?.changed_files).toEqual(["d1/notes.txt"]);
+
+      // Asserted directly on the wake-up reply, although patch_report.files_changed disagrees with the capture.
+      expect(authorRow!.worktree).toMatchObject({ changed_files_count: 1, diff_shortstat: expect.stringMatching(/^1 file changed, \d+ insertions?\(\+\)$/) });
+      expect(authorRow!.worktree).not.toHaveProperty("changed_files");
+      expect(authorRow!.worktree).not.toHaveProperty("diff_stat");
+      const statLast = author.worktree!.diff_stat!.trimEnd().split("\n").at(-1)!.trim();
+      expect(authorRow!.worktree!.diff_shortstat).toBe(statLast);
+
+      // Landing stays blocked right away: the captured author's review is still pending, however clean the wake-up summary looks.
+      const early = await call("orch_integrate", { action: "check", plan_id: planId });
+      expect(early).toMatchObject({ isError: true, data: { error: { code: "DEPENDENCY_PENDING" } } });
+      expect(jobsOf(planId).some((job) => job.subtask_id?.endsWith(".spec_review"))).toBe(false);
+
+      // d2 wrote nothing, yet its patch_report still claims a file: the empty capture is reported as a count of 0.
+      await writeFile(releaseFileOf("d2"), "go");
+      await waitFor(() => jobsOf(planId).every((job) => TERMINAL.has(job.status)) || undefined, `authors of ${planId}`);
+      const snapshot = await call("orch_status", { plan_id: planId });
+      const idleRow = (snapshot.data.jobs as WakeRow[]).find((row) => row.subtask_id === "d2.author")!;
+      expect(idleRow.worktree).toMatchObject({ changed_files_count: 0 });
+      expect(idleRow.worktree).not.toHaveProperty("diff_shortstat");
+
+      expect(await launchWave(planId)).toEqual(["d1.spec_review", "d2.spec_review"]);
+      const after = await call("orch_status", { plan_id: planId });
+      const reviewerRows = (after.data.jobs as Array<{ subtask_id: string; mode: string; status: string; worktree?: Record<string, unknown> }>).filter((row) => row.subtask_id.endsWith(".spec_review"));
+      expect(reviewerRows).toHaveLength(2);
+      for (const row of reviewerRows) {
+        expect(row.mode).toBe("readonly");
+        expect(row.status).toBe("completed");
+        expect(row.worktree ?? {}).not.toHaveProperty("changed_files_count");
+        expect(row.worktree ?? {}).not.toHaveProperty("diff_shortstat");
+      }
+    } finally {
+      // Release both held authors even when an assertion threw, so no mock author process stays hung.
+      for (const id of ["d1", "d2"]) await writeFile(releaseFileOf(id), "go").catch(() => undefined);
+      // Abort the SDK request so teardown never waits on its default timeout, then settle the pending wait before the MCP client and server are torn down; its own failure must not mask the real one.
+      wakeAbort.abort();
+      await Promise.allSettled(wakePromise ? [wakePromise] : []);
+    }
+  }, HELD_AUTHOR_TEST_TIMEOUT_MS);
 });

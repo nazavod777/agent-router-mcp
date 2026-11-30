@@ -8,6 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AdapterRegistry } from "../../src/adapters/registry.js";
 import { ConfigManager } from "../../src/config/resolver.js";
+import { clearRegisteredSecretValues, registerSecretValues } from "../../src/logging.js";
 import { createOrchestratorMcpServer } from "../../src/mcp/server.js";
 import type { ToolDependencies } from "../../src/mcp/tools.js";
 import type { PlanPreviewResult } from "../../src/planner/preview.js";
@@ -661,5 +662,365 @@ describe("Wave 3B MCP tools", () => {
       expect(reply.data.ok).toBe(true);
     }
     expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(bytes);
+  });
+
+  describe("orch_status worktree diff summary", () => {
+    const STAT_LINES = " src/a.ts | 4 ++--\n src/b.ts | 2 +-\n";
+    const SHORTSTAT = "2 files changed, 3 insertions(+), 3 deletions(-)";
+    type Row = { job_id: string; status?: string; worktree?: Record<string, unknown> };
+
+    function writeJob(id: string, worktreeExtra: Record<string, unknown> | undefined, overrides: Partial<JobRecord> = {}): JobRecord {
+      return job({
+        job_id: id, subtask_id: id, mode: "write", isolation: "worktree",
+        worktree: worktreeExtra && { path: `/tmp/wt/${id}`, branch: `b-${id}`, base_commit: "base", dirty: false,
+          result_commit: "result", artifact_digest: "digest", artifact_status: "complete", ...worktreeExtra },
+        result: result(`Done ${id}.`), ...overrides,
+      });
+    }
+
+    function eligible(id: string, extra: Record<string, unknown> = {}, overrides: Partial<JobRecord> = {}): JobRecord {
+      return writeJob(id, { changed_files: ["src/a.ts", "src/b.ts"], diff_stat: `${STAT_LINES} ${SHORTSTAT}\n`, ...extra }, overrides);
+    }
+
+    async function statusRows(jobs: JobRecord[]): Promise<Row[]> {
+      runner.listJobs.mockReturnValue(jobs);
+      const reply = await call<{ jobs: Row[] }>("orch_status", { plan_id: PLAN_ID });
+      expect(reply.isError).toBe(false);
+      return reply.data.jobs;
+    }
+
+    it("adds the validated count and shortstat to an eligible row without exposing raw capture fields", async () => {
+      const [row] = await statusRows([eligible("w1")]);
+      expect(row.worktree).toMatchObject({ result_commit: "result", changed_files_count: 2, diff_shortstat: SHORTSTAT });
+      expect(row.worktree).not.toHaveProperty("changed_files");
+      expect(row.worktree).not.toHaveProperty("diff_stat");
+    });
+
+    it("keeps orch_run and orch_cancel replies free of the summary fields", async () => {
+      runner.run.mockResolvedValue(eligible("w1"));
+      runner.cancelJob.mockResolvedValue(eligible("w1"));
+      const run = await call("orch_run", { plan_id: PLAN_ID, subtask_id: "w1", prompt: "Write." });
+      const cancel = await call("orch_cancel", { job_id: "w1" });
+      for (const reply of [run, cancel]) {
+        expect(reply.text).not.toContain("changed_files_count");
+        expect(reply.text).not.toContain("diff_shortstat");
+      }
+    });
+
+    it.each([
+      ["an empty capture without result_commit", writeJob("w1", { result_commit: undefined, changed_files: [], diff_stat: "" })],
+      ["a same-tree commit with an empty file list", writeJob("w1", { changed_files: [], diff_stat: "" })],
+      ["an empty file list with a stale stat", writeJob("w1", { changed_files: [], diff_stat: ` ${SHORTSTAT}` })],
+    ])("reports a count of 0 and no shortstat for %s", async (_name, record) => {
+      const [row] = await statusRows([record]);
+      expect(row.worktree).toMatchObject({ changed_files_count: 0 });
+      expect(row.worktree).not.toHaveProperty("diff_shortstat");
+    });
+
+    it("counts both paths of a rename while the shortstat counts the file once", async () => {
+      const [row] = await statusRows([eligible("w1", {
+        changed_files: ["old/name.ts", "new/name.ts"], diff_stat: " {old => new}/name.ts | 0\n 1 file changed, 0 insertions(+), 0 deletions(-)",
+      })]);
+      expect(row.worktree).toMatchObject({ changed_files_count: 2, diff_shortstat: "1 file changed, 0 insertions(+), 0 deletions(-)" });
+    });
+
+    it("counts a sentinel-shaped literal path as one path", async () => {
+      const [row] = await statusRows([eligible("w1", { changed_files: ["[... 7 more file(s) omitted ...]"], diff_stat: " 1 file changed, 1 insertion(+)" })]);
+      expect(row.worktree).toMatchObject({ changed_files_count: 1, diff_shortstat: "1 file changed, 1 insertion(+)" });
+    });
+
+    it.each([
+      ["both counts", " 3 files changed, 10 insertions(+), 2 deletions(-)\n", "3 files changed, 10 insertions(+), 2 deletions(-)"],
+      ["insertions only", `${STAT_LINES}2 files changed, 1 insertion(+)`, "2 files changed, 1 insertion(+)"],
+      ["deletions only", `${STAT_LINES} 1 file changed, 4 deletions(-)\r\n`, "1 file changed, 4 deletions(-)"],
+      ["a bare file count", "1 file changed", "1 file changed"],
+    ])("accepts a valid final line with %s", async (_name, diff_stat, expected) => {
+      const [row] = await statusRows([eligible("w1", { diff_stat })]);
+      expect(row.worktree).toMatchObject({ changed_files_count: 2, diff_shortstat: expected });
+    });
+
+    it.each([
+      ["a malformed last line", `${STAT_LINES} 2 files changed, lots of changes`],
+      ["a non-final summary followed by a file line", ` ${SHORTSTAT}\n src/c.ts | 1 +`],
+      ["a redacted last line", " 2 files changed, 1 insertion(+) Authorization: Bearer abcdef0123456789abcdef"],
+      ["an over-long last line", ` 2 files changed, ${"9".repeat(80)} insertions(+)`],
+      ["a non-ASCII digit last line", " ２ files changed, 1 insertion(+)"],
+      ["an empty diff_stat", ""],
+      ["a missing diff_stat", undefined],
+    ])("omits diff_shortstat for %s but keeps the count", async (_name, diff_stat) => {
+      const [row] = await statusRows([eligible("w1", { diff_stat })]);
+      expect(row.worktree).toMatchObject({ changed_files_count: 2 });
+      expect(row.worktree).not.toHaveProperty("diff_shortstat");
+    });
+
+    it("accepts a last line of exactly 96 bytes and rejects 97", async () => {
+      const make = (digits: number) => `1 file changed, ${"1".repeat(digits)} insertions(+), 1 deletion(-)`;
+      const base = Buffer.byteLength(make(0));
+      const fits = make(96 - base);
+      expect(Buffer.byteLength(fits)).toBe(96);
+      const [ok] = await statusRows([eligible("w1", { diff_stat: fits })]);
+      expect(ok.worktree).toMatchObject({ diff_shortstat: fits });
+      const [over] = await statusRows([eligible("w1", { diff_stat: make(97 - base) })]);
+      expect(over.worktree).not.toHaveProperty("diff_shortstat");
+    });
+
+    it.each([
+      ["trailing spaces on the summary line", ` ${SHORTSTAT}  `],
+      ["a single trailing space on the summary line", ` ${SHORTSTAT} `],
+      ["a trailing tab on the summary line", ` ${SHORTSTAT}\t`],
+      ["a leading tab on the summary line", `\t${SHORTSTAT}`],
+      ["a trailing blank line after the summary line", ` ${SHORTSTAT}\n\n`],
+      ["a trailing CRLF blank line after the summary line", ` ${SHORTSTAT}\r\n\r\n`],
+      ["a whitespace-only final line after the summary line", ` ${SHORTSTAT}\n  \n`],
+    ])("omits diff_shortstat for %s instead of reading an earlier line", async (_name, tail) => {
+      const [row] = await statusRows([eligible("w1", { diff_stat: `${STAT_LINES}${tail}` })]);
+      expect(row.worktree).toMatchObject({ changed_files_count: 2 });
+      expect(row.worktree).not.toHaveProperty("diff_shortstat");
+    });
+
+    it("trims leading spaces before applying the 96-byte limit", async () => {
+      const make = (digits: number) => `1 file changed, ${"1".repeat(digits)} insertions(+), 1 deletion(-)`;
+      const base = Buffer.byteLength(make(0));
+      const fits = make(96 - base);
+      const over = make(97 - base);
+      expect([Buffer.byteLength(fits), Buffer.byteLength(over)]).toEqual([96, 97]);
+      const [ok] = await statusRows([eligible("w1", { diff_stat: `${STAT_LINES}   ${fits}\n` })]);
+      expect(ok.worktree).toMatchObject({ diff_shortstat: fits });
+      const [tooLong] = await statusRows([eligible("w1", { diff_stat: `${STAT_LINES}   ${over}\n` })]);
+      expect(tooLong.worktree).toMatchObject({ changed_files_count: 2 });
+      expect(tooLong.worktree).not.toHaveProperty("diff_shortstat");
+    });
+
+    it("accepts a valid summary behind 256 or more leading spaces", async () => {
+      const summary = "1 file changed, 1 insertion(+)";
+      for (const spaces of [256, 257, 1000]) {
+        const [row] = await statusRows([eligible("w1", { diff_stat: `${STAT_LINES}${" ".repeat(spaces)}${summary}` })]);
+        expect(row.worktree).toMatchObject({ diff_shortstat: summary });
+      }
+    });
+
+    it("omits diff_shortstat only because redaction changed a line that otherwise matches", async () => {
+      const secret = "12345678";
+      const diff_stat = `${STAT_LINES} 1 file changed, ${secret} insertions(+)`;
+      try {
+        const [plain] = await statusRows([eligible("w1", { diff_stat })]);
+        expect(plain.worktree).toMatchObject({ diff_shortstat: `1 file changed, ${secret} insertions(+)` });
+        registerSecretValues([secret]);
+        const [redacted] = await statusRows([eligible("w1", { diff_stat })]);
+        expect(redacted.worktree).toMatchObject({ changed_files_count: 2 });
+        expect(redacted.worktree).not.toHaveProperty("diff_shortstat");
+      } finally {
+        clearRegisteredSecretValues();
+      }
+    });
+
+    it("redacts the final line before stripping its leading spaces", async () => {
+      const diff_stat = " 1 file changed, 2 insertions(+)";
+      const record = () => eligible("w1", { changed_files: ["a.ts"], diff_stat });
+      try {
+        registerSecretValues([" 1 file "]);
+        const [redacted] = await statusRows([record()]);
+        expect(redacted.worktree).toMatchObject({ changed_files_count: 1 });
+        expect(redacted.worktree).not.toHaveProperty("diff_shortstat");
+      } finally {
+        clearRegisteredSecretValues();
+      }
+      const [plain] = await statusRows([record()]);
+      expect(plain.worktree).toMatchObject({ diff_shortstat: "1 file changed, 2 insertions(+)" });
+    });
+
+    it("reads only the tail of a huge diff_stat", async () => {
+      const huge = `${" file | 1 +\n".repeat(200_000)}${SHORTSTAT}`;
+      const [row] = await statusRows([eligible("w1", { diff_stat: huge })]);
+      expect(row.worktree).toMatchObject({ diff_shortstat: SHORTSTAT });
+    });
+
+    it.each([
+      ["a readonly cwd_from row with a captured file list", writeJob("r1", { changed_files: ["a.ts"], diff_stat: " 1 file changed" }, { mode: "readonly" })],
+      ["a shared write with an otherwise eligible capture", eligible("s1", {}, { isolation: "shared" })],
+      ["a failed job with a complete capture", eligible("f1", {}, { status: "failed" })],
+      ["a timed-out dirty write", eligible("t1", { dirty: true }, { status: "timed_out" })],
+      ["a cancelled dirty write", eligible("c1", { dirty: true }, { status: "cancelled" })],
+      ["a running continuation carrying a stale complete parent capture", eligible("k1", {}, { status: "running", result: undefined, continued_from: "parent" })],
+      ["a running continuation carrying a stale parent capture without artifact_status", eligible("k2", { artifact_status: undefined }, { status: "running", result: undefined, continued_from: "parent" })],
+      ["a failed continuation carrying a stale parent capture without artifact_status", eligible("k3", { artifact_status: undefined }, { status: "failed", continued_from: "parent" })],
+      ["a failed continuation whose capture failed", eligible("k4", { artifact_status: "failed" }, { status: "failed", continued_from: "parent" })],
+      ["a completed continuation whose capture failed", eligible("k5", { artifact_status: "failed" }, { continued_from: "parent" })],
+      ["a row without a changed_files array", writeJob("n1", { diff_stat: " 1 file changed" })],
+    ])("omits both fields for %s", async (_name, record) => {
+      const [row] = await statusRows([record]);
+      expect(row.worktree ?? {}).not.toHaveProperty("changed_files_count");
+      expect(row.worktree ?? {}).not.toHaveProperty("diff_shortstat");
+    });
+
+    it("never re-adds worktree to a tight row that dropped it", async () => {
+      limitOutput(500);
+      const record = eligible("w1", {}, { result: result("x".repeat(4_000), { contract: "valid", structured: VERDICT }) });
+      runner.listJobs.mockReturnValue([record]);
+      const reply = await call<{ jobs: Row[] }>("orch_status", { plan_id: PLAN_ID });
+      expect(reply.isError).toBe(false);
+      expect(reply.text).not.toContain("changed_files_count");
+      expect(reply.data.jobs[0]).not.toHaveProperty("worktree");
+    });
+
+    describe("BASELINE_FIRST pagination", () => {
+      type Page = { cursor?: string; next?: { args: Record<string, unknown> }; omitted_jobs?: number; unseen_count?: number;
+        plan_progress?: unknown; progress_summary?: string; jobs: Row[] };
+      const ids = ["w1", "w2", "w3", "w4"];
+      const fixture = (withCapture: boolean) => [
+        ...ids.map((id) => withCapture ? eligible(id, { path: `/tmp/${"p".repeat(60)}/${id}` }, { result: result("s".repeat(120)) })
+          : writeJob(id, { path: `/tmp/${"p".repeat(60)}/${id}` }, { result: result("s".repeat(120)) })),
+        job({ job_id: "run1", subtask_id: "run1", status: "running", mode: "write", isolation: "worktree" }),
+      ];
+
+      const withoutStat = (jobs: JobRecord[]) => jobs.map((record) => record.worktree
+        ? { ...record, worktree: { ...record.worktree, diff_stat: undefined } } : record);
+
+      const TERMINAL_IDS = ids;
+      const BOOT = "boot";
+      const incomingSeq = (cursor: unknown): number | undefined => {
+        const match = typeof cursor === "string" ? new RegExp(`^${BOOT}:(\\d+)$`).exec(cursor) : null;
+        return match ? Number(match[1]) : undefined;
+      };
+
+      /** Mirrors OrchestratorRunner.waitForStatusDetailed: terminal jobs get terminalSeq 1..n in order, and a cursor only reports later changes.
+       * The running job finishes (seq n+1) once the caller acknowledged every other terminal job, so a paging loop can reach the end. */
+      function stage(jobs: JobRecord[]) {
+        runner.getPlanProgress.mockResolvedValue(progress());
+        runner.waitForStatusDetailed.mockImplementation(async (options: { cursor?: string }) => {
+          const acknowledged = incomingSeq(options.cursor);
+          const finishRunning = acknowledged !== undefined && acknowledged >= TERMINAL_IDS.length;
+          const visible = jobs.map((record) => record.job_id === "run1" && finishRunning
+            ? { ...record, status: "completed" as const, result: result("done") } : record);
+          const seqs: Record<string, { changeSeq: number; terminalSeq?: number }> = {};
+          let nextSeq = 0;
+          for (const record of visible) {
+            if (record.status === "running") { seqs[record.job_id] = { changeSeq: 0 }; continue; }
+            nextSeq += 1;
+            seqs[record.job_id] = { changeSeq: nextSeq, terminalSeq: nextSeq };
+          }
+          const changed = visible.filter((record) => acknowledged === undefined
+            ? record.status !== "running" : seqs[record.job_id].changeSeq > acknowledged);
+          return {
+            jobs: visible, cursor: `${BOOT}:${nextSeq}`, changedJobIds: changed.map((record) => record.job_id),
+            wakeReason: "terminal" as const, heldMs: 0, activity: {}, jobSeqs: seqs,
+          };
+        });
+      }
+
+      async function pages(bytes: number): Promise<{ pages: Page[]; texts: string[] }> {
+        limitOutput(bytes);
+        const collected: Page[] = [];
+        const texts: string[] = [];
+        let args: Record<string, unknown> = { plan_id: PLAN_ID, until: "any_terminal", wait_ms: 0 };
+        for (let index = 0; index < 12; index += 1) {
+          const reply = await call<Page>("orch_status", args);
+          collected.push(reply.data);
+          texts.push(reply.text);
+          if (reply.isError || !reply.data.next) break;
+          args = { ...reply.data.next.args, wait_ms: 0 };
+        }
+        return { pages: collected, texts };
+      }
+
+      /** Freezes only the wall clock (real I/O timers stay untouched) so a minute boundary cannot change progress_summary between compared requests. */
+      async function withFrozenNow(run: () => Promise<void>): Promise<void> {
+        const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+        try {
+          await run();
+        } finally {
+          nowSpy.mockRestore();
+        }
+      }
+
+      const stripSummary = (page: Page): Page => ({ ...page, jobs: page.jobs.map((row) => {
+        if (!row.worktree) return row;
+        const { changed_files_count: _count, diff_shortstat: _stat, ...worktree } = row.worktree;
+        return { ...row, worktree };
+      }) });
+
+      /** Following next.args until next is absent must show every terminal row, each page moving the cursor strictly forward. */
+      function assertReachesEveryTerminalRow(collected: Page[], label: string): void {
+        expect(collected.at(-1)!.next, `${label}: the chain ends without next`).toBeUndefined();
+        const completedIds = new Set(collected.flatMap((page) => page.jobs.filter((row) => row.status === "completed").map((row) => row.job_id)));
+        for (const id of [...ids, "run1"]) expect(completedIds.has(id), `${label}: ${id} delivered as completed`).toBe(true);
+        const lastTerminalSeq = TERMINAL_IDS.length + 1;
+        expect(collected.at(-1)!.cursor, `${label}: final cursor is the last terminal sequence`).toBe(`${BOOT}:${lastTerminalSeq}`);
+        let previous = -1;
+        for (const page of collected) {
+          const seq = incomingSeq(page.cursor);
+          expect(seq, `${label}: cursor ${page.cursor} is a boot cursor`).toBeDefined();
+          expect(seq!, `${label}: cursor ${page.cursor} moves forward`).toBeGreaterThan(previous);
+          previous = seq!;
+        }
+      }
+
+      it("keeps rows, cursor, next, counts and progress identical to the baseline under every byte budget", async () => withFrozenNow(async () => {
+          stage(fixture(false));
+          const baselineFull = await pages(1_000_000);
+          const baselineBytes = Buffer.byteLength(baselineFull.texts[0]);
+          stage(fixture(true));
+          const bothFull = await pages(1_000_000);
+          const bothBytes = Buffer.byteLength(bothFull.texts[0]);
+          stage(withoutStat(fixture(true)));
+          const countBytes = Buffer.byteLength((await pages(1_000_000)).texts[0]);
+          expect(bothBytes).toBeGreaterThan(countBytes);
+          expect(countBytes).toBeGreaterThan(baselineBytes);
+          expect(bothFull.pages[0].progress_summary).toBeDefined();
+
+          const modes = new Set<string>();
+          let longestChain = 0;
+          const budgets = [bothBytes, countBytes, baselineBytes, bothBytes - 1, countBytes - 1,
+            ...Array.from({ length: 16 }, (_, index) => 600 + index * Math.ceil((bothBytes - 600) / 16))];
+          for (const bytes of budgets) {
+            stage(fixture(false));
+            const expected = await pages(bytes);
+            stage(fixture(true));
+            const actual = await pages(bytes);
+            expect(actual.pages.map(stripSummary), `budget ${bytes}`).toEqual(expected.pages);
+            assertReachesEveryTerminalRow(actual.pages, `budget ${bytes}`);
+            longestChain = Math.max(longestChain, actual.pages.length);
+            for (const [index, page] of actual.pages.entries()) {
+              expect(Buffer.byteLength(actual.texts[index])).toBeLessThanOrEqual(bytes);
+              const rows = page.jobs.filter((row) => row.worktree && "changed_files_count" in row.worktree);
+              if (page.jobs.some((row) => row.worktree)) {
+                const withStat = rows.filter((row) => row.worktree && "diff_shortstat" in row.worktree).length;
+                // Every eligible row on a page shares one mode: both fields, only the count, or neither.
+                const eligibleRows = page.jobs.filter((row) => ids.includes(row.job_id) && row.worktree).length;
+                expect([0, eligibleRows]).toContain(rows.length);
+                expect([0, rows.length]).toContain(withStat);
+                modes.add(rows.length === 0 ? "none" : withStat === 0 ? "count" : "both");
+              }
+            }
+          }
+          expect([...modes].sort()).toEqual(["both", "count", "none"]);
+          // The tight budgets really paged: some chain needed several `next` hops to reach every terminal row.
+          expect(longestChain).toBeGreaterThanOrEqual(3);
+      }), 30_000);
+
+      it.each([
+        ["both fields fit", (sizes: number[]) => sizes[0], "both"],
+        ["only the count fits", (sizes: number[]) => sizes[1], "count"],
+        ["neither fits", (sizes: number[]) => sizes[2], "none"],
+      ])("degrades exactly when %s", async (_name, pick, mode) => withFrozenNow(async () => {
+          stage(fixture(false));
+          const baseline = Buffer.byteLength((await pages(1_000_000)).texts[0]);
+          stage(fixture(true));
+          const both = Buffer.byteLength((await pages(1_000_000)).texts[0]);
+          stage(withoutStat(fixture(true)));
+          const count = Buffer.byteLength((await pages(1_000_000)).texts[0]);
+          const bytes = pick([both, count, baseline]);
+          stage(fixture(true));
+          const actual = await pages(bytes);
+          stage(fixture(false));
+          const expected = await pages(bytes);
+          expect(actual.pages.map(stripSummary)).toEqual(expected.pages);
+          assertReachesEveryTerminalRow(actual.pages, `mode ${mode}`);
+          const [first] = actual.pages;
+          const worktree = first.jobs[0].worktree!;
+          expect("changed_files_count" in worktree).toBe(mode !== "none");
+          expect("diff_shortstat" in worktree).toBe(mode === "both");
+      }));
+    });
   });
 });

@@ -51,7 +51,7 @@
 | 🧠 **反炒作默认目录** | 12 家实验室 43 款模型、25 个角色、8 套预设，写明真实短板、跨厂商评审机制、未安装 CLI 自动回退并避开 `max` 陷阱 |
 | 🎛️ **Technical Ledger 本地设置界面** | 零依赖本地 Web 编辑器（`agrmcp settings`），提供运维表格、实时 harness 健康状态与委派就绪情况、主从详情预设矩阵、完整 `[defaults]` 编辑器、模型发现审查抽屉、感知驱动的 harness 与模型字段、自定义主题下拉菜单、带状态的常驻保存栏、保存规则提示、favicon 图标、`/` 搜索、只读的 **Runs & Plans** 标签页及严格的离线 nonce CSP |
 | 🛡️ **受控安全执行** | 纯 argv 启动（无 shell）、`ORCH_DEPTH` 防递归、二进制身份校验（`fx`/`agent`）、严格 `readonly` 校验、进程组与孙进程回收、密钥脱敏以及输出上限保护 |
-| 🧪 **全离线测试套件** | 80 个测试文件共 4,108 项测试，覆盖全部 17 个驱动、Windows 进程树 / 沙箱 / 环境变量大小写 / T3 Code 配置档案、模拟 CLI 集成、计划 DAG / 工作流模板 / 输出契约 / Best-of-N / 死循环检测 / Worktree Refinery、`agrmcp setup` / `agrmcp mcp` 配置编辑器、按会话并发与基于活动的超时、Web UI 安全与运行面板、目录字节预算、文档 TOML 示例、`agrmcp wait` / `runs` / `stats` / `worktrees`、CLI 限制发现、模型发现、配置隔离、检查点、宽松的 MCP 入参校验与真实 `stdio` MCP 冒烟检查 |
+| 🧪 **全离线测试套件** | 80 个测试文件共 4,156 项测试，覆盖全部 17 个驱动、Windows 进程树 / 沙箱 / 环境变量大小写 / T3 Code 配置档案、模拟 CLI 集成、计划 DAG / 工作流模板 / 输出契约 / Best-of-N / 死循环检测 / Worktree Refinery、`agrmcp setup` / `agrmcp mcp` 配置编辑器、按会话并发与基于活动的超时、Web UI 安全与运行面板、目录字节预算、文档 TOML 示例、`agrmcp wait` / `runs` / `stats` / `worktrees`、CLI 限制发现、模型发现、配置隔离、检查点、宽松的 MCP 入参校验与真实 `stdio` MCP 冒烟检查 |
 
 ## 🎯 解决什么问题
 
@@ -549,7 +549,7 @@ npm run build && npm run typecheck && npm test
 | 🔒 **设置界面安全** | `Host` 防重绑定、一次性令牌换 cookie、`Origin`/CSRF/`Content-Type`/体积限制、409 冲突、动态 `supported_drivers`、重置备份、模型发现预览与导入（含 409 冲突和 410 过期的恢复） |
 | 📡 **MCP stdio 冒烟** | 真实启动 JSON-RPC `stdio` 服务器、`tools/list`、17 harness 目录在 24 KB 预算内完整分页、`orch_plan_preview`、`orch_run` → `orch_status` |
 
-离线套件包含 **80 个文件中的 4,108 项测试**，涵盖 Windows 进程树、沙箱、环境变量大小写与 T3 Code 配置档案。
+离线套件包含 **80 个文件中的 4,156 项测试**，涵盖 Windows 进程树、沙箱、环境变量大小写与 T3 Code 配置档案。
 
 ## 🗂️ 目录结构
 
@@ -566,7 +566,7 @@ npm run build && npm run typecheck && npm test
 | <img src="assets/c-mcp.svg" height="20" align="absmiddle" alt="MCP"> | `src/mcp/` 与 `src/cli/` | `stdio` MCP 服务器、7 个工具处理器与 统一的 `agrmcp` CLI、`agrmcp setup` / `agrmcp mcp` 安装器、`agrmcp models discover`、`agrmcp runs` / `stats` / `worktrees`、宽松入参校验 |
 | 🎛️ | `src/settings-ui/` | 加固本地 HTTP 服务器与零依赖 HTML/JS 可视化编辑器，含只读的 Runs & Plans 标签页 |
 | 🎨 | [`DESIGN.md`](DESIGN.md) | 设置界面的视觉设计规范、布局与交互约定 |
-| 🧪 | `tests/` | 80 个文件 4,108 项离线测试（单元测试、DAG/模板/契约/Refinery/死循环检测、`agrmcp wait`/`runs`/`stats`/`worktrees`、TOML 示例、多驱动适配、模型发现、UI 安全与运行面板、MCP 冒烟） |
+| 🧪 | `tests/` | 80 个文件 4,156 项离线测试（单元测试、DAG/模板/契约/Refinery/死循环检测、`agrmcp wait`/`runs`/`stats`/`worktrees`、TOML 示例、多驱动适配、模型发现、UI 安全与运行面板、MCP 冒烟） |
 | 🎨 | `assets/` | README 用的 SVG |
 | 🤖 | `AGENTS.md` | 面向 AI 编程智能体的简明说明：任务分支、硬性约束与快速操作手册 |
 | 🤖 | `CLAUDE.md` | 引导 Claude Code 读取 `AGENTS.md` |

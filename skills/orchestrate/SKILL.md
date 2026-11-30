@@ -77,11 +77,19 @@ communicate with the user in the user's conversation language.
   (5) constraints and non-goals; (6) "Reply in English."
 - **Workers read the source; you pass pointers.** Give paths, symbols, and failure excerpts, not
   pasted files. Never telegraph the answer you expect from a reviewer or advisor.
-- **Never rubber-stamp worker prose.** A worker's report is a claim, not evidence: read the
-  actual diff or artifact, check it against `acceptance`, and verify mechanically (§7). If the
-  report and the diff disagree, the diff wins.
+- **Never rubber-stamp worker prose.** A worker's report is a claim, not evidence: verify
+  mechanically (§7) and check the result against `acceptance`. A routine write that has independent
+  review, a passing `orch_integrate({ action: "check" })` and clean §5 triage signals may rely on those
+  review verdicts without a duplicate host diff read. Whenever any §5 triage trigger holds, or for an
+  unreviewed solo write, read `files` first, stop if the file list resolves it, and read bounded `diff` pages or escalate to
+  independent review only if it stays unresolved. If the report and the
+  diff disagree, the diff wins.
 - Re-delegating a failed attempt means a NEW prompt that contains the concrete failure (see the
   bounded repair loop in §7), never "try again".
+- **Check intent, not only compliance.** Before launch, verify that `acceptance` covers the user's
+  request, constraints, and deliverables. Before integrating or completing, re-read the user's
+  original request and confirm that the required approvals cover that same request and the current
+  artifact. An approved result that misses or exceeds the user's request must be repaired.
 
 ## 2. Preview (skip `orch_catalog` for standard presets)
 - Go straight to `orch_plan_preview({ cwd, preset?, locale?, subtasks })`.
@@ -190,6 +198,8 @@ Independent, one-shot subtasks need none of it.
   contract stops it, and reroutes are capped. It NEVER crosses `orch_integrate`: integration,
   verification, and the final report stay with you. Use `orch_cancel({ plan_id })` to pause it.
   With `auto_advance: true`, announce the planned automatic waves visibly before arming it (§4a).
+  It launches downstream waves before you see the wake-up status, so keep `auto_advance` off and use
+  `launch: "ready"` whenever host triage (§5) must gate the next wave.
 
 ## 2b. Two-stage review playbook (consequential changes)
 Use it after any write that changes a contract, safety boundary, persistence, or concurrency, or on
@@ -483,6 +493,21 @@ Antigravity, generic MCP clients): the user must always see what is running and 
   settle window while jobs remain pending. Pass `--state-dir <path>` when the MCP server runs
   with a custom `ORCH_STATE_DIR`, otherwise `agrmcp wait` watches the default runs directory.
 - Fetch full output via `orch_logs` only when you actually need it.
+- **Wake-up triage (low token).** A completed `worktree` write row may carry `worktree.changed_files_count`
+  and `worktree.diff_shortstat`, taken from the captured result with no extra git call. Absent means
+  unknown, including every `shared` write and rows dropped under byte pressure. A rename counts twice in
+  `changed_files_count` (both paths, no rename detection) but once in `diff_shortstat` when Git detects
+  renames (with `diff.renames=false` the shortstat counts it twice too). Escalate in order, and only on a trigger: start with
+  `orch_logs({ job_id, part: "files" })` and stop if the file list resolves the trigger; read bounded
+  `part: "diff"` pages or escalate to independent review only if the file list leaves the trigger
+  unresolved. Triggers: count 0 or no
+  `result_commit`, an unexpectedly large diff, non-empty `scope_violations`, a
+  `patch_report.files_changed` contradiction, contract, safety, persistence, or concurrency edits,
+  ambiguous requirements, an unreviewed solo write, or a failure that may have left edits. A routine
+  reviewed write needs no duplicate host diff read. For `shared` writes, treat `git diff --stat`
+  as a size hint only (it misses staged and untracked files): record `git status --short --untracked-files=all`,
+  `git diff --stat` and `git diff --cached --stat` before the run and compare all three afterwards;
+  without that baseline, do not attribute checkout changes to the worker.
 - Cancel a stuck or unneeded job with `orch_cancel({ job_id })`, or a whole plan with
   `orch_cancel({ plan_id })`. Humans can watch runs with `agrmcp runs [--plan <id>] [--active]`.
 
@@ -602,8 +627,11 @@ Antigravity, generic MCP clients): the user must always see what is running and 
   Prose such as "all tests pass" proves nothing.
 - **Run the real checks** (the project's own build, typecheck, tests, lint) yourself on the host, or in a
   sandboxed `testing` job pointed at the staged tree (§7a), and read the exit codes and output. Verify
-  the integrated tree, not only the worker's tree (worktrees omit gitignored `node_modules`). Check the diff
-  against `acceptance` and `scope`; confirm `scope_violations` is empty or justified.
+  the integrated tree, not only the worker's tree (worktrees omit gitignored `node_modules`). Check
+  `acceptance` and `scope` against the independent review verdicts and `orch_integrate({ action: "check" })`
+  on a routine reviewed write with clean §5 triage signals, and against the `files` listing (bounded `diff` pages or independent review only if the list leaves the trigger unresolved)
+  whenever a §5 trigger holds or the write is an unreviewed solo write; confirm `scope_violations` is
+  empty or justified. The mandatory mechanical verification above never depends on this choice.
 - **Bounded repair loop:** on a reproducible failure, start at most 1-2 fresh repair iterations on
   the same artifact via `orch_run({ plan_id, subtask_id, continue_from_job_id: <author_job_id>, prompt })`
   (`plan_id` and `subtask_id` keep the repair attached to the plan and satisfy `require_plan_id`), where the prompt
@@ -613,7 +641,8 @@ Antigravity, generic MCP clients): the user must always see what is running and 
   same normalized error returns. Then report the unresolved failure instead of looping, or escalate
   once to a tournament (§2c) if the stakes justify the cost.
 - Only after the checks pass may you integrate (§7a) and report success. Say what was verified and what
-  was not.
+  was not. Before landing, apply the intent check (§1b): the approvals must cover the user's original
+  request, not only the translated `acceptance`.
 
 ## 7a. Worktree Refinery: `orch_integrate`
 Landing worktree results is a fixed pipeline. It never commits, stashes, or runs project code itself.
@@ -643,8 +672,11 @@ Announce the integration and host-verification steps visibly before and after ea
    Re-run the project's checks on the real tree after `apply`.
 6. `orch_integrate({ action: "discard", job_ids | integration_id })` throws away worktrees you will not
    land (tournament losers, rejected attempts, a staged integration you abandoned).
-- Inspect before landing with `orch_logs({ job_id, part: "diff" })`. Nothing is integrated automatically,
-  and `auto_advance` never calls `orch_integrate`.
+- Inspect before landing only when a wake-up triage trigger (§5) holds: follow the §5 files-first
+  sequence (`orch_logs({ job_id, part: "files" })`; stop if it resolves the trigger; read bounded
+  `part: "diff"` pages or escalate to independent review only if it stays unresolved). A routine
+  reviewed write needs no duplicate host diff read. Nothing is integrated
+  automatically, and `auto_advance` never calls `orch_integrate`.
 - Cleanup without integrating is a separate, deliberate choice: `orch_cancel({ job_id, cleanup_worktree: true })`.
   A worktree with changes, ignored files, or a moved HEAD is kept; use
   `orch_cancel({ job_id, cleanup_worktree: true, force_cleanup: true })` only after you have confirmed the
@@ -659,4 +691,4 @@ Announce the integration and host-verification steps visibly before and after ea
 - Then: what each subtask did, what was mechanically verified (command and result) versus only
   self-reported, review verdicts (spec stage, quality stage), tournament outcome (`winner` or `none`),
   integration status (applied, staged, discarded, still `unintegrated`), fallback warnings, and
-  remaining risks.
+  remaining risks. Report any intent-check rejection (§1b) and how it was repaired.

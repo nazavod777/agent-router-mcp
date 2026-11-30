@@ -1155,6 +1155,53 @@ function accessWarnings(job: JobRecord): { warnings: string[] } | undefined {
   return found.length > 0 ? { warnings: found } : undefined;
 }
 
+const MAX_DIFF_SHORTSTAT_BYTES = 96;
+const DIFF_SHORTSTAT = /^\d+ files? changed(?:, \d+ insertions?\(\+\))?(?:, \d+ deletions?\(-\))?$/;
+const LINE_FEED = 10;
+const CARRIAGE_RETURN = 13;
+const SPACE = 32;
+
+/**
+ * The strict Git shortstat found on the literal final line of a captured `diff_stat`, or undefined. At most one trailing
+ * line break ends that line, so a trailing blank line leaves an empty final line and no summary. Only leading spaces are
+ * skipped (trailing whitespace fails the strict grammar) and the rest of the line must be at most 96 bytes, so only the
+ * final line is ever copied, never the whole `diff_stat`. The whole final line is redacted before its leading spaces are
+ * stripped, so a registered secret that spans them still redacts the line: the grammar admits digits and fixed keywords
+ * only, so a redacted or malformed line is omitted, not reported.
+ */
+function diffShortstat(diffStat: string): string | undefined {
+  let end = diffStat.length;
+  if (end > 0 && diffStat.charCodeAt(end - 1) === LINE_FEED) {
+    end--;
+    if (end > 0 && diffStat.charCodeAt(end - 1) === CARRIAGE_RETURN) end--;
+  }
+  if (end === 0) return undefined;
+  const lineStart = diffStat.lastIndexOf("\n", end - 1) + 1;
+  let trimmedStart = lineStart;
+  while (trimmedStart < end && diffStat.charCodeAt(trimmedStart) === SPACE) trimmedStart++;
+  const length = end - trimmedStart;
+  if (length === 0 || length > MAX_DIFF_SHORTSTAT_BYTES) return undefined;
+  const line = redactSecrets(diffStat.slice(lineStart, end)).replace(/^ +/, "");
+  return DIFF_SHORTSTAT.test(line) && Buffer.byteLength(line, "utf8") <= MAX_DIFF_SHORTSTAT_BYTES ? line : undefined;
+}
+
+/**
+ * Ground-truth size of the captured change of a completed worktree write, from data already on the record (no git call).
+ * Only rows whose baseline already shows `worktree` qualify, and an empty capture reports a count of 0.
+ */
+function worktreeDiffSummary(job: JobRecord, row: object, withShortstat: boolean):
+  { changed_files_count: number; diff_shortstat?: string } | undefined {
+  const worktree = job.worktree;
+  if (job.status !== "completed" || job.mode !== "write" || job.isolation !== "worktree" ||
+    worktree?.artifact_status !== "complete" || !Array.isArray(worktree.changed_files)) return undefined;
+  const shown = (row as { worktree?: unknown }).worktree;
+  if (!shown || typeof shown !== "object") return undefined;
+  const changed_files_count = worktree.changed_files.length;
+  const shortstat = withShortstat && changed_files_count > 0 && typeof worktree.diff_stat === "string"
+    ? diffShortstat(worktree.diff_stat) : undefined;
+  return { changed_files_count, ...(shortstat === undefined ? {} : { diff_shortstat: shortstat }) };
+}
+
 function jobSummary(job: JobRecord, queue?: QueueExplanation) {
   const { job_id, version, status, harness, model, effort, mode, isolation, label, result, log_path, error,
     plan_id, subtask_id, started_at, finished_at, context_id, continued_from, session_id, timeout,
@@ -2221,12 +2268,40 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         (items.length > 1 && budget.fits(json(payload(items))));
       // Optional extra: added only to a page that already shows every job and still fits, so it never displaces a row or moves the cursor.
       const progressSummary = liveActivity && jobs.some((job) => !isTerminalJob(job)) ? describeProgress(jobs, liveActivity, Date.now()) : undefined;
-      const deliver = (items: object[]): CallToolResult => {
+      /** The page that would be returned without any worktree diff summary: rows, cursor, next and progress_summary are final here. */
+      const baselinePage = (items: object[]): { body: { jobs: object[] }; kept: object[] } => {
         if (progressSummary !== undefined && items.length === jobs.length) {
           const withSummary = { ...payload(items), progress_summary: progressSummary };
-          if (budget.fits(json(withSummary))) return budget.result(withSummary);
+          if (budget.fits(json(withSummary))) return { body: withSummary, kept: items };
         }
-        return budget.list(items, payload);
+        const full = payload(items);
+        if (budget.fits(json(full))) return { body: full, kept: items };
+        const kept = items.slice(0, budget.pageSize(items, payload));
+        return { body: payload(kept), kept };
+      };
+      // BASELINE_FIRST: the optional worktree diff summary is tried only on the fixed baseline page and never changes it.
+      const deliver = (items: object[]): CallToolResult => {
+        const { body, kept } = baselinePage(items);
+        const attempts = [true, false].map((withShortstat) => {
+          let decorated = false;
+          let shortstatAdded = false;
+          const rows = kept.map((row, index) => {
+            const extra = worktreeDiffSummary(enriched[index], row, withShortstat);
+            if (!extra) return row;
+            decorated = true;
+            shortstatAdded ||= extra.diff_shortstat !== undefined;
+            return { ...row, worktree: { ...(row as { worktree: object }).worktree, ...extra } };
+          });
+          return { rows, decorated, shortstatAdded };
+        });
+        // The count-only attempt differs from the full one only when some row carries a valid shortstat.
+        const [full, countOnly] = attempts;
+        for (const attempt of full.shortstatAdded ? [full, countOnly] : [countOnly]) {
+          if (!attempt.decorated) break;
+          const candidate = { ...body, jobs: attempt.rows };
+          if (budget.fits(json(candidate))) return budget.result(candidate);
+        }
+        return budget.result(body);
       };
       if (progress) {
         // Let job paging drive the cursor. Even a huge plan must leave room for the first visible job.

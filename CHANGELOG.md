@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-30
+
+### Added
+
+- **Host Oversight & `orch_status` Write Diff Summary (Minimal Option C)**: completed worktree `write` rows with `artifact_status: "complete"` optionally include `jobs[].worktree.changed_files_count` from live `changed_files.length` and `jobs[].worktree.diff_shortstat`, the validated ASCII final summary line of redacted `diff_stat` (at most 96 bytes; omitted for empty, malformed, or redacted captures). This adds no Git subprocesses or persistence schema changes; `BASELINE_FIRST` pagination preserves row selection, `cursor`, `next`, `plan_progress`, and `progress_summary`.
+- Updated `skills/orchestrate/SKILL.md`, MCP server instructions, and `docs/AI_AGENT_GUIDE.md` with host intent-alignment checks before launch and integration against the original request and current artifact, plus low-token, trigger-gated wake-up triage: inspect `part: "files"` first and escalate to bounded `part: "diff"` or independent review only when unresolved. Guidance covers Git rename count nuances, the `auto_advance` caveat, and `shared`-write baselines using `git status --short --untracked-files=all`, `git diff --stat`, and `git diff --cached --stat`.
+
+### Fixed
+
+- Fixed the macOS `PATH_MAX` (1,024-byte `ENAMETOOLONG`) failure in `tests/unit/catalog-budget.test.ts` by keeping the real config file at a short path and reporting synthetic long paths through a `ConfigManager` proxy (`abef59a`).
+
 ## [0.3.0] - 2026-11-30
 
 Execution envelopes and capability routing, tighten-only worker MCP policy with selective allowlists, worker ecosystem envelopes, multi-deliverable workflows with planner peer diagnostics, and MCP isolation hardening.
@@ -99,7 +110,8 @@ First open-source release.
 - Settings UI: loopback-only binding, `Host` validation, one-time bootstrap token with a 5-minute TTL, `HttpOnly; SameSite=Strict` cookie, `Sec-Fetch-Site: same-origin`, and an `X-Orch-Token` required on all `/api/*` calls.
 - Zero telemetry: no outbound network requests from the router itself.
 
-[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/nazavod777/agent-router-mcp/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/nazavod777/agent-router-mcp/compare/v0.1.0...v0.1.1

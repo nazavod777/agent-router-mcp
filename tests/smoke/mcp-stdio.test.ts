@@ -295,13 +295,16 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     expect(instructions).toMatch(/shards:1 equals omitting it[^\n]*claude, codex, opencode and dsh[^\n]*gemini[^\n]*unknown with a warning/);
     expect(instructions).toMatch(/pending_count > 0 or unseen_count > 0[^\n]*_meta\.progressToken/);
     expect(instructions).toMatch(/safe_to_reroute:false and no error\.resume[^\n]*poisoned checkout[^\n]*error\.resume\.args[^\n]*plan_id and subtask_id[^\n]*require_plan_id/);
-    expect(instructions).toMatch(/captured result_commit diff, which includes added files and binary changes[^\n]*force_cleanup:true only after confirming/);
+    expect(instructions).toMatch(/part:"files"\}\) first and use orch_logs\(\{job_id,part:"diff"\}\) only when the file list is not enough[^\n]*captured result_commit diff, which includes added files and binary changes[^\n]*force_cleanup:true only after confirming/);
     expect(instructions).toMatch(/depends_on[^\n]*scope[^\n]*acceptance[^\n]*output contracts[^\n]*cwd_from/);
     expect(instructions).toMatch(/workflow templates[^\n]*blind Best-of-N[^\n]*spec compliance, then code quality/);
     expect(instructions).toMatch(/orch_run\(\{plan_id,launch:"ready"\}\)[^\n]*orch_cancel\(\{plan_id\}\)[^\n]*pause auto-advance/);
     expect(instructions).toMatch(/plan_progress[^\n]*next_actions[^\n]*structured verdicts[^\n]*judge_label_map[^\n]*stall_signal/);
     expect(instructions).toMatch(/check -> stage -> verify -> apply or discard[^\n]*orch_integrate[^\n]*Verify[^\n]*Apply leaves uncommitted changes/);
     expect(instructions).toMatch(/never N subtasks dealt 1-per-model with overrides[^\n]*workflow\.deliverables[^\n]*"per_deliverable"[^\n]*"unified"[^\n]*research_review[^\n]*visual_review[^\n]*explorer_roles[^\n]*peer_route_skew[^\n]*peer_single_pass/);
+    expect(instructions).toMatch(/worktree\.changed_files_count[^\n]*worktree\.diff_shortstat[^\n]*absent = unknown[^\n]*rename counts twice[^\n]*once in the shortstat when Git detects renames[^\n]*diff\.renames=false/);
+    expect(instructions).toMatch(/start with orch_logs\(\{job_id,part:"files"\}\) and stop if the file list resolves the trigger; read bounded part:"diff" pages or escalate to independent review only if the file list leaves the trigger unresolved \(triggers:[^\n]*scope_violations[^\n]*patch_report\.files_changed[^\n]*routine reviewed writes need no duplicate host diff read[^\n]*auto_advance off[^\n]*launch:"ready"/);
+    expect(instructions).toMatch(/Intent check: before launch verify that acceptance covers the user's request[^\n]*before landing or completing, confirm that the required approvals cover both the original user request[^\n]*not merely a mis-translated acceptance[^\n]*and the current artifact[^\n]*shared writes treat git diff --stat as a size hint only[^\n]*staged and untracked[^\n]*git status --short --untracked-files=all[^\n]*git diff --stat[^\n]*git diff --cached --stat[^\n]*before the run[^\n]*without a baseline do not attribute checkout changes to the worker/);
     const mcpLines = (instructions ?? "").split("\n").filter((line) => /^MCP:/.test(line));
     expect(mcpLines).toHaveLength(1);
     expect(mcpLines[0]).not.toMatch(/unconditionally/);
