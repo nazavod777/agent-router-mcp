@@ -9,6 +9,42 @@ export type IsolationMode = "shared" | "worktree";
 export type ModelTier = "deep" | "standard" | "light" | "specialist";
 export type CostTier = "low" | "medium" | "high" | "premium";
 export type SecurityGuarantee = "os_sandbox" | "tool_allowlist" | "unsandboxed";
+/** What a run can read: only its working directory, anything the host user can read, or not known / not offered at all. */
+export type ReadScope = "cwd_only" | "host_readable" | "unknown" | "unsupported";
+/** What shell access a run has, and under which containment. */
+export type ShellAccess = "none" | "readonly_sandboxed" | "workspace_sandboxed" | "unsandboxed" | "unknown";
+/** Truthful per-driver and per-mode access envelope; `verified: "flags"` means the built argv enforces it, `"unverified"` means it is declared only. */
+export type ExecutionEnvelope = {
+  read_scope: ReadScope;
+  shell: ShellAccess;
+  host_secrets_readable?: boolean;
+  verified: "flags" | "unverified";
+};
+/** Whether the CLI loads its own instruction files (AGENTS.md, CLAUDE.md, ...): kept, switched off by flags, or not known. */
+export type EcosystemInstructionsSupport = "native" | "stripped" | "unknown";
+/** Whether the CLI's own skills load: kept, switched off by flags, off only because readonly drops them, or not known. */
+export type EcosystemSkillsSupport = "native" | "stripped" | "readonly_disabled" | "unknown";
+/** How native subagents are bounded: depth clamped by flags, disabled in this mode, never available, or not verified. */
+export type EcosystemNativeSubagentsSupport = "enforced_clamp" | "disabled_in_mode" | "always_off" | "unverified";
+/** What MCP isolation the built argv enforces: all servers off, a selective allowlist, or nothing verified. */
+export type EcosystemMcpIsolationSupport = "enforced" | "selective_allowlist" | "unverified";
+
+/** Truthful per-driver and per-mode statement of which parts of a CLI's own ecosystem a worker run keeps or loses. */
+export interface EcosystemEnvelope {
+  instructions: EcosystemInstructionsSupport;
+  skills: EcosystemSkillsSupport;
+  native_subagents: EcosystemNativeSubagentsSupport;
+  mcp_isolation: EcosystemMcpIsolationSupport;
+}
+/** Access a subtask needs from its harness; checked against the envelope before any worker is spawned. */
+export type SubtaskRequirements = {
+  read_scope?: "cwd_only" | "host_readable";
+  external_read_paths?: string[];
+  shell?: "none" | "readonly";
+};
+export type AccessDenialKind = "outside_cwd" | "tool_not_allowed" | "permission_denied";
+/** One group of denied tool calls; `sample_target` is a redacted, truncated path or pattern, never a command body. */
+export type AccessDenial = { kind: AccessDenialKind; tool: string; count: number; sample_target?: string };
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "timed_out" | "cancelled";
 export type FieldProvenance = "default" | "overridden" | "custom";
 
@@ -27,6 +63,7 @@ export type ErrorCode =
   | "DELEGATION_UNAVAILABLE"
   | "SANDBOX_POLICY_VIOLATION"
   | "SANDBOX_UNAVAILABLE"
+  | "CAPABILITY_MISMATCH"
   | "PROMPT_TOO_LARGE"
   | "PLAN_REQUIRED"
   | "PLAN_NOT_FOUND"
@@ -206,6 +243,10 @@ export interface JobResult {
   contract_repair?: { tool: "orch_run"; args: Record<string, unknown> };
   /** Changed paths that fall outside the job's declared `scope`. */
   scope_violations?: string[];
+  /** Redacted, bounded groups of tool calls the harness denied (outside cwd, tool not allowed, other). */
+  access_denials?: AccessDenial[];
+  /** Concise next-step advice built from `access_denials`. */
+  remediation?: string;
 }
 
 /** Live timeout state of a job; `effective_sec` grows when activity-based extensions are granted. */
@@ -278,6 +319,8 @@ export interface JobRecord {
   contract_kind?: ContractKind;
   /** Paths or path prefixes the job is allowed to change. */
   scope?: string[];
+  /** Access the subtask required from its harness (validated against the execution envelope). */
+  requires?: SubtaskRequirements;
 }
 
 export type NativeSubagentsState = "enabled" | "disabled_by_config" | "disabled_by_invocation" | "disabled_by_policy" | "unknown";
@@ -310,6 +353,10 @@ export interface HarnessHealth {
   version?: string;
   auth_status: "ready" | "unauthenticated" | "unknown";
   security_guarantees: Record<RunMode, SecurityGuarantee>;
+  /** Access envelope per run mode (what the harness can read and run); see `ExecutionEnvelope`. */
+  execution_envelopes?: Record<RunMode, ExecutionEnvelope>;
+  /** Which parts of the CLI's own ecosystem (instructions, skills, native subagents, MCP) a run keeps, per mode. */
+  ecosystem_envelopes?: Record<RunMode, EcosystemEnvelope>;
   contract?: DriverContract;
   version_supported?: boolean;
   mcp_isolation?: McpIsolation;

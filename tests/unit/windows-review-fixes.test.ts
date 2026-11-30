@@ -11,6 +11,9 @@ import { inspectClaudeReadonlyForwardedEnv } from "../../src/adapters/claude-set
 import { ClaudeAdapter } from "../../src/adapters/claude.js";
 import { isForbiddenSandboxConfigOverride } from "../../src/adapters/codex.js";
 import { DshAdapter, readConfiguredMcpPluginIds } from "../../src/adapters/dsh.js";
+
+/** The profile's bundle layers as DSH composes them: none with an MCP plugin, so only the user layers are under test. */
+const NO_BUNDLE_LAYERS = { dumpDefaultConfig: async () => "[]" };
 import { OpenCodeAdapter, readConfiguredMcpServers } from "../../src/adapters/opencode.js";
 import { windowsCommandLineLength } from "../../src/adapters/parsers.js";
 import {
@@ -142,8 +145,8 @@ describe("OpenCode project configuration and strict JSONC", () => {
     const text = invocation.envOverrides!.OPENCODE_CONFIG_CONTENT;
     expect(text).not.toContain(SYNTHETIC_SECRET);
     const config = JSON.parse(text) as { mcp: { legacy: unknown; servers: { modern: unknown } } };
-    expect(config.mcp.legacy).toEqual({ enabled: false });
-    expect(config.mcp.servers.modern).toEqual({ enabled: false, disabled: true });
+    expect(config.mcp.legacy).toEqual({ type: "local", command: ["orch-disabled-mcp-server"], enabled: false });
+    expect(config.mcp.servers.modern).toEqual({ type: "local", command: ["orch-disabled-mcp-server"], enabled: false, disabled: true });
   });
 
   it("appends #variant only for an explicit, non-none effort that is not the single default, and never stacks it", async () => {
@@ -174,30 +177,30 @@ describe("DSH MCP plugin discovery", () => {
 
   it("recognizes an MCP plugin by its specifier even when its id does not start with mcp-", async () => {
     putFile(join(dshHome, "profiles", "headless.yml"), "- id: github\n  name: '@deepseek-ai/dsh-mcp-client'\n- id: other\n  use: some-dsh-mcp-bridge\n- id: plain\n  name: tool-subagent\n");
-    expect((await readConfiguredMcpPluginIds(env())).sort()).toEqual(["github", "other"]);
+    expect((await readConfiguredMcpPluginIds(env(), undefined, NO_BUNDLE_LAYERS)).sort()).toEqual(["github", "other"]);
   });
 
   it.each(["name", "plugin", "use", "package", "module"])("checks the %s field", async (field) => {
     putFile(join(dshHome, "profiles", "headless.yaml"), `- id: viaField\n  ${field}: "@deepseek-ai/dsh-mcp-client"\n`);
-    expect(await readConfiguredMcpPluginIds(env())).toEqual(["viaField"]);
+    expect(await readConfiguredMcpPluginIds(env(), undefined, NO_BUNDLE_LAYERS)).toEqual(["viaField"]);
   });
 
   it("fails closed on an MCP entry that has no usable id", async () => {
     putFile(join(dshHome, "profiles", "headless.yml"), "- name: '@deepseek-ai/dsh-mcp-client'\n");
-    expect(await rejection(readConfiguredMcpPluginIds(env()))).toMatchObject({ code: "SANDBOX_POLICY_VIOLATION", retryable: false });
+    expect(await rejection(readConfiguredMcpPluginIds(env(), undefined, NO_BUNDLE_LAYERS))).toMatchObject({ code: "SANDBOX_POLICY_VIOLATION", retryable: false });
   });
 
   it("scans profiles/<profile>.yml, .yaml and cordis.patch.yml together", async () => {
     putFile(join(dshHome, "profiles", "headless.yml"), "- id: mcp-a\n");
     putFile(join(dshHome, "profiles", "headless.yaml"), "- id: mcp-b\n");
     putFile(join(dshHome, "cordis.patch.yml"), "- id: mcp-c\n");
-    expect((await readConfiguredMcpPluginIds(env())).sort()).toEqual(["mcp-a", "mcp-b", "mcp-c"]);
+    expect((await readConfiguredMcpPluginIds(env(), undefined, NO_BUNDLE_LAYERS)).sort()).toEqual(["mcp-a", "mcp-b", "mcp-c"]);
   });
 
   it("reads the profile named by the harness, not only headless", async () => {
     putFile(join(dshHome, "profiles", "custom.yml"), "- id: mcp-custom\n");
     putFile(join(dshHome, "profiles", "headless.yml"), "- id: mcp-headless\n");
-    expect(await readConfiguredMcpPluginIds(env(), "custom")).toEqual(["mcp-custom"]);
+    expect(await readConfiguredMcpPluginIds(env(), "custom", NO_BUNDLE_LAYERS)).toEqual(["mcp-custom"]);
     const input = adapterInput("dsh", { env: env() });
     input.harness = { ...input.harness, profile: "custom" } as BuildInvocationInput["harness"];
     const invocation = await new DshAdapter().buildInvocation(input);
@@ -207,13 +210,13 @@ describe("DSH MCP plugin discovery", () => {
   });
 
   it.each(["../escape", "a/b", "a\\b", "", "bad name", ".."])("fails closed on the unsafe profile name %j", async (profile) => {
-    expect(await rejection(readConfiguredMcpPluginIds(env(), profile))).toMatchObject({ code: "SANDBOX_POLICY_VIOLATION", retryable: false });
+    expect(await rejection(readConfiguredMcpPluginIds(env(), profile, NO_BUNDLE_LAYERS))).toMatchObject({ code: "SANDBOX_POLICY_VIOLATION", retryable: false });
   });
 
   it("understands top-level {patches} and {patch} objects as well as arrays", async () => {
     putFile(join(dshHome, "profiles", "headless.yml"), "patches:\n  - id: mcp-one\n  - id: group\n    insert:\n      - id: mcp-two\n");
     putFile(join(dshHome, "cordis.patch.yml"), "patch:\n  - id: mcp-three\n");
-    expect((await readConfiguredMcpPluginIds(env())).sort()).toEqual(["mcp-one", "mcp-three", "mcp-two"]);
+    expect((await readConfiguredMcpPluginIds(env(), undefined, NO_BUNDLE_LAYERS)).sort()).toEqual(["mcp-one", "mcp-three", "mcp-two"]);
   });
 
   it("disables every discovered id in the generated patch", async () => {
@@ -759,7 +762,7 @@ describe("final polish regressions", () => {
   it("scans profiles/<profile>/cordis.patch.yml and plugins nested under a group's config", async () => {
     putFile(join(workDir, "dsh-final", "profiles", "headless", "cordis.patch.yml"), "- id: mcp-profile-dir\n");
     putFile(join(workDir, "dsh-final", "profiles", "headless.yml"), "- id: group\n  config:\n    - id: mcp-nested\n- plugins:\n    - id: mcp-in-array\n");
-    expect((await readConfiguredMcpPluginIds(dshEnv())).sort()).toEqual(["mcp-in-array", "mcp-nested", "mcp-profile-dir"]);
+    expect((await readConfiguredMcpPluginIds(dshEnv(), undefined, NO_BUNDLE_LAYERS)).sort()).toEqual(["mcp-in-array", "mcp-nested", "mcp-profile-dir"]);
   });
 
   it("does not let valid-looking directories without a config hide real T3 profiles behind the profile cap", async () => {

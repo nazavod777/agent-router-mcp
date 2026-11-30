@@ -1,7 +1,7 @@
 import type { HarnessConfig } from "../config/schema.js";
 import { DRIVER_METADATA } from "../drivers.js";
 import { redactSecrets } from "../logging.js";
-import type { DriverKind, HarnessHealth, RunMode, SecurityGuarantee } from "../types.js";
+import type { DriverKind, EcosystemEnvelope, ExecutionEnvelope, HarnessHealth, RunMode, SecurityGuarantee } from "../types.js";
 import { AntigravityAdapter } from "./antigravity.js";
 import { ClaudeAdapter } from "./claude.js";
 import { CodexAdapter } from "./codex.js";
@@ -10,7 +10,9 @@ import { CopilotAdapter, DroidAdapter, KimiAdapter, VibeAdapter } from "./ecosys
 import { GeminiAdapter, QwenAdapter } from "./gemini.js";
 import { OpenCodeAdapter } from "./opencode.js";
 import { PiAdapter } from "./pi.js";
-import { healthNow } from "./probe-utils.js";
+import {
+  cloneEcosystemEnvelopes, cloneEnvelopes, healthNow, resolveHarnessEcosystemEnvelopes, resolveHarnessEnvelopes, UNVERIFIED_ECOSYSTEM_ENVELOPE,
+} from "./probe-utils.js";
 import { CursorAdapter, FxAdapter, GrokAdapter, KiroAdapter, MuseAdapter } from "./vendor-clis.js";
 import type { AdapterRegistryLike, CliAdapter } from "./types.js";
 
@@ -49,6 +51,43 @@ export function createBuiltinAdapters(): CliAdapter[] {
 export const DRIVER_SECURITY_GUARANTEES: Record<DriverKind, Record<RunMode, SecurityGuarantee>> = Object.fromEntries(
   createBuiltinAdapters().map((adapter) => [adapter.driver, { ...adapter.securityGuarantees }]),
 ) as Record<DriverKind, Record<RunMode, SecurityGuarantee>>;
+
+/** Static access envelopes per built-in driver and run mode (what a run can read and execute; no probing needed). */
+export const DRIVER_EXECUTION_ENVELOPES: Record<DriverKind, Record<RunMode, ExecutionEnvelope>> = Object.fromEntries(
+  createBuiltinAdapters().map((adapter) => [adapter.driver, cloneEnvelopes(adapter.executionEnvelopes)]),
+) as Record<DriverKind, Record<RunMode, ExecutionEnvelope>>;
+
+/** Static ecosystem envelopes per built-in driver and run mode (instructions, skills, native subagents, MCP isolation). */
+export const DRIVER_ECOSYSTEM_ENVELOPES: Record<DriverKind, Record<RunMode, EcosystemEnvelope>> = Object.fromEntries(
+  createBuiltinAdapters().map((adapter) => [adapter.driver, cloneEcosystemEnvelopes(adapter.ecosystemEnvelopes)]),
+) as Record<DriverKind, Record<RunMode, EcosystemEnvelope>>;
+
+/**
+ * An adapter's declared ecosystem envelopes. A replacement adapter that declares none is unverified in both modes: it never
+ * inherits the stock driver's claims (for example `selective_allowlist`), since its own code may not enforce them.
+ */
+export function ecosystemEnvelopesOf(adapter: Pick<CliAdapter, "driver"> & { ecosystemEnvelopes?: CliAdapter["ecosystemEnvelopes"] }): Record<RunMode, EcosystemEnvelope> {
+  if (adapter.ecosystemEnvelopes === undefined) {
+    return { readonly: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE }, write: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE } };
+  }
+  return cloneEcosystemEnvelopes(adapter.ecosystemEnvelopes);
+}
+
+/** The ecosystem envelopes that hold for one configured harness (a wrapper binary or undeclared adapter is never verified). */
+export function harnessEcosystemEnvelopes(
+  adapter: Pick<CliAdapter, "driver"> & { ecosystemEnvelopes?: CliAdapter["ecosystemEnvelopes"] },
+  harness: Pick<HarnessConfig, "driver" | "binary" | "custom"> & Partial<Pick<HarnessConfig, "extra_args">>,
+): Record<RunMode, EcosystemEnvelope> {
+  if (adapter.ecosystemEnvelopes === undefined) {
+    return { readonly: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE }, write: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE } };
+  }
+  return resolveHarnessEcosystemEnvelopes({ ecosystemEnvelopes: cloneEcosystemEnvelopes(adapter.ecosystemEnvelopes) }, harness);
+}
+
+/** An adapter's declared envelopes, falling back to the built-in table for adapters that predate the field. */
+function envelopesOf(adapter: CliAdapter): Record<RunMode, ExecutionEnvelope> {
+  return cloneEnvelopes(adapter.executionEnvelopes ?? DRIVER_EXECUTION_ENVELOPES[adapter.driver]);
+}
 
 export interface AdapterRegistryOptions {
   /** Adapters that replace the built-ins for their driver (tests, custom drivers). */
@@ -106,10 +145,13 @@ export class AdapterRegistry implements AdapterRegistryLike {
     if (!pending) {
       if (this.probeWaiters.length >= MAX_QUEUED_PROBES) {
         const adapter = this.get(harness.driver);
-        return healthNow({ harnessId, harness, driver: adapter.driver, securityGuarantees: adapter.securityGuarantees }, {
+        return this.withEnabled(healthNow({
+          harnessId, harness, driver: adapter.driver, securityGuarantees: adapter.securityGuarantees,
+          executionEnvelopes: envelopesOf(adapter),
+        }, {
           note: "Probe queue is full; retry after pending probes finish.",
           probe_inconclusive: true,
-        });
+        }), harness);
       }
       const generation = this.generation;
       const started: Promise<HarnessHealth> = this.runProbe(harnessId, harness, options.timeoutMs).then((health) => {
@@ -155,7 +197,7 @@ export class AdapterRegistry implements AdapterRegistryLike {
   private cacheKey(harnessId: string, harness: HarnessConfig): string {
     return JSON.stringify([
       harnessId, harness.driver, harness.binary, harness.default_upstream_provider ?? null,
-      harness.profile ?? null, harness.extra_args ?? null,
+      harness.profile ?? null, harness.extra_args ?? null, harness.custom ?? null,
     ]);
   }
 
@@ -164,7 +206,9 @@ export class AdapterRegistry implements AdapterRegistryLike {
     if (this.activeProbes < MAX_ACTIVE_PROBES) this.activeProbes++;
     else await new Promise<void>((resolve) => this.probeWaiters.push(resolve));
     try {
-      return await adapter.probe(harnessId, harness, { timeoutMs: timeoutMs ?? DRIVER_METADATA[harness.driver].probeTimeoutMs });
+      const health = await adapter.probe(harnessId, harness, { timeoutMs: timeoutMs ?? DRIVER_METADATA[harness.driver].probeTimeoutMs });
+      // Probes of injected adapters may omit the envelopes; the registry always reports the adapter's declaration.
+      return health.execution_envelopes ? health : { ...health, execution_envelopes: envelopesOf(adapter) };
     } catch (error) {
       return {
         harness: harnessId,
@@ -173,6 +217,7 @@ export class AdapterRegistry implements AdapterRegistryLike {
         installed: false,
         auth_status: "unknown",
         security_guarantees: { ...adapter.securityGuarantees },
+        execution_envelopes: envelopesOf(adapter),
         checked_at: new Date(this.now()).toISOString(),
         note: redactSecrets(`Probe failed: ${error instanceof Error ? error.message : String(error)}`),
         probe_inconclusive: true,
@@ -187,6 +232,15 @@ export class AdapterRegistry implements AdapterRegistryLike {
 
   /** Returns a copy whose `enabled` reflects the current config, not the config at probe time. */
   private withEnabled(health: HarnessHealth, harness: HarnessConfig): HarnessHealth {
-    return { ...health, enabled: harness.enabled, security_guarantees: { ...health.security_guarantees } };
+    const adapter = this.adapters.get(harness.driver);
+    return {
+      ...health,
+      enabled: harness.enabled,
+      security_guarantees: { ...health.security_guarantees },
+      // Always the adapter's own declaration resolved for this harness: a probe result never widens it.
+      ...(adapter ? { ecosystem_envelopes: harnessEcosystemEnvelopes(adapter, harness) } : {}),
+      // Published envelopes are the ones that hold for this configured harness: a wrapper binary is never stock-verified.
+      ...(health.execution_envelopes ? { execution_envelopes: resolveHarnessEnvelopes(health.execution_envelopes, harness.driver, harness) } : {}),
+    };
   }
 }

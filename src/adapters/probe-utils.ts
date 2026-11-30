@@ -3,14 +3,17 @@ import { randomUUID } from "node:crypto";
 import { accessSync, constants, statSync } from "node:fs";
 import { chmod, open, writeFile } from "node:fs/promises";
 import { dirname, join, posix, resolve, win32 } from "node:path";
+import { parse as parseToml } from "smol-toml";
 import { readNpmShimTarget } from "../cli/npm-shim.js";
 import { getUserConfigPath } from "../config/paths.js";
-import { DRIVER_METADATA } from "../drivers.js";
+import { DRIVER_METADATA, isStockBinary } from "../drivers.js";
 import type { HarnessConfig } from "../config/schema.js";
 import { logger, redactSecrets } from "../logging.js";
 import type {
   DriverKind,
+  EcosystemEnvelope,
   ErrorCode,
+  ExecutionEnvelope,
   FailureScope,
   HarnessHealth,
   RunMode,
@@ -234,6 +237,17 @@ export interface ProbeOutput {
   timedOut: boolean;
 }
 
+/** Where and how a probe runs; every field is optional (the defaults suit a short `--version` style check). */
+export interface ExecProbeOptions {
+  /** The child's environment instead of this process's own. */
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  /** Cap on each of stdout and stderr; more output fails the probe. */
+  outputLimitBytes?: number;
+  /** Return the output unredacted (an overflowed stream as ""): only for output parsed in memory, never reported. */
+  raw?: boolean;
+}
+
 /** Keeps at most `limitBytes` of a stream and remembers whether more arrived. */
 class CappedOutput {
   private readonly chunks: Buffer[] = [];
@@ -273,10 +287,17 @@ function redactAndCap(text: string, limitBytes: number, clipped: boolean): strin
  * process already exited is not searched for leftover descendants (no process-table query); a running one is ended with
  * `taskkill /T /F`. A Windows npm `.cmd` shim is started as `node <script>`.
  */
-export function execProbe(command: string, args: string[], timeoutMs = DEFAULT_PROBE_TIMEOUT_MS): Promise<ProbeOutput> {
+export function execProbe(
+  command: string, args: string[], timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, options: ExecProbeOptions = {},
+): Promise<ProbeOutput> {
+  const limitBytes = options.outputLimitBytes ?? PROBE_OUTPUT_LIMIT_BYTES;
+  // Raw output is for in-memory parsing only (never logged or reported); it is not redacted, so it stays parseable.
+  const render = (output: CappedOutput) => (options.raw
+    ? (output.overflowed ? "" : output.text())
+    : redactAndCap(output.text(), limitBytes, output.overflowed));
   return new Promise((resolvePromise) => {
-    const stdout = new CappedOutput(PROBE_OUTPUT_LIMIT_BYTES);
-    const stderr = new CappedOutput(PROBE_OUTPUT_LIMIT_BYTES);
+    const stdout = new CappedOutput(limitBytes);
+    const stderr = new CappedOutput(limitBytes);
     let settled = false;
     let timedOut = false;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -291,8 +312,8 @@ export function execProbe(command: string, args: string[], timeoutMs = DEFAULT_P
       const { stderrFallback, ...result } = output;
       resolvePromise({
         ...result,
-        stdout: redactAndCap(stdout.text(), PROBE_OUTPUT_LIMIT_BYTES, stdout.overflowed),
-        stderr: redactAndCap(stderr.text() || stderrFallback || "", PROBE_OUTPUT_LIMIT_BYTES, stderr.overflowed),
+        stdout: render(stdout),
+        stderr: stderr.text() ? render(stderr) : redactAndCap(stderrFallback || "", limitBytes, false),
       });
     };
     try {
@@ -304,7 +325,8 @@ export function execProbe(command: string, args: string[], timeoutMs = DEFAULT_P
         detached: process.platform !== "win32",
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, NO_COLOR: "1", CI: process.env.CI ?? "1", ORCH_JOB_ID: probeId },
+        ...(options.cwd ? { cwd: options.cwd } : {}),
+        env: { ...(options.env ?? process.env), NO_COLOR: "1", CI: (options.env ?? process.env).CI ?? "1", ORCH_JOB_ID: probeId },
       });
       /** Ends the probe's tree; the output pipes are closed afterwards so `close` cannot be held by a stray grandchild. */
       const terminateTree = (onDone: () => void) => {
@@ -385,7 +407,203 @@ export interface HealthBase {
   harness: HarnessConfig;
   driver: DriverKind;
   securityGuarantees: Record<RunMode, SecurityGuarantee>;
+  /** The adapter's declared access envelopes; reported on the health entry when present. */
+  executionEnvelopes?: Record<RunMode, ExecutionEnvelope>;
 }
+
+/** Copies an envelope map so callers can never mutate an adapter's declaration through a health entry. */
+export function cloneEnvelopes(envelopes: Record<RunMode, ExecutionEnvelope>): Record<RunMode, ExecutionEnvelope> {
+  return { readonly: { ...envelopes.readonly }, write: { ...envelopes.write } };
+}
+
+/**
+ * True when the harness runs a user-made wrapper instead of the driver's own CLI: marked `custom`, or any binary other
+ * than the driver's executable looked up by bare name (a path or a renamed file counts). The same rule discovery and
+ * `doctor` use.
+ */
+export function isWrapperHarness(driver: DriverKind, harness: Pick<HarnessConfig, "binary" | "custom">): boolean {
+  return harness.custom === true || !isStockBinary(driver, harness.binary);
+}
+
+/** Values of `key=value` config overrides in every spelling: `-c v`, `-cv`, `-c=v`, `--config v` and `--config=v`. */
+export function configOverrideValues(args: readonly string[]): string[] {
+  const values: string[] = [];
+  args.forEach((arg, index) => {
+    if (arg === "-c" || arg === "--config") {
+      const next = args[index + 1];
+      if (next !== undefined) values.push(next);
+    } else if (arg.startsWith("--config=")) {
+      values.push(arg.slice("--config=".length));
+    } else if (arg.startsWith("-c") && !arg.startsWith("--")) {
+      values.push(arg.slice(2).replace(/^=/, ""));
+    }
+  });
+  return values;
+}
+
+export const CODEX_FORBIDDEN_SANDBOX_ARGS = new RegExp(`^(?:${[
+  "--sandbox", "--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto", "--ask-for-approval", "--approve-for-me",
+  // Extra writable directories widen the sandbox just as much as a weaker sandbox mode.
+  "--add-dir",
+  // The working root is the job's cwd or worktree; a second `-C`/`--cd` would move the sandbox root out of it.
+  "--cd",
+].join("|")})(?:=|$)|^-[saC]`);
+const CODEX_SANDBOX_CONFIG_KEYS = "sandbox_mode|approval_policy|sandbox_workspace_write|sandbox_permissions|default_permissions|permissions";
+/** `windows.sandbox` picks the Windows sandbox implementation; as a dotted key or inside an inline `windows = { ... }` table. */
+const CODEX_WINDOWS_SANDBOX_KEY = "windows\\.sandbox";
+const CODEX_WINDOWS_SANDBOX_TABLE = "windows[\"']?\\s*=\\s*\\{[^]*sandbox";
+/**
+ * A `-c key=value` override of the sandbox, permission or approval setting: either the key itself (optionally nested under
+ * a table such as `profiles.x`), or an inline table assigned to `profile(s)` that carries one of those keys.
+ */
+const CODEX_FORBIDDEN_SANDBOX_CONFIG_KEY = new RegExp(
+  `^\\s*["']?(?:[\\w-]+\\.)*(?:${CODEX_SANDBOX_CONFIG_KEYS}|${CODEX_WINDOWS_SANDBOX_KEY})["']?\\s*[=.]` +
+  `|^\\s*["']?(?:[\\w-]+\\.)*${CODEX_WINDOWS_SANDBOX_TABLE}` +
+  `|^\\s*["']?profiles?["']?\\s*=\\s*\\{[^]*(?:${CODEX_SANDBOX_CONFIG_KEYS}|windows[^]*sandbox)`);
+const CODEX_SANDBOX_CONFIG_KEY_SET: ReadonlySet<string> = new Set(CODEX_SANDBOX_CONFIG_KEYS.split("|"));
+const CODEX_PROFILE_TABLE_NAMES: ReadonlySet<string> = new Set(["profiles", "profile"]);
+
+/** True when a parsed TOML table sets a sandbox, permission or approval key, or `windows.sandbox`, directly in it. */
+function tableSetsSandboxKey(table: Record<string, unknown>): boolean {
+  if (Object.keys(table).some((key) => CODEX_SANDBOX_CONFIG_KEY_SET.has(key))) return true;
+  const windows = table.windows;
+  return typeof windows === "object" && windows !== null && !Array.isArray(windows) && "sandbox" in windows;
+}
+
+/**
+ * True when a `-c` override (`key=value`, parsed as TOML so dotted, quoted and inline-table spellings all normalize to the
+ * same key path) assigns a sandbox or permission setting at the top level or under any `profiles.<name>` / `profile.<name>`.
+ * A value that is not valid TOML (Codex also accepts a bare word such as `sandbox_mode=danger-full-access`) falls back to
+ * the textual check, which every override passes through first.
+ */
+export function isForbiddenSandboxConfigOverride(value: string): boolean {
+  if (CODEX_FORBIDDEN_SANDBOX_CONFIG_KEY.test(value)) return true;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseToml(value) as Record<string, unknown>;
+  } catch {
+    return false;
+  }
+  if (tableSetsSandboxKey(parsed)) return true;
+  const isTable = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  return Object.entries(parsed).some(([name, table]) => CODEX_PROFILE_TABLE_NAMES.has(name) && isTable(table)
+    && (tableSetsSandboxKey(table) || Object.values(table).some((profile) => isTable(profile) && tableSetsSandboxKey(profile))));
+}
+
+export const DSH_FORBIDDEN_SANDBOX_ARGS = /^(?:--permission-mode|--approval-policy|--patch)(?:=|$)/;
+
+/**
+ * True when `extra_args` on a sandboxed driver (`codex`, `dsh`) carries flags or `-c` overrides that alter its write
+ * sandbox or approval policy: the published `write` envelope can no longer truthfully claim `workspace_sandboxed` /
+ * `verified: "flags"` for that configuration.
+ */
+export function hasWriteSandboxOverride(driver: DriverKind, extraArgs: readonly string[] | undefined): boolean {
+  if (!extraArgs?.length) return false;
+  if (driver === "codex") {
+    return extraArgs.some((arg) => CODEX_FORBIDDEN_SANDBOX_ARGS.test(arg))
+      || configOverrideValues(extraArgs).some(isForbiddenSandboxConfigOverride);
+  }
+  if (driver === "dsh") {
+    return extraArgs.some((arg) => DSH_FORBIDDEN_SANDBOX_ARGS.test(arg));
+  }
+  return false;
+}
+
+/**
+ * The envelope of a wrapper binary: a wrapper may drop or replace the flags the declared envelope relies on, so scope and
+ * shell are `unknown`, the claim is `unverified`, and the stock host-secrets claim no longer holds.
+ */
+export function wrapperReadonlyEnvelope(envelope: ExecutionEnvelope): ExecutionEnvelope {
+  const { host_secrets_readable: _dropped, ...rest } = envelope;
+  return { ...rest, read_scope: "unknown", shell: "unknown", verified: "unverified" };
+}
+
+/**
+ * `envelopes` as they hold for `harness`: a wrapper binary downgrades both modes (we cannot verify its flags), and a
+ * sandboxed driver (`codex`/`dsh`) whose `extra_args` alter sandbox/approval settings downgrades its `write` envelope.
+ */
+export function resolveHarnessEnvelopes(
+  envelopes: Record<RunMode, ExecutionEnvelope>,
+  driver: DriverKind,
+  harness: Pick<HarnessConfig, "binary" | "custom" | "extra_args">,
+): Record<RunMode, ExecutionEnvelope> {
+  const copy = cloneEnvelopes(envelopes);
+  if (isWrapperHarness(driver, harness)) {
+    return {
+      readonly: wrapperReadonlyEnvelope(copy.readonly),
+      write: wrapperReadonlyEnvelope(copy.write),
+    };
+  }
+  if (hasWriteSandboxOverride(driver, harness.extra_args)) {
+    return {
+      ...copy,
+      write: {
+        ...(copy.write.host_secrets_readable ? { host_secrets_readable: true } : {}),
+        read_scope: "unknown",
+        shell: "unknown",
+        verified: "unverified",
+      },
+    };
+  }
+  return copy;
+}
+
+/** The ecosystem envelope of a run whose flags cannot be verified (a wrapper binary, or an adapter that declares none). */
+export const UNVERIFIED_ECOSYSTEM_ENVELOPE: Readonly<EcosystemEnvelope> = Object.freeze({
+  instructions: "unknown", skills: "unknown", native_subagents: "unverified", mcp_isolation: "unverified",
+});
+
+/** Copies an ecosystem envelope map so callers can never mutate an adapter's declaration through a health entry. */
+export function cloneEcosystemEnvelopes(envelopes: Record<RunMode, EcosystemEnvelope>): Record<RunMode, EcosystemEnvelope> {
+  return { readonly: { ...envelopes.readonly }, write: { ...envelopes.write } };
+}
+
+/**
+ * The adapter's ecosystem envelopes as they hold for `harness`: a wrapper binary may drop or replace the flags the
+ * declaration relies on, so both modes become unknown / unverified. An adapter that declares none is unverified too.
+ */
+export function resolveHarnessEcosystemEnvelopes(
+  adapter: { readonly ecosystemEnvelopes?: Record<RunMode, EcosystemEnvelope> },
+  harness: Pick<HarnessConfig, "driver" | "binary" | "custom"> & Partial<Pick<HarnessConfig, "extra_args">>,
+): Record<RunMode, EcosystemEnvelope> {
+  if (adapter.ecosystemEnvelopes === undefined || isWrapperHarness(harness.driver, harness)) {
+    return { readonly: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE }, write: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE } };
+  }
+  const envelopes = cloneEcosystemEnvelopes(adapter.ecosystemEnvelopes);
+  // Pi loads a skill named explicitly with `--skill` even next to `--no-skills`, and extra_args reach both modes, so
+  // skills are no longer provably stripped in either.
+  if (harness.driver === "pi") {
+    if ((harness.extra_args ?? []).some((arg) => PI_EXPLICIT_SKILL.test(arg))) {
+      envelopes.readonly.skills = "unknown";
+      envelopes.write.skills = "unknown";
+    }
+    return envelopes;
+  }
+  // Claude Code: `--disable-slash-commands` ("Disable all skills and commands", verified against 2.1.332) empties the
+  // command list skills reach the model through, so a write run with it in extra_args has its skills stripped.
+  if (harness.driver !== "claude") return envelopes;
+  const extraArgs = harness.extra_args ?? [];
+  const safeMode = extraArgs.some((arg) => CLAUDE_SAFE_MODE.test(arg));
+  if (safeMode || extraArgs.some((arg) => CLAUDE_DISABLE_SLASH_COMMANDS.test(arg))) {
+    envelopes.write.skills = "stripped";
+  }
+  // `--safe-mode` drops instruction files and skills; `--bare` skips CLAUDE.md auto-discovery. extra_args reach both
+  // modes, so instructions are stripped in each (readonly skills already read `readonly_disabled`).
+  if (safeMode || extraArgs.some((arg) => CLAUDE_BARE.test(arg))) {
+    envelopes.readonly.instructions = "stripped";
+    envelopes.write.instructions = "stripped";
+  }
+  return envelopes;
+}
+
+/** Pi's flag that loads one named skill (`--skill <path>` or `--skill=<path>`), honoured despite `--no-skills`. */
+const PI_EXPLICIT_SKILL = /^--skill(?:=|$)/;
+/** Claude Code's flag that switches every skill and slash command off (a boolean flag; `=true` spelling included). */
+const CLAUDE_DISABLE_SLASH_COMMANDS = /^--disable-slash-commands(?:=(?:true|1))?$/i;
+/** Claude Code's safe mode: no instruction files, skills, hooks or plugins (a boolean flag; `=true` spelling included). */
+const CLAUDE_SAFE_MODE = /^--safe-mode(?:=(?:true|1))?$/i;
+/** Claude Code's minimal mode, which skips CLAUDE.md auto-discovery (a boolean flag; `=true` spelling included). */
+const CLAUDE_BARE = /^--bare(?:=(?:true|1))?$/i;
 
 export function healthNow(base: HealthBase, fields: Partial<HarnessHealth>): HarnessHealth {
   const meta = DRIVER_METADATA[base.driver];
@@ -396,6 +614,7 @@ export function healthNow(base: HealthBase, fields: Partial<HarnessHealth>): Har
     installed: false,
     auth_status: "unknown",
     security_guarantees: { ...base.securityGuarantees },
+    ...(base.executionEnvelopes ? { execution_envelopes: resolveHarnessEnvelopes(base.executionEnvelopes, base.driver, base.harness) } : {}),
     contract: meta.contract,
     mcp_isolation: meta.mcpIsolation,
     checked_at: new Date().toISOString(),

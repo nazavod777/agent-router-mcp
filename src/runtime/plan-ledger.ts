@@ -6,9 +6,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { redactSecrets } from "../logging.js";
 import type { ArtifactInputEdge, PlanPreviewItem, PlanPreviewResult } from "../planner/preview.js";
+import { MAX_EXTERNAL_READ_PATHS } from "../planner/capabilities.js";
 import { WORKFLOW_KINDS, type WorkflowKind } from "../planner/workflows.js";
 import { getRoleDefinition } from "../roles/registry.js";
-import type { ContractKind, ContractStatus, IsolationMode, JobRecord, JobStatus, RunMode } from "../types.js";
+import type { ContractKind, ContractStatus, IsolationMode, JobRecord, JobStatus, RunMode, SubtaskRequirements } from "../types.js";
 import { CONTRACT_KINDS, VERDICT_DECISIONS } from "./contracts.js";
 import { JobStore } from "./job-store.js";
 import { truncateUtf8 } from "./output.js";
@@ -64,6 +65,8 @@ export interface PersistedPlanNode {
   is_judge?: boolean;
   judge_candidates?: string[];
   judge_permutation?: number;
+  /** Explicit readonly access the subtask needs (normalized at preview time); absent in plans saved before it existed. */
+  requires?: SubtaskRequirements;
   state: PlanNodeState;
 }
 
@@ -150,6 +153,13 @@ const stateSchema = z.object({
   })).optional(),
 });
 
+/** Strict on values so a damaged `requires` fails the load instead of silently dropping a capability requirement. */
+const requiresSchema = z.object({
+  read_scope: z.enum(["cwd_only", "host_readable"]).optional(),
+  external_read_paths: z.array(z.string().max(4_096)).max(MAX_EXTERNAL_READ_PATHS).optional(),
+  shell: z.enum(["none", "readonly"]).optional(),
+});
+
 const nodeSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -172,6 +182,7 @@ const nodeSchema = z.object({
   is_judge: z.boolean().optional(),
   judge_candidates: stringList.optional(),
   judge_permutation: z.number().optional(),
+  requires: requiresSchema.optional(),
   state: stateSchema,
 });
 
@@ -231,11 +242,11 @@ function assertPlanId(planId: string): void {
 function persistedNode(item: PlanPreviewItem): PersistedPlanNode {
   const {
     id, title, task_type, mode, isolation, harness, model, effort, wave, depends_on, scope, acceptance,
-    output, inputs, cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation,
+    output, inputs, cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation, requires,
   } = item;
   return {
     id, title, task_type, mode, isolation, harness, model, effort, wave, depends_on, scope, acceptance,
-    output, inputs, cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation,
+    output, inputs, cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation, requires,
     state: {},
   };
 }

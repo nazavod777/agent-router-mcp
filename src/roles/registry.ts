@@ -158,6 +158,8 @@ const ROLE_ALIASES: Record<string, string> = {
   devops_terminal: "devops",
   ops_diagnosis: "devops",
   release_validation: "review",
+  coherence: "second_opinion",
+  synthesis: "second_opinion",
 };
 
 export function resolveRoleId(taskType: string): string {

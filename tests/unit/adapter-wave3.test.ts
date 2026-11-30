@@ -124,7 +124,8 @@ describe("write mode refuses sandbox-weakening extra_args unless allow_unsandbox
       // allow_unsandboxed_write false or unset: refused even though MCP is inherited.
       await expect(build(claude, request("claude", "write", { extraArgs: args, allowUnsandboxedWrite: false, inheritMcp: true }))).rejects.toMatchObject(VIOLATION);
       await expect(build(claude, request("claude", "write", { extraArgs: args, inheritMcp: true }))).rejects.toMatchObject(VIOLATION);
-      // Both waived explicitly: the user's own argument passes through.
+      // Both waived explicitly: the user's own argument passes through once its config is read and holds no orchestrator.
+      writeFileSync(join(root, "servers.json"), JSON.stringify({ mcpServers: { docs: { command: "docs-server" } } }));
       const allowed = await build(claude, request("claude", "write", { extraArgs: args, allowUnsandboxedWrite: true, inheritMcp: true }));
       expect(allowed.args).toEqual(expect.arrayContaining(args));
       // Unrelated flags that merely start with the same letters are not touched.
@@ -193,11 +194,41 @@ describe("copilot readonly invocation", () => {
     }
   });
 
-  it("refuses an MCP config that cannot be read as a file, but never looks at it when MCP is inherited in a write run", async () => {
+  it("refuses an MCP config that cannot be read as a file, also when MCP is inherited in a write run (an orchestrator entry could hide in it)", async () => {
     mkdirSync(join(copilotHome, "mcp-config.json"));
     await expect(build(new CopilotAdapter(), request("copilot", "write", { allowUnsandboxedWrite: true }))).rejects.toMatchObject(VIOLATION);
+    await expect(build(new CopilotAdapter(), request("copilot", "write", { allowUnsandboxedWrite: true, inheritMcp: true })))
+      .rejects.toMatchObject({ ...VIOLATION, message: expect.stringContaining("inherit_mcp is true") });
+  });
+
+  it("refuses a write run that inherits MCP when an agent-router server is configured (Copilot cannot keep it from starting)", async () => {
+    writeFileSync(join(copilotHome, "mcp-config.json"), JSON.stringify({
+      mcpServers: { github: { command: "gh" }, "my-orch": { command: "node", args: ["/opt/agent-router-mcp/dist/cli/main.js", "mcp"] } },
+    }));
+    await expect(build(new CopilotAdapter(), request("copilot", "write", { allowUnsandboxedWrite: true, inheritMcp: true })))
+      .rejects.toMatchObject({ ...VIOLATION, message: expect.stringContaining('"my-orch"') });
+    // Without the orchestrator the other servers stay loaded and nothing is denied.
+    writeFileSync(join(copilotHome, "mcp-config.json"), JSON.stringify({ mcpServers: { github: { command: "gh" } } }));
     const inherited = await build(new CopilotAdapter(), request("copilot", "write", { allowUnsandboxedWrite: true, inheritMcp: true }));
+    expect(inherited.args.filter((arg, index) => inherited.args[index - 1] === "--deny-tool")).toEqual([]);
     expect(inherited.args).not.toContain("--disable-builtin-mcps");
+    // MCP off still denies by name and only warns (Copilot has no flag that keeps user servers from starting).
+    const off = await build(new CopilotAdapter(), request("copilot", "write", { allowUnsandboxedWrite: true, inheritMcp: false }));
+    expect(off.args.filter((arg, index) => off.args[index - 1] === "--deny-tool")).toEqual(["github"]);
+    expect(off.warnings.join(" ")).toContain("no flag that disables user-configured MCP servers");
+  });
+
+  it.each([
+    ["readonly", { "agent-router": { command: "npx", args: ["agrmcp"] } }],
+    ["readonly", { "my-orch": { command: "node", args: ["/opt/agent-router-mcp/dist/cli/main.js", "mcp"] } }],
+    ["write", { orchestrator: { command: "agrmcp" } }],
+    ["write", { "my-orch": { command: "node", args: ["/opt/agent-router-mcp/dist/cli/main.js", "mcp"] } }],
+  ] as const)("refuses a %s run with MCP off when the Copilot config defines the orchestrator (%j): denying tools cannot stop it starting", async (mode, orchestrator) => {
+    writeFileSync(join(copilotHome, "mcp-config.json"), JSON.stringify({ mcpServers: { github: { command: "gh" }, ...orchestrator } }));
+    for (const inheritMcp of mode === "readonly" ? [true, false] : [false]) {
+      await expect(build(new CopilotAdapter(), request("copilot", mode, { inheritMcp, allowUnsandboxedWrite: true })))
+        .rejects.toMatchObject({ ...VIOLATION, retryable: false, message: expect.stringContaining(JSON.stringify(Object.keys(orchestrator)[0])) });
+    }
   });
 
   it("does not claim MCP isolation in the driver metadata, since Copilot cannot disable user servers", () => {
@@ -256,7 +287,11 @@ describe("MCP isolation", () => {
       // ONE inline table: Codex splits dotted `-c` keys on every dot and ignores quotes, so per-server keys would break it.
       const overrides = closed.args.filter((arg) => arg.startsWith("mcp_servers"));
       expect(overrides).toEqual(['mcp_servers={github={enabled=false},"my server"={enabled=false}}']);
-      const inherited = await build(new CodexAdapter(), request("codex", "readonly", { inheritMcp: true }));
+      // A readonly run never loads MCP, whatever inherit_mcp says.
+      const readonlyInherited = await build(new CodexAdapter(), request("codex", "readonly", { inheritMcp: true }));
+      expect(readonlyInherited.args.filter((arg) => arg.startsWith("mcp_servers"))).toEqual(overrides);
+      // Only a write run inherits; neither server is the orchestrator, so nothing is switched off.
+      const inherited = await build(new CodexAdapter(), request("codex", "write", { inheritMcp: true }));
       expect(inherited.args.join(" ")).not.toContain("mcp_servers");
     } finally {
       rmSync(join(stubClis.emptyHome, "config.toml"), { force: true });
@@ -292,9 +327,11 @@ describe("MCP isolation", () => {
       await expect(build(new CodexAdapter(), request("codex", "readonly")))
         .rejects.toMatchObject({ ...VIOLATION, retryable: false, message: expect.stringContaining("config.toml") });
       await expect(build(new CodexAdapter(), request("codex", "write"))).rejects.toMatchObject(VIOLATION);
-      // With inherit_mcp = true the file is never consulted, so the same config runs.
-      const inherited = await build(new CodexAdapter(), request("codex", "readonly", { inheritMcp: true }));
-      expect(inherited.args.join(" ")).not.toContain("mcp_servers");
+      // A readonly run switches MCP off even with inherit_mcp = true, so the unreadable file still refuses it.
+      await expect(build(new CodexAdapter(), request("codex", "readonly", { inheritMcp: true }))).rejects.toMatchObject(VIOLATION);
+      // A write run with inherit_mcp = true must still keep an orchestrator alias off, so an unreadable file refuses it too.
+      await expect(build(new CodexAdapter(), request("codex", "write", { inheritMcp: true })))
+        .rejects.toMatchObject({ ...VIOLATION, message: expect.stringContaining("inherit_mcp is true") });
     } finally {
       rmSync(join(stubClis.emptyHome, "config.toml"), { force: true });
     }
@@ -321,10 +358,17 @@ describe("MCP isolation", () => {
       expect(disabled).toEqual(expect.arrayContaining(["mcp-orchestrator", "mcp-resources", "mcp-github", "mcp-nested"]));
       expect(disabled).not.toContain("not-mcp");
 
-      const keep = request("dsh", "readonly", { inheritMcp: true });
+      // A readonly run never loads MCP, whatever inherit_mcp says.
+      const readonlyInherited = request("dsh", "readonly", { inheritMcp: true });
+      await build(new DshAdapter(), readonlyInherited);
+      const readonlyPatch = parseYaml(readFileSync(join(readonlyInherited.jobDir, "dsh-patch.yml"), "utf8")) as Array<{ id: string; disabled?: boolean }>;
+      expect(readonlyPatch.filter((entry) => entry.disabled === true).map((entry) => entry.id).sort()).toEqual([...disabled].sort());
+
+      // A write run inherits the user's plugins; only the orchestrator's own plugin stays off.
+      const keep = request("dsh", "write", { inheritMcp: true });
       await build(new DshAdapter(), keep);
-      const kept = parseYaml(readFileSync(join(keep.jobDir, "dsh-patch.yml"), "utf8")) as Array<{ id: string }>;
-      expect(kept.map((entry) => entry.id)).not.toContain("mcp-orchestrator");
+      const kept = parseYaml(readFileSync(join(keep.jobDir, "dsh-patch.yml"), "utf8")) as Array<{ id: string; disabled?: boolean }>;
+      expect(kept.filter((entry) => entry.disabled === true).map((entry) => entry.id)).toEqual(["mcp-orchestrator"]);
     } finally {
       rmSync(join(stubClis.emptyHome, "cordis.patch.yml"), { force: true });
     }
@@ -337,8 +381,9 @@ describe("MCP isolation", () => {
     try {
       const closed = await build(new OpenCodeAdapter(), request("opencode", "readonly"));
       const config = JSON.parse(closed.envOverrides!.OPENCODE_CONFIG_CONTENT) as { mcp: Record<string, { enabled: boolean; url?: string }> };
-      expect(config.mcp.files).toMatchObject({ enabled: false });
-      expect(config.mcp.inline).toMatchObject({ enabled: false, url: "https://example.test" });
+      expect(config.mcp.files).toMatchObject({ type: "local", enabled: false });
+      // The whole inline entry is replaced by a complete disabled placeholder (OpenCode replaces, never merges, a server).
+      expect(config.mcp.inline).toEqual({ type: "local", command: ["orch-disabled-mcp-server"], enabled: false });
 
       // A readonly run always closes MCP; only a write run may inherit it.
       const inherited = await build(new OpenCodeAdapter(), request("opencode", "write", { inheritMcp: true }));

@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
+Execution envelopes and capability routing, tighten-only worker MCP policy with selective allowlists, worker ecosystem envelopes, multi-deliverable workflows with planner peer diagnostics, and MCP isolation hardening.
+
+### Added
+
+- **Execution Envelopes & Capability Routing**: truthful per-harness readonly execution envelopes (`read_scope`, `shell`), `subtasks[].requires` (`read_scope`, `external_read_paths`, `shell`), plan-local `CAPABILITY_MISMATCH` refusals before spawn (distinct from `DELEGATION_UNAVAILABLE`), and typed `access_denials` + `remediation` reporting.
+- **Tighten-Only Worker MCP Policy & Selective Allowlist**: config-level `defaults.mcp_allowlist` and `harnesses.<id>.mcp_allowlist`, tighten-only per-run `inherit_mcp` / `mcp_allowlist` (widening fails with `SANDBOX_POLICY_VIOLATION`), selective `write`-mode enforcement across `codex`, `claude`, `opencode`, `dsh`, and `gemini` (fail-closed elsewhere and when `allow_unsandboxed_write = false`), and unconditional exclusion of the `agent-router` server by name or alias on enforced drivers.
+- **Worker Ecosystem Envelopes**: truthful per-driver, per-mode `ecosystem_envelopes` (`instructions`, `skills`, `native_subagents`, `mcp_isolation`) surfaced in `orch_catalog` (compact `eco` codes + `detail: "full"`) and `agrmcp doctor` (JSON + text table), with wrapper-binary and flag-level downgrades.
+- **Multi-Deliverable Workflows & Planner Peer Diagnostics**: declarative `workflow.deliverables` (2..6 peer items) with `layout: "per_deliverable" | "unified"`, cross-vendor `coherence` review with fair per-deliverable + terminal-verdict `<upstream_artifacts>` budgeting, new readonly `research_review` template, auto-enabled `visual_review` (`ui_review`) for UI roles, `explorer_roles` for `ultraplan`, per-edge `reviewIndependence`, and exact polynomial Dilworth/Konig + Hopcroft-Karp peer warnings (`peer_route_skew`, `peer_single_pass`).
+- **Expanded Offline Test Suite**: grown to **80 files and 4,108 tests** (+731 tests over `v0.2.0`).
+
+### Fixed
+
+- Closed recursion depth gates on public mutating `orch_integrate` actions (`stage`, `apply`, `discard`) and `orch_cancel` (`RECURSION_BLOCKED`).
+- Hardened readonly and selective MCP isolation across Codex (user, profile, standalone `$CODEX_HOME/<profile>.config.toml`, and trusted project `.codex/config.toml` layers including git worktrees) and DSH (bundle manifests, `--patch` ordering, URL-semantic native `cordis:include` resolution with per-tree ID isolation, group `config` replacement and composed `--dump-default-config` fail-closed handling), plus Claude, OpenCode, Gemini, and Copilot config layers.
+- Rewrote multi-deliverable decomposition rules and synchronized `skills/orchestrate/SKILL.md`, `src/mcp/server.ts`, `docs/AI_AGENT_GUIDE.md`, `AGENTS.md`, and `README.md` / `README.ru.md` / `README.zh.md`.
+
 ## [0.2.0] - 2026-11-29
 
 Persistent Plan DAGs, Worktree Refinery, Best-of-N tournaments, run observability, live progress visibility, and macOS process-tree hardening.
@@ -81,7 +99,8 @@ First open-source release.
 - Settings UI: loopback-only binding, `Host` validation, one-time bootstrap token with a 5-minute TTL, `HttpOnly; SameSite=Strict` cookie, `Sec-Fetch-Site: same-origin`, and an `X-Orch-Token` required on all `/api/*` calls.
 - Zero telemetry: no outbound network requests from the router itself.
 
-[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/nazavod777/agent-router-mcp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/nazavod777/agent-router-mcp/releases/tag/v0.1.0

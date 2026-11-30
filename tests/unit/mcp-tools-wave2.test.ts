@@ -289,13 +289,55 @@ describe("orch_run client_request_id replay across plan eviction", () => {
     expect(runner.run).toHaveBeenCalledTimes(1);
   });
 
-  it("hands a changed payload to the runner so it can report the idempotency conflict", async () => {
+  it("hands a changed payload to the runner so it can report the idempotency conflict while it still knows the job", async () => {
     runner.run.mockResolvedValueOnce(stored("job-3"));
+    runner.getJob.mockImplementation((jobId: string) => (jobId === "job-3" ? stored("job-3") : undefined));
     await call("orch_run", { ...RUN, client_request_id: "conflict" });
     runner.run.mockRejectedValueOnce({ code: "IDEMPOTENCY_CONFLICT", message: "different payload", retryable: false });
     const changed = await call<{ error: StructuredError }>("orch_run", { ...RUN, client_request_id: "conflict", prompt: "other" });
     expect(changed).toMatchObject({ isError: true, data: { error: { code: "IDEMPOTENCY_CONFLICT", safe_to_reroute: false } } });
     expect(runner.run).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses a changed payload itself once the runner pruned the job, so no fresh job starts under the reused ID", async () => {
+    runner.run.mockResolvedValueOnce(stored("job-5"));
+    await call("orch_run", { ...RUN, client_request_id: "pruned-conflict", mcp_allowlist: ["docs"] });
+    runner.getJob.mockReturnValue(undefined);
+    // Were the runner asked, it would happily start a new job: its own record of the ID is gone with the job.
+    runner.run.mockResolvedValue(stored("job-6"));
+    for (const changed of [{ mcp_allowlist: ["github"] }, { inherit_mcp: false }, {}, { mcp_allowlist: ["docs"], prompt: "other" }]) {
+      const reply = await call<{ error: StructuredError }>("orch_run", { ...RUN, client_request_id: "pruned-conflict", mcp_allowlist: undefined, ...changed });
+      expect(reply, JSON.stringify(changed)).toMatchObject({ isError: true, data: { error: { code: "IDEMPOTENCY_CONFLICT", safe_to_reroute: false } } });
+    }
+    // The identical retry is still answered from the ledger.
+    const same = await call<JobRecord>("orch_run", { ...RUN, client_request_id: "pruned-conflict", mcp_allowlist: ["docs"] });
+    expect(same.data.job_id).toBe("job-5");
+    expect(runner.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers a pruned job's retry whose mcp_allowlist differs only in order, spacing or duplicates from the snapshot", async () => {
+    runner.run.mockResolvedValueOnce(stored("job-8"));
+    await call("orch_run", { ...RUN, client_request_id: "reordered", mcp_allowlist: ["b", "a"] });
+    runner.getJob.mockReturnValue(undefined);
+    runner.run.mockResolvedValue(stored("job-9"));
+    for (const same of [["a", "b"], [" a", "b ", "a"]]) {
+      const reply = await call<JobRecord>("orch_run", { ...RUN, client_request_id: "reordered", mcp_allowlist: same });
+      expect(reply.data, JSON.stringify(same)).toMatchObject({ job_id: "job-8", status: "completed", job_pruned: true });
+      expect(reply.data, JSON.stringify(same)).not.toHaveProperty("error");
+    }
+    // A really narrower list is still a different call.
+    const changed = await call<{ error: StructuredError }>("orch_run", { ...RUN, client_request_id: "reordered", mcp_allowlist: ["a"] });
+    expect(changed).toMatchObject({ isError: true, data: { error: { code: "IDEMPOTENCY_CONFLICT" } } });
+    expect(runner.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a retry that only changes inherit_mcp or mcp_allowlist even while the runner still knows the job", async () => {
+    runner.run.mockResolvedValueOnce(stored("job-7"));
+    runner.getJob.mockImplementation((jobId: string) => (jobId === "job-7" ? stored("job-7") : undefined));
+    await call("orch_run", { ...RUN, client_request_id: "mcp-changed", inherit_mcp: false });
+    const reply = await call<{ error: StructuredError }>("orch_run", { ...RUN, client_request_id: "mcp-changed" });
+    expect(reply).toMatchObject({ isError: true, data: { error: { code: "IDEMPOTENCY_CONFLICT", message: expect.stringContaining("inherit_mcp or mcp_allowlist") } } });
+    expect(runner.run).toHaveBeenCalledTimes(1);
   });
 
   it("does not remember a call the runner rejected", async () => {

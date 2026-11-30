@@ -5,6 +5,9 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import type { CallToolResult, ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { AdapterRegistryLike } from "../adapters/types.js";
+import { resolveHarnessEnvelopes } from "../adapters/probe-utils.js";
+import { harnessEcosystemEnvelopes } from "../adapters/registry.js";
+import { requirementsMatchSaved, resolveExecutionEnvelope } from "../planner/capabilities.js";
 import { discoverAllCliLimits } from "../config/cli-limits.js";
 import { getRunsDir, getWorktreesDir } from "../config/paths.js";
 import { DRIVER_METADATA } from "../drivers.js";
@@ -16,11 +19,13 @@ import {
   suggestRuntimeAlternatives, TOURNAMENT_DIVERSITIES, type DelegationAvailability,
   type PlanLiveConcurrency, type PlanPreviewResult, type PlanSubtaskInput,
 } from "../planner/preview.js";
-import { WORKFLOW_KINDS, type WorkflowSpec } from "../planner/workflows.js";
+import {
+  DELIVERABLE_ROUTING_KEYS, MAX_DELIVERABLES, MIN_DELIVERABLES, WORKFLOW_KINDS, WORKFLOW_LAYOUTS, type WorkflowDeliverable, type WorkflowSpec,
+} from "../planner/workflows.js";
 import { ROLES, UNKNOWN_VENDOR, getRoleDefinition, inferVendorFamily, keywordsForRole, resolveRoleId } from "../roles/registry.js";
 import { resolveHarnessConcurrency } from "../runtime/concurrency.js";
 import { CONTRACT_KINDS } from "../runtime/contracts.js";
-import { allowedRootsFromEnv, revalidateCwd, validateCwd, type ValidatedCwd } from "../runtime/guard.js";
+import { allowedRootsFromEnv, checkRecursionLimit, revalidateCwd, validateCwd, type ValidatedCwd } from "../runtime/guard.js";
 import type { LogPart } from "../runtime/job-store.js";
 import { truncateUtf8 } from "../runtime/output.js";
 import type { PlanProgressSummary } from "../runtime/plan-ledger.js";
@@ -29,8 +34,10 @@ import {
   defaultFailureScope, type IntegrateResponse, type JobActivity, type OrchestratorRunner, type QueueExplanation,
   type RunJobRequest, type WaitForStatusOptions, type WaitForStatusResult,
 } from "../runtime/runner.js";
-import type { ErrorCode, HarnessConcurrencyInfo, HarnessHealth, JobRecord, RunMode, StructuredError } from "../types.js";
-import { RunIdempotencyLedger, runFingerprint, type IdempotentRun } from "./idempotency.js";
+import type {
+  EcosystemEnvelope, ErrorCode, HarnessConcurrencyInfo, HarnessHealth, JobRecord, RunMode, StructuredError, SubtaskRequirements,
+} from "../types.js";
+import { RunIdempotencyLedger, canonicalMcpRequest, runFingerprint, type IdempotentRun } from "./idempotency.js";
 import {
   invalidInputError, looseEnum, normalizeContextId, optBool, optInt, optNum, optObj, optObjList, optStr, optStrList, pickKnown,
   unknownArgsWarning, type NestedArgs,
@@ -42,7 +49,7 @@ export interface ToolDependencies {
   runner: Pick<OrchestratorRunner<PlanPreviewResult>, "savePlan" | "getPlan" | "getRuntimeDegradations" | "clearRuntimeDegradations" | "run" | "getJob" | "listJobs" |
     "waitForStatus" | "readLogs" | "cancelJob" | "shutdown"> &
     Partial<Pick<OrchestratorRunner<PlanPreviewResult>, "waitForStatusDetailed" | "getJobActivity" | "getConcurrencySnapshot" | "explainQueue" |
-      "savePlanDurable" | "getPersistedPlan" | "getPlanProgress" | "integrate" | "launchReady" | "cancelPlan" | "getJudgeLabelMap">>;
+      "savePlanDurable" | "getPersistedPlan" | "getPlanProgress" | "integrate" | "launchReady" | "cancelPlan" | "getJudgeLabelMap" | "getJobSavedSubtaskRef" | "recursionLimitError">>;
   /** Interval between `notifications/progress` heartbeats while orch_status holds (default 15000). */
   progressIntervalMs?: number;
   /** Hold cap for clients that send no progress token, and the first ramp step for those that do (default 40000). */
@@ -60,6 +67,85 @@ type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 const BRIEF_CATALOG_BYTES = 8_000;
 const PLAN_TTL_MS = 60 * 60 * 1_000;
 const DEFAULT_OUTPUT_BYTES = 24_000;
+/** Top-level note of a full catalog page that had to drop the per-harness ecosystem tables to fit its byte budget. */
+const ECOSYSTEM_OMITTED_HINT =
+  'Per-harness ecosystem_envelopes did not fit this page; pass harness: "<id>" (or run agrmcp doctor --json) to see them.';
+/** Top-level note of a full catalog page whose preset details were cut to their first sentence to fit its byte budget. */
+const PRESETS_COMPACTED_HINT = 'Preset details did not fit this page; pass preset: "<id>" for one preset\'s roles.';
+const DIAGNOSTICS_TRIMMED_HINT = 'Probe diagnostics and model card prose did not fit this page; pass harness: "<id>" or run agrmcp doctor --json for them.';
+/** Optional probe diagnostics a full catalog row sheds before its ecosystem tables (top level and inside `concurrency`). */
+const TRIMMABLE_ROW_DIAGNOSTICS: readonly string[] = ["binary_path", "note", "reason", "warnings", "config_files"];
+/** Free-text fields of a full model card, shed together with the probe diagnostics. */
+const TRIMMABLE_MODEL_PROSE: readonly string[] = ["cost_note", "speed_note", "strengths", "weaknesses", "best_for", "avoid_for"];
+
+function withoutKeys<T extends object>(value: T, keys: readonly string[]): T {
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !keys.includes(key))) as T;
+}
+
+/** Byte caps of a row's free-text `version` and cooldown `runtime_warning` once a catalog page has to shed diagnostics. */
+const TRIMMED_VERSION_BYTES = 64;
+const TRIMMED_RUNTIME_WARNING_BYTES = 160;
+/** The last-resort cooldown note length, kept (rather than the ecosystem tables or `eco` codes dropped) on a crowded page. */
+const LEAN_RUNTIME_WARNING_BYTES = 48;
+/** A brief page that sheds its optional metadata keeps at most this many config warnings, each clipped to the byte cap. */
+const SLIM_CONFIG_WARNINGS = 2;
+const SLIM_CONFIG_WARNING_BYTES = 120;
+/** Top-level note of a brief catalog page that dropped its config paths and hint, and clipped its config warnings, to fit. */
+const METADATA_TRIMMED_HINT = "Config paths and full config warnings did not fit this page; run agrmcp config show --json for them.";
+
+/** Brief page metadata with long values shed: no paths or hint, and config warnings clipped (never emptied when present). */
+function slimConfigWarnings(warnings: readonly string[]): { config_warnings: string[]; config_warnings_total?: number } {
+  const clip = (text: string) => Buffer.byteLength(text) <= SLIM_CONFIG_WARNING_BYTES ? text : `${clipBytes(text, SLIM_CONFIG_WARNING_BYTES - 3)}...`;
+  return {
+    config_warnings: warnings.slice(0, SLIM_CONFIG_WARNINGS).map(clip),
+    ...(warnings.length > SLIM_CONFIG_WARNINGS ? { config_warnings_total: warnings.length } : {}),
+  };
+}
+
+/** `row` with its `runtime_warning` clipped to `maxBytes` (an ellipsis marks the cut) and, given a cap, its `version` too. */
+function clipRowText<T extends object>(row: T, warningBytes: number, versionBytes?: number): T {
+  const { runtime_warning: warning, version } = row as { runtime_warning?: unknown; version?: unknown };
+  const clip = (text: string, maxBytes: number) => Buffer.byteLength(text) <= maxBytes ? text : `${clipBytes(text, maxBytes - 3)}...`;
+  return {
+    ...row,
+    ...(typeof warning === "string" ? { runtime_warning: clip(warning, warningBytes) } : {}),
+    ...(typeof version === "string" && versionBytes !== undefined ? { version: clip(version, versionBytes) } : {}),
+  };
+}
+
+/**
+ * A full catalog row without its optional probe diagnostics, `version` and cooldown note clipped (`lean`: the version
+ * dropped and the note cut to a stub); identity, health, contract and both envelope tables stay.
+ */
+function trimRowDiagnostics(row: object, lean = false): object {
+  const trimmed = withoutKeys(row, lean ? [...TRIMMABLE_ROW_DIAGNOSTICS, "version"] : TRIMMABLE_ROW_DIAGNOSTICS) as { concurrency?: object };
+  const clipped = lean ? clipRowText(trimmed, LEAN_RUNTIME_WARNING_BYTES) : clipRowText(trimmed, TRIMMED_RUNTIME_WARNING_BYTES, TRIMMED_VERSION_BYTES);
+  return clipped.concurrency ? { ...clipped, concurrency: withoutKeys(clipped.concurrency, TRIMMABLE_ROW_DIAGNOSTICS) } : clipped;
+}
+
+/**
+ * Legend of the brief `eco` code: one letter per ecosystem field (instructions, skills, native_subagents, mcp_isolation),
+ * readonly before the slash, write after it.
+ */
+const ECO_LEGEND = "readonly/write; letters = instructions,skills,native_subagents,mcp_isolation: n native, s stripped, " +
+  "r readonly_disabled, c enforced_clamp, d disabled_in_mode, o always_off, e enforced, a selective_allowlist, ? unknown/unverified";
+const ECO_CODES = {
+  instructions: { native: "n", stripped: "s", unknown: "?" },
+  skills: { native: "n", stripped: "s", readonly_disabled: "r", unknown: "?" },
+  native_subagents: { enforced_clamp: "c", disabled_in_mode: "d", always_off: "o", unverified: "?" },
+  mcp_isolation: { enforced: "e", selective_allowlist: "a", unverified: "?" },
+} as const;
+
+/** One mode's ecosystem envelope as four letters (see `ECO_LEGEND`). */
+function ecoLetters(envelope: EcosystemEnvelope): string {
+  return ECO_CODES.instructions[envelope.instructions] + ECO_CODES.skills[envelope.skills]
+    + ECO_CODES.native_subagents[envelope.native_subagents] + ECO_CODES.mcp_isolation[envelope.mcp_isolation];
+}
+
+/** The brief catalog's compact ecosystem code, e.g. `nrde/nnca`: readonly letters, a slash, write letters. */
+export function compactEcosystemCode(envelopes: Record<RunMode, EcosystemEnvelope>): string {
+  return `${ecoLetters(envelopes.readonly)}/${ecoLetters(envelopes.write)}`;
+}
 // Leave room for the SDK's outer JSON-RPC encoding even with an oversized config value.
 const MAX_OUTPUT_BYTES = 1_048_576;
 const MAX_WAIT_MS = 600_000;
@@ -120,7 +206,7 @@ const PREVIEW_EXAMPLE = {
  */
 const REROUTABLE_ADMISSION_ERRORS: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "HARNESS_UNAVAILABLE", "MODEL_UNSUPPORTED", "CLI_NOT_FOUND", "AUTH_REQUIRED", "QUOTA_EXCEEDED", "RATE_LIMITED",
-  "PROVIDER_OVERLOADED", "PROMPT_TOO_LARGE",
+  "PROVIDER_OVERLOADED", "PROMPT_TOO_LARGE", "CAPABILITY_MISMATCH",
 ]);
 
 const CATALOG_SHAPE = {
@@ -148,6 +234,33 @@ const TOURNAMENT_SHAPE = {
   judge_permutations: optInt().describe("One or two blind judges."),
 };
 
+const READ_SCOPE_ALIASES = { workspace: "cwd_only", host: "host_readable", external: "host_readable" } as const;
+const SHELL_ALIASES = {
+  required: "readonly", sandboxed: "readonly", readonly_sandboxed: "readonly", true: "readonly", false: "none",
+} as const;
+/** `shell: true` / `false` arrive as real booleans from some hosts; they mean the same as "readonly" / "none". */
+const booleanShell = (value: unknown): unknown => (value === true ? "readonly" : value === false ? "none" : value);
+const REQUIRES_SHAPE = {
+  read_scope: looseEnum(["cwd_only", "host_readable"], READ_SCOPE_ALIASES),
+  external_read_paths: optStrList().describe("Absolute host paths outside cwd the readonly worker must read; routes to an OS-sandboxed harness such as codex or dsh."),
+  shell: z.preprocess(booleanShell, looseEnum(["none", "readonly"], SHELL_ALIASES)).describe("\"readonly\" routes to a harness with an OS-sandboxed readonly shell (codex, dsh)."),
+};
+const REQUIRES_KEYS = Object.keys(REQUIRES_SHAPE);
+const REQUIRES_FIELD = optObj(z.looseObject(REQUIRES_SHAPE)).describe(
+  "Readonly access the worker needs, validated against each harness's execution envelope: { read_scope?, external_read_paths?, shell? }. Refused on write mode.");
+
+/** The declared keys of a lenient `requires` object, or undefined when it asks for nothing. */
+function toRequires(raw: z.infer<typeof REQUIRES_FIELD>): SubtaskRequirements | undefined {
+  if (raw === undefined) return undefined;
+  const { read_scope, external_read_paths, shell } = raw;
+  const requires: SubtaskRequirements = {
+    ...(read_scope === undefined ? {} : { read_scope }),
+    ...(external_read_paths === undefined || external_read_paths.length === 0 ? {} : { external_read_paths }),
+    ...(shell === undefined ? {} : { shell }),
+  };
+  return Object.keys(requires).length > 0 ? requires : undefined;
+}
+
 const SUBTASK_SHAPE = {
   id: optStr({ blank: "keep" }).describe("Unique subtask ID."),
   title: optStr().describe("Subtask title in English for model-to-model orchestration. Defaults to id."),
@@ -164,13 +277,28 @@ const SUBTASK_SHAPE = {
   inputs: optObjList(z.looseObject(ARTIFACT_INPUT_SHAPE)),
   cwd_from: optStr(),
   prompt: optStr().describe("Stored English prompt for single runs, batch launch, or auto-advance."),
+  requires: REQUIRES_FIELD,
   ...TOURNAMENT_SHAPE,
 };
 
 /** Loose so a misplaced key (for example `model` instead of `override.model`) is reported in `ignored_arguments`, not dropped silently. */
 const SUBTASK_INPUT = z.looseObject(SUBTASK_SHAPE);
 const SUBTASK_KEYS = Object.keys(SUBTASK_SHAPE);
-const SUBTASK_KEY_HINTS = { harness: "override.harness", model: "override.model", effort: "override.effort" } as const;
+/** Misplaced or invented keys that name the `requires` object; reported as hints wherever `requires` is accepted. */
+const REQUIRES_KEY_HINTS = { readonly_requirements: "requires", read_dirs: "requires.external_read_paths" } as const;
+const SUBTASK_KEY_HINTS = {
+  harness: "override.harness", model: "override.model", effort: "override.effort", ...REQUIRES_KEY_HINTS,
+} as const;
+
+const DELIVERABLE_SHAPE = {
+  id: optStr({ blank: "keep" }).describe("Safe ID (letters, digits, _ and -, at most 32); prefixes the deliverable's node IDs."),
+  title: optStr({ blank: "keep" }),
+  prompt: optStr().describe("Deliverable-specific English request, combined with author_prompt."),
+  scope: optStrList(),
+  acceptance: optStrList(),
+};
+const DELIVERABLE_KEYS = Object.keys(DELIVERABLE_SHAPE);
+const LAYOUT_ALIASES = { separate: "per_deliverable", per_item: "per_deliverable", combined: "unified", single: "unified" } as const;
 
 const WORKFLOW_SHAPE = {
   kind: looseEnum(WORKFLOW_KINDS),
@@ -181,8 +309,16 @@ const WORKFLOW_SHAPE = {
   explorers: optInt(),
   author_task_type: optStr(),
   author_prompt: optStr().describe("Stored English prompt for entry subtasks."),
+  requires: REQUIRES_FIELD.describe("Readonly access for the generated advisor/explorer/researcher nodes (design_consult, ultraplan, research_review); never applied to writers or judges."),
+  deliverables: optObjList(z.looseObject(DELIVERABLE_SHAPE)).describe(
+    `${MIN_DELIVERABLES}..${MAX_DELIVERABLES} peer items { id, title, prompt?, scope?, acceptance? } sharing one role routing (no per-item model); not for tournament.`),
+  layout: looseEnum(WORKFLOW_LAYOUTS, LAYOUT_ALIASES).describe('With deliverables: "per_deliverable" (default, namespaced <id>.<stage> pipelines) or "unified" (one pipeline for all).'),
+  coherence: optBool().describe("With deliverables: cross-vendor coherence review of all deliverables after the pipeline(s) (default true for per_deliverable, false for unified)."),
+  visual_review: optBool().describe("two_stage_review / spec_driven: add a readonly ui_review stage (default on for ui, ui_design, frontend authors)."),
+  explorer_roles: optStrList().describe("ultraplan: 2..3 readonly explorer roles replacing research/architecture/codebase_qa."),
 };
 const WORKFLOW_KEYS = Object.keys(WORKFLOW_SHAPE);
+const WORKFLOW_KEY_HINTS = REQUIRES_KEY_HINTS;
 
 const PLAN_PREVIEW_SHAPE = {
   exclude_harnesses: optStrList().describe("Skip these harnesses when selecting models (e.g. after quota/auth failure)."),
@@ -200,6 +336,10 @@ const PLAN_PREVIEW_SHAPE = {
   context_id: optStr({ blank: "keep" })
     .describe("Optional task-scoped context ID shared across plans within one user prompt to allow explicit continue_from_job_id handoffs."),
 };
+
+const RUN_KEY_HINTS = REQUIRES_KEY_HINTS;
+/** Plan-level planner diagnostics that must survive every compact preview step. */
+const PEER_WARNING = /^peer_(?:route_skew|single_pass) — /;
 
 const RUN_SHAPE = {
   harness: optStr(),
@@ -219,13 +359,16 @@ const RUN_SHAPE = {
   scope: optStrList(),
   acceptance: optStrList(),
   cwd_from: optStr(),
+  requires: REQUIRES_FIELD.describe("Readonly runs only. With plan_id and subtask_id the saved plan's requires apply and cannot be changed here."),
   continue_from_job_id: optStr()
     .describe("Opt-in: continue from a completed/failed/timed-out job in the same plan_id or context_id via a portable compact handoff."),
   fresh: optBool().describe("Discard saved progress of an earlier timed-out attempt of the same plan_id and subtask_id and start over."),
   context_id: optStr({ blank: "keep" })
     .describe("Task-scoped context ID linking multi-plan continuations within a single user prompt."),
   client_request_id: optStr({ blank: "keep" }),
-  inherit_mcp: optBool(),
+  inherit_mcp: optBool().describe("Can only tighten the configured policy: false switches MCP off; true needs inherit_mcp enabled in config."),
+  mcp_allowlist: optStrList()
+    .describe("Write runs only: load just these configured MCP servers (a subset of the configured mcp_allowlist); [] loads none."),
   async: optBool(),
   wait_ms: optInt({ min: 0, clampMax: MAX_WAIT_MS }),
   timeout_sec: optNum({ positive: true })
@@ -446,6 +589,8 @@ async function probeHarnesses(
         installed: false,
         auth_status: "unknown",
         security_guarantees: registry.get(harness.driver).securityGuarantees,
+        execution_envelopes: resolveHarnessEnvelopes(registry.get(harness.driver).executionEnvelopes, harness.driver, harness),
+        ecosystem_envelopes: harnessEcosystemEnvelopes(registry.get(harness.driver), harness),
         contract: DRIVER_METADATA[harness.driver].contract,
         checked_at: new Date().toISOString(),
         note: "Harness is disabled.",
@@ -454,12 +599,63 @@ async function probeHarnesses(
   })));
 }
 
+/**
+ * The ecosystem envelopes of a catalog row, resolved from the adapter's own declaration for the configured harness (a
+ * custom wrapper is reported unknown), never taken from a probe result as is; the probe's copy is a last resort.
+ */
+function rowEcosystemEnvelopes(
+  entry: HarnessHealth, config: ConfigSnapshot, registry: AdapterRegistryLike,
+): Record<RunMode, EcosystemEnvelope> | undefined {
+  const harness = Object.hasOwn(config.harnesses, entry.harness) ? config.harnesses[entry.harness] : undefined;
+  try {
+    return harness ? harnessEcosystemEnvelopes(registry.get(entry.driver), harness) : entry.ecosystem_envelopes;
+  } catch {
+    return entry.ecosystem_envelopes;
+  }
+}
+
 function isReady(health: HarnessHealth | undefined): boolean {
   return Boolean(health?.enabled && health.installed && health.auth_status !== "unauthenticated");
 }
 
 /** Full health for usable harnesses; a short stub for disabled or missing ones keeps the catalog within budget. */
 type CompactHarnessHealth = Pick<HarnessHealth, "harness" | "driver" | "enabled" | "installed" | "auth_status" | "contract" | "runtime_warning">;
+
+/** How much a brief catalog row carries; each tier is tried in order until a page with one model card fits. */
+type BriefTier = "standard" | "minimal" | "lean" | "slim" | "bare";
+const BRIEF_TIERS: readonly BriefTier[] = ["standard", "minimal", "lean", "slim", "bare"];
+
+/**
+ * Brief catalog row. The brief view is capped at BRIEF_CATALOG_BYTES for all 17 built-in harnesses at once, so a row keeps
+ * only what routing needs: identity, readiness, the compact ecosystem code (`eco`, see `ECO_LEGEND`) and, for a harness
+ * that can serve a job, what a readonly worker of it can read and run (`readonly_envelope`, resolved for the configured
+ * binary so a custom wrapper never advertises the stock one). Probe diagnostics (`binary_path`, `version`, `checked_at`,
+ * `note`) and the per-mode envelope tables stay in `detail: "full"` and `agrmcp doctor`. The `minimal` tier drops the
+ * static guarantee and isolation facts and clips the cooldown note, the `lean` tier cuts that note to a stub, the `slim`
+ * tier keeps lean rows but sheds the page's optional metadata (config paths, hint, long config warnings), and only the
+ * `bare` tier drops the `eco` code too; they are used only when the richer rows of a very large catalog leave no room for
+ * even one model card.
+ */
+function briefHarness(
+  entry: HarnessHealth, harness: HarnessConfig | undefined, tier: BriefTier = "standard",
+  ecosystem?: Record<RunMode, EcosystemEnvelope>,
+) {
+  const { harness: id, driver, enabled, installed, auth_status, security_guarantees, contract, mcp_isolation, version_supported, runtime_warning } = entry;
+  // Disabled or missing harnesses cannot serve a job, and extra rows for them would not fit the brief byte budget.
+  const envelope = entry.execution_envelopes && enabled && installed
+    ? resolveExecutionEnvelope(driver, "readonly", { health: entry, ...(harness ? { harness } : {}) }) : undefined;
+  return {
+    harness: id, driver, enabled, installed, auth_status,
+    ...(tier === "standard" ? { security_guarantees } : {}),
+    contract,
+    ...(tier === "standard" ? { mcp_isolation } : {}),
+    ...(version_supported === false ? { version_supported } : {}),
+    ...(runtime_warning ? clipRowText({ runtime_warning }, tier === "standard" ? Number.POSITIVE_INFINITY
+      : tier === "minimal" ? TRIMMED_RUNTIME_WARNING_BYTES : LEAN_RUNTIME_WARNING_BYTES) : {}),
+    ...(envelope ? { readonly_envelope: { read_scope: envelope.read_scope, shell: envelope.shell } } : {}),
+    ...(ecosystem && tier !== "bare" ? { eco: compactEcosystemCode(ecosystem) } : {}),
+  };
+}
 
 /** Effective parallel limits per harness, from the CLIs' own configs (read-only) plus the catalog defaults. */
 async function resolveConcurrencyByHarness(
@@ -471,14 +667,37 @@ async function resolveConcurrencyByHarness(
     resolveHarnessConcurrency({ harnessId: id, harness: harnesses[id], defaults: config.defaults, cliLimits })]));
 }
 
+/**
+ * Full catalog rows. A usable harness carries its probed health with the per-mode envelope tables (execution and
+ * ecosystem) resolved for its configured binary (a custom wrapper is reported unknown, never as the stock envelope). A
+ * disabled or missing one is a short stub that still carries its ecosystem table (static per driver); the single harness
+ * the caller asked for by name also keeps its execution table.
+ */
 function catalogHarnesses(
-  health: Record<string, HarnessHealth>, includeUnavailable: boolean,
+  health: Record<string, HarnessHealth>, includeUnavailable: boolean, config: ConfigSnapshot, registry: AdapterRegistryLike,
+  requestedHarness?: string, includeEcosystem = true,
 ): Array<HarnessHealth | CompactHarnessHealth> {
+  type EnvelopeFields = Pick<HarnessHealth, "execution_envelopes" | "ecosystem_envelopes">;
+  const withResolvedEnvelopes = <T extends HarnessHealth | CompactHarnessHealth>(entry: HarnessHealth, fullRow: T): T | (T & EnvelopeFields) => {
+    const harness = Object.hasOwn(config.harnesses, entry.harness) ? config.harnesses[entry.harness] : undefined;
+    const { ecosystem_envelopes: _probed, ...withoutEcosystem } = fullRow as T & EnvelopeFields;
+    const row = withoutEcosystem as T;
+    const ecosystem = rowEcosystemEnvelopes(entry, config, registry);
+    const withEcosystem = ecosystem && includeEcosystem ? { ...row, ecosystem_envelopes: ecosystem } : row;
+    if (!entry.execution_envelopes) return withEcosystem;
+    const resolve = (mode: RunMode) => resolveExecutionEnvelope(entry.driver, mode, { health: entry, ...(harness ? { harness } : {}) });
+    const readonly = resolve("readonly");
+    const write = resolve("write");
+    return readonly && write ? { ...withEcosystem, execution_envelopes: { readonly, write } } : withEcosystem;
+  };
   return Object.values(health).flatMap((entry): Array<HarnessHealth | CompactHarnessHealth> => {
     if (!includeUnavailable && !isReady(entry)) return [];
-    if (entry.enabled && entry.installed) return [entry];
+    if (entry.enabled && entry.installed) return [withResolvedEnvelopes(entry, entry)];
     const { harness, driver, enabled, installed, auth_status, contract, runtime_warning } = entry;
-    return [{ harness, driver, enabled, installed, auth_status, contract, runtime_warning }];
+    const stub: CompactHarnessHealth = { harness, driver, enabled, installed, auth_status, contract, runtime_warning };
+    if (requestedHarness === entry.harness) return [withResolvedEnvelopes(entry, stub)];
+    const ecosystem = includeEcosystem ? rowEcosystemEnvelopes(entry, config, registry) : undefined;
+    return [ecosystem ? { ...stub, ecosystem_envelopes: ecosystem } : stub];
   });
 }
 
@@ -541,7 +760,8 @@ function errorSummary(error?: StructuredError): StructuredError | undefined {
     ...(timeout_kind === undefined ? {} : { timeout_kind }),
     ...(has_partial_progress === undefined ? {} : { has_partial_progress }),
     ...resumeHint(error),
-    details: (error.code === "TIMEOUT" || error.code === "DEPENDENCY_PENDING" || error.code === "TARGET_DIRTY" || error.code === "INTEGRATION_CONFLICT")
+    details: (error.code === "TIMEOUT" || error.code === "DEPENDENCY_PENDING" || error.code === "TARGET_DIRTY" || error.code === "INTEGRATION_CONFLICT" ||
+      error.code === "CAPABILITY_MISMATCH")
       ? error.details
       : invalidInputDetails(error, MAX_INVALID_INPUT_EXAMPLE_CHARS)?.details ?? checkpointDetails(error),
   };
@@ -560,6 +780,39 @@ function errorCore(error?: StructuredError): StructuredError | undefined {
     ...resumeHint(error),
     details: invalidInputDetails(error, TIGHT_INVALID_INPUT_EXAMPLE_CHARS)?.details ?? checkpointDetails(error),
   };
+}
+
+const TIGHT_CAPABILITY_ALTERNATIVES = 3;
+
+/**
+ * Stepwise payloads for a capability refusal, richest first. The typed `CAPABILITY_MISMATCH` must survive any budget: a
+ * large `requires` echo or a long alternatives list is trimmed before the refusal itself is ever replaced by a generic error.
+ */
+function capabilityMismatchPayloads(error: StructuredError, extra: object): object[] {
+  const summary = { ...error, ...errorSummary(error) };
+  const missing = (error.details as { missing?: unknown } | undefined)?.missing;
+  const tightDetails = {
+    ...(Array.isArray(missing) ? { missing: missing.slice(0, 8) } : {}),
+    ...(typeof error.details?.harness === "string" ? { harness: error.details.harness } : {}),
+    ...(typeof error.details?.driver === "string" ? { driver: error.details.driver } : {}),
+  };
+  const { suggested_alternatives: alternatives, details: _details, ...rest } = summary;
+  const tight = {
+    ...rest, details: tightDetails,
+    ...(alternatives?.length ? { suggested_alternatives: alternatives.slice(0, TIGHT_CAPABILITY_ALTERNATIVES) } : {}),
+  };
+  const core = {
+    code: error.code, message: truncateUtf8(redactSecrets(error.message), 200).text, retryable: false,
+    failure_scope: error.failure_scope, safe_to_reroute: error.safe_to_reroute, details: tightDetails,
+  };
+  return [
+    { ...extra, error: summary },
+    { ...extra, error: tight },
+    { error: tight },
+    { error: { ...tight, suggested_alternatives: undefined, message: core.message } },
+    { error: core },
+    { error: { code: error.code, message: "Harness cannot serve the requested access; no worker was started.", retryable: false } },
+  ];
 }
 
 /** Drops the potentially huge per-harness map from a top-level `delegation`, keeping its decisive fields. */
@@ -890,6 +1143,18 @@ function liveConcurrencyFor(
   };
 }
 
+const MAX_STATUS_WARNINGS = 4;
+const MAX_STATUS_WARNING_CHARS = 400;
+/** Warnings that tell a status reader the answer may reflect denied access, not a substantive finding. */
+const ACCESS_WARNING = /^verdict_may_reflect_access_block\b|denied \d+ tool call|confined file tools to the working directory/;
+
+/** Access-block warnings of a job, bounded and redacted, so an async caller sees them without calling `orch_logs`. */
+function accessWarnings(job: JobRecord): { warnings: string[] } | undefined {
+  const found = job.warnings.filter((warning) => ACCESS_WARNING.test(warning)).slice(0, MAX_STATUS_WARNINGS)
+    .map((warning) => truncateUtf8(redactSecrets(warning), MAX_STATUS_WARNING_CHARS).text);
+  return found.length > 0 ? { warnings: found } : undefined;
+}
+
 function jobSummary(job: JobRecord, queue?: QueueExplanation) {
   const { job_id, version, status, harness, model, effort, mode, isolation, label, result, log_path, error,
     plan_id, subtask_id, started_at, finished_at, context_id, continued_from, session_id, timeout,
@@ -906,6 +1171,7 @@ function jobSummary(job: JobRecord, queue?: QueueExplanation) {
     stall_signal, semantic_visibility, verification, contract_kind,
     worktree: worktreeSummary(job.worktree),
     result: statusResult(result, STATUS_SUMMARY_BYTES, STATUS_STRUCTURED_BYTES),
+    ...accessWarnings(job),
     log_path,
     error: errorSummary(error),
   };
@@ -924,7 +1190,7 @@ function taskMatcher(config: ConfigSnapshot, taskType: string) {
     presetModels.has(id) || model.best_for.some((note) => keywords.some((keyword) => keyword.test(note)));
 }
 
-type FailedSelection = Pick<RunJobRequest, "model" | "harness" | "mode" | "role" | "plan_id" | "subtask_id"> &
+type FailedSelection = Pick<RunJobRequest, "model" | "harness" | "mode" | "role" | "plan_id" | "subtask_id" | "requires"> &
   Partial<Pick<JobRecord, "exclude_harnesses" | "exclude_models" | "explicit_harnesses" | "explicit_models">>;
 
 /** Compact top-level signal that every enabled delegation model is blocked; only present when exhausted. */
@@ -1020,7 +1286,93 @@ function withAlternatives(error: StructuredError, selection: FailedSelection, co
     avoidVendors, independentFrom, runtimeDegradations: runner.getRuntimeDegradations(),
     excludeHarnesses: plan?.exclude_harnesses ?? selection.exclude_harnesses,
     excludeModels: plan?.exclude_models ?? selection.exclude_models, errorDetails: error.details,
+    requires: selection.requires ?? item?.requires,
   }) };
+}
+
+/**
+ * The `requires` of the saved plan subtask a run targets; `found` is false when there is no such plan item to hydrate from.
+ * Covers explicit `plan_id`, bare continuations (including parents that carry both `plan_id` and `context_id`), and
+ * single-subtask `require_plan_id` plans — matching the runner's exact lookup rule.
+ */
+async function savedSubtaskRequires(
+  runner: ToolDependencies["runner"],
+  request: Pick<RunJobRequest, "plan_id" | "subtask_id" | "continue_from_job_id" | "context_id">,
+  strictPlanId: boolean,
+): Promise<{ found: boolean; requires?: SubtaskRequirements; cwd?: string; keepPathsInsideCwd?: boolean }> {
+  let planId = request.plan_id;
+  let subtaskId = request.subtask_id;
+  let parentCwd: string | undefined;
+  let fallbackRef: { requires?: SubtaskRequirements; cwd?: string; keepPathsInsideCwd?: boolean; subtaskId?: string } | undefined;
+  if (planId === undefined && request.continue_from_job_id !== undefined) {
+    const parent = runner.getJob(request.continue_from_job_id);
+    const sameContext = request.context_id === undefined || request.context_id === parent?.context_id;
+    if (parent && sameContext) {
+      parentCwd = parent.cwd;
+      const ref = runner.getJobSavedSubtaskRef?.(parent.job_id);
+      if (ref) {
+        if (request.subtask_id !== undefined && ref.subtaskId !== undefined && request.subtask_id !== ref.subtaskId) {
+          throw invalidInputError(
+            `subtask_id ${JSON.stringify(request.subtask_id)} does not match the continued job's subtask ${JSON.stringify(ref.subtaskId)}; ` +
+            "omit subtask_id to continue this subtask, or pass plan_id to run a different one.",
+            ["subtask_id"],
+          );
+        }
+        planId = ref.planId;
+        subtaskId = ref.subtaskId ?? subtaskId;
+        fallbackRef = ref;
+      } else {
+        let cursor: JobRecord | undefined = parent;
+        const seen = new Set<string>();
+        for (let hop = 0; cursor && hop < 64; hop += 1) {
+          if (seen.has(cursor.job_id)) break;
+          seen.add(cursor.job_id);
+          if (cursor.plan_id) {
+            if (request.subtask_id !== undefined && cursor.subtask_id !== undefined && request.subtask_id !== cursor.subtask_id) {
+              throw invalidInputError(
+                `subtask_id ${JSON.stringify(request.subtask_id)} does not match the continued job's subtask ${JSON.stringify(cursor.subtask_id)}; ` +
+                "omit subtask_id to continue this subtask, or pass plan_id to run a different one.",
+                ["subtask_id"],
+              );
+            }
+            planId = cursor.plan_id;
+            subtaskId = cursor.subtask_id ?? subtaskId;
+            break;
+          }
+          if (!cursor.continued_from) break;
+          const next = runner.getJob(cursor.continued_from);
+          if (!next || next.context_id !== cursor.context_id) break;
+          cursor = next;
+        }
+      }
+    }
+  }
+  if (planId === undefined) return { found: false };
+  let plan = runner.getPlan(planId);
+  if (plan === undefined && runner.getPersistedPlan) {
+    await runner.getPersistedPlan(planId);
+    plan = runner.getPlan(planId);
+  }
+  const item = subtaskId !== undefined ? plan?.items.find(({ id }) => id === subtaskId)
+    : strictPlanId && plan?.items.length === 1 ? plan.items[0] : undefined;
+  if (!item) {
+    if (fallbackRef?.subtaskId !== undefined) {
+      return {
+        found: true,
+        ...(fallbackRef.requires ? { requires: fallbackRef.requires } : {}),
+        cwd: fallbackRef.cwd ?? parentCwd,
+        keepPathsInsideCwd: fallbackRef.keepPathsInsideCwd,
+      };
+    }
+    return { found: false };
+  }
+  const planCwd = (plan as { cwd?: string | null } | undefined)?.cwd;
+  return {
+    found: true,
+    ...(item.requires ? { requires: item.requires } : {}),
+    cwd: planCwd ?? parentCwd,
+    keepPathsInsideCwd: item.isolation === "worktree" || item.cwd_from !== undefined,
+  };
 }
 
 /** Report unknown keys at the same nesting level where the caller supplied them. */
@@ -1029,11 +1381,19 @@ function previewNestedArgs(args: z.infer<typeof PLAN_PREVIEW_INPUT>): NestedArgs
     { path: `subtasks[${index}].`, raw: subtask, knownKeys: SUBTASK_KEYS, hints: SUBTASK_KEY_HINTS },
     // The override schema is loose so a typo such as `harnes` is reported instead of vanishing.
     ...(subtask.override ? [{ path: `subtasks[${index}].override.`, raw: subtask.override, knownKeys: OVERRIDE_KEYS }] : []),
+    ...(subtask.requires ? [{ path: `subtasks[${index}].requires.`, raw: subtask.requires, knownKeys: REQUIRES_KEYS }] : []),
     ...(subtask.inputs ?? []).map((input, inputIndex) => ({
       path: `subtasks[${index}].inputs[${inputIndex}].`, raw: input, knownKeys: ARTIFACT_INPUT_KEYS,
     })),
   ]);
-  return args.workflow ? [...subtasks, { path: "workflow.", raw: args.workflow, knownKeys: WORKFLOW_KEYS }] : subtasks;
+  return args.workflow ? [
+    ...subtasks, { path: "workflow.", raw: args.workflow, knownKeys: WORKFLOW_KEYS, hints: WORKFLOW_KEY_HINTS },
+    ...(args.workflow.requires ? [{ path: "workflow.requires.", raw: args.workflow.requires, knownKeys: REQUIRES_KEYS }] : []),
+    // Routing keys on a deliverable are refused by the planner, so they are known here and never reported as ignored.
+    ...(args.workflow.deliverables ?? []).map((deliverable, index) => ({
+      path: `workflow.deliverables[${index}].`, raw: deliverable, knownKeys: [...DELIVERABLE_KEYS, ...DELIVERABLE_ROUTING_KEYS],
+    })),
+  ] : subtasks;
 }
 
 function tournamentOptions(
@@ -1048,14 +1408,33 @@ function tournamentOptions(
   return { candidates, diversity, judge_permutations };
 }
 
+/** Keeps the declared deliverable fields plus any routing key, so the planner can refuse a per-deliverable model choice by name. */
+function toDeliverable(raw: Record<string, unknown> & z.infer<z.ZodObject<typeof DELIVERABLE_SHAPE>>): WorkflowDeliverable {
+  const { id, title, prompt, scope, acceptance } = raw;
+  const routing = Object.fromEntries(DELIVERABLE_ROUTING_KEYS.flatMap((key) => Object.hasOwn(raw, key) ? [[key, raw[key]]] : []));
+  return {
+    id: id ?? "", title: title ?? "",
+    ...(prompt === undefined ? {} : { prompt }), ...(scope === undefined ? {} : { scope }), ...(acceptance === undefined ? {} : { acceptance }),
+    ...routing,
+  };
+}
+
 function toWorkflow(workflow: z.infer<z.ZodObject<typeof WORKFLOW_SHAPE>> | undefined): WorkflowSpec | undefined {
   if (workflow === undefined) return undefined;
-  const { kind, subject, scope, acceptance, explorers, author_task_type, author_prompt } = workflow;
+  const { kind, subject, scope, acceptance, explorers, author_task_type, author_prompt, layout, coherence, visual_review, explorer_roles } = workflow;
+  // Presence is kept even for `{}`: the planner rejects workflow.requires on a kind with no readonly recipient, whatever its content.
+  const requires = workflow.requires === undefined ? undefined : toRequires(workflow.requires) ?? {};
   if (kind === undefined) {
     throw invalidInputError("workflow.kind is required.", ["workflow.kind"], { workflow: { kind: "ultraplan" } });
   }
   return {
     kind, title: subject, prompt: author_prompt, scope, acceptance, explorers, author_task_type,
+    ...(requires ? { requires } : {}),
+    ...(workflow.deliverables === undefined ? {} : { deliverables: workflow.deliverables.map(toDeliverable) }),
+    ...(layout === undefined ? {} : { layout }),
+    ...(coherence === undefined ? {} : { coherence }),
+    ...(visual_review === undefined ? {} : { visual_review }),
+    ...(explorer_roles === undefined ? {} : { explorer_roles }),
     ...tournamentOptions(workflow, "workflow"),
   };
 }
@@ -1087,9 +1466,11 @@ function toPlanSubtasks(subtasks: Array<z.infer<typeof SUBTASK_INPUT>> = [], wor
       }
       return { from, part };
     });
+    const requires = toRequires(subtask.requires);
     return {
       id: id!, title: title?.trim() ? title : id!, task_type: task_type!,
       mode, isolation, shards, depends_on, scope, acceptance, output, inputs, cwd_from, prompt,
+      ...(requires ? { requires } : {}),
       ...tournamentOptions(subtask, `subtasks[${index}]`),
       ...(Object.values(overrideFields).some((value) => value !== undefined) ? { override: overrideFields } : {}),
     };
@@ -1339,9 +1720,9 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
   async function respond(
     rawArgs: Record<string, unknown>, knownKeys: readonly string[],
     action: (config: ConfigSnapshot, budget: ResponseBudget, ignored: object) => CallToolResult | Promise<CallToolResult>,
-    byteCap = MAX_OUTPUT_BYTES, nestedArgs: readonly NestedArgs[] = [],
+    byteCap = MAX_OUTPUT_BYTES, nestedArgs: readonly NestedArgs[] = [], keyHints?: Readonly<Record<string, string>>,
   ): Promise<CallToolResult> {
-    const ignored = unknownArgsWarning(rawArgs, knownKeys, nestedArgs) ?? {};
+    const ignored = unknownArgsWarning(rawArgs, knownKeys, nestedArgs, keyHints) ?? {};
     let budget = new ResponseBudget(Math.min(DEFAULT_OUTPUT_BYTES, byteCap));
     try {
       const config = configManager.reloadIfChanged();
@@ -1385,48 +1766,111 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       return [catalogModelCard(id, model, harnessReady, brief)];
     });
     const includePresetRoles = args.preset !== undefined || args.include_preset_roles;
-    const presets = Object.fromEntries(Object.entries(config.presets)
+    const firstSentence = (description: string) => description.split(/(?<=[.!?])\s+/, 1)[0];
+    const presetsAs = (compact: boolean) => Object.fromEntries(Object.entries(config.presets)
       .filter(([id]) => args.preset === undefined || args.preset === id)
       .map(([id, { description, enabled, roles }]) => {
         if (includePresetRoles) return [id, { description, enabled, roles }];
-        if (brief) return [id, description.split(/(?<=[.!?])\s+/, 1)[0]];
+        if (brief || compact) return [id, firstSentence(description)];
         const roleNames = Object.keys(roles);
         return [id, { description, enabled, role_count: roleNames.length, roles: roleNames, role_names: roleNames }];
       }));
-    const harnesses = brief
-      ? Object.values(health).filter((entry) => includeUnavailable || isReady(entry))
-      : catalogHarnesses(health, includeUnavailable);
+    const presets = presetsAs(false);
+    const briefRows = (tier: BriefTier) => Object.values(health).filter((entry) => includeUnavailable || isReady(entry))
+      .map((entry) => briefHarness(entry, Object.hasOwn(config.harnesses, entry.harness) ? config.harnesses[entry.harness] : undefined, tier,
+        rowEcosystemEnvelopes(entry, config, adapterRegistry)));
+    const harnessRows = (includeEcosystem = true): object[] => catalogHarnesses(health, includeUnavailable, config, adapterRegistry, onlyHarness, includeEcosystem);
     const unavailable = brief && !includeUnavailable
       ? Object.values(health).filter((entry) => !isReady(entry)).map((entry) => entry.harness) : [];
-    return budget.list(models.slice(args.offset, args.offset + args.limit), (page) => {
+    const oversizedPages = new WeakSet<object>();
+    const respondWith = (
+      harnesses: object[], note: object = {}, pagePresets: object = presets, pageModels: object[] = models, slimMetadata = false,
+    ): CallToolResult => budget.list(pageModels.slice(args.offset, args.offset + args.limit), (page) => {
       const omitted = Math.max(0, models.length - args.offset - page.length);
       if (omitted > 0 && page.length === 0) {
         // An unchanged next_offset would make clients fetch the same empty page forever.
-        throw { ...OVERSIZED_ERROR, message: brief
+        const oversized = { ...OVERSIZED_ERROR, message: brief
           ? 'Filter by harness or preset, or use detail: "full" to fit a model card.'
           : "Filter by harness or preset, or raise max_mcp_output_bytes, to fit a model card." };
+        oversizedPages.add(oversized);
+        throw oversized;
       }
       return {
         ...ignored,
-        catalog_path: configManager.defaultPath,
-        user_config_path: configManager.userPath,
+        ...(slimMetadata ? {} : { catalog_path: configManager.defaultPath, user_config_path: configManager.userPath }),
         revision: config.revision,
-        config_warnings: config.config_warnings,
+        ...(slimMetadata ? slimConfigWarnings(config.config_warnings) : { config_warnings: config.config_warnings }),
         stale_after_days: config.defaults.stale_after_days,
         harnesses,
+        ...note,
+        ...(slimMetadata ? { metadata_trimmed: METADATA_TRIMMED_HINT } : {}),
         ...(brief ? {
           unavailable_harnesses: unavailable,
           total: models.length, returned: page.length, offset: args.offset, truncated: omitted > 0,
-          hint: 'Pass detail: "full" for full model cards and provenance, or preset: "<id>" for a preset role map.',
+          ...(slimMetadata ? {} : { hint: 'Pass detail: "full" for full model cards and provenance, or preset: "<id>" for a preset role map.' }),
         } : {}),
         models: page,
         omitted_models: omitted,
         ...(omitted > 0 ? { next_offset: args.offset + page.length } : {}),
-        presets,
+        presets: pagePresets,
         available_roles: Object.keys(ROLES),
       };
     });
-  }, args.detail === "brief" ? BRIEF_CATALOG_BYTES : MAX_OUTPUT_BYTES));
+    /**
+     * Pages from the richest to the leanest. Brief: the brief tiers (`eco` and its legend survive every tier but `bare`, and
+     * the page's optional metadata goes from `slim` on, before `eco` ever does).
+     * Full: every row keeps `ecosystem_envelopes`, stubs included; the preset details are cut to one sentence first, then
+     * the optional probe diagnostics (`binary_path`, `note`, `config_files`, `warnings`, `reason`) and the model card prose
+     * go while `version` and the cooldown note are clipped, then `version` goes and the note is cut to a stub, then the config
+     * paths go and the config warnings are clipped, and only when even that leaves no room for one model card are the
+     * ecosystem tables dropped (the page says so).
+     */
+    const compactPresets = !includePresetRoles;
+    const trimmedModels = () => models.map((card) => withoutKeys(card, TRIMMABLE_MODEL_PROSE));
+    const attempts: Array<() => CallToolResult> = brief
+      ? [
+        ...BRIEF_TIERS.filter((tier) => tier !== "bare").map((tier) => () => respondWith(
+          briefRows(tier), { eco_legend: ECO_LEGEND }, presets, models, tier === "slim",
+        )),
+        ...(includePresetRoles ? [
+          () => respondWith(briefRows("slim"), { eco_legend: ECO_LEGEND, presets_compacted: PRESETS_COMPACTED_HINT }, presetsAs(true), models, true),
+        ] : []),
+        () => respondWith(briefRows("bare"), includePresetRoles ? { presets_compacted: PRESETS_COMPACTED_HINT } : {}, presetsAs(true), models, true),
+      ]
+      : [
+        () => respondWith(harnessRows()),
+        ...(compactPresets ? [() => respondWith(harnessRows(), { presets_compacted: PRESETS_COMPACTED_HINT }, presetsAs(true))] : []),
+        ...[false, true].map((lean) => () => respondWith(harnessRows().map((row) => trimRowDiagnostics(row, lean)), {
+          diagnostics_trimmed: DIAGNOSTICS_TRIMMED_HINT, ...(compactPresets ? { presets_compacted: PRESETS_COMPACTED_HINT } : {}),
+        }, presetsAs(compactPresets), trimmedModels())),
+        // Long config paths and warnings go before presets compaction (when requested) or dropping ecosystem tables.
+        () => respondWith(harnessRows().map((row) => trimRowDiagnostics(row, true)), {
+          diagnostics_trimmed: DIAGNOSTICS_TRIMMED_HINT, ...(compactPresets ? { presets_compacted: PRESETS_COMPACTED_HINT } : {}),
+        }, presetsAs(compactPresets), trimmedModels(), true),
+        ...(includePresetRoles ? [
+          () => respondWith(harnessRows().map((row) => trimRowDiagnostics(row, true)), {
+            diagnostics_trimmed: DIAGNOSTICS_TRIMMED_HINT, presets_compacted: PRESETS_COMPACTED_HINT,
+          }, presetsAs(true), trimmedModels(), true),
+        ] : []),
+        () => respondWith(harnessRows(false).map((row) => trimRowDiagnostics(row, true)), {
+          ecosystem_envelopes_omitted: ECOSYSTEM_OMITTED_HINT, diagnostics_trimmed: DIAGNOSTICS_TRIMMED_HINT,
+          presets_compacted: PRESETS_COMPACTED_HINT,
+        }, presetsAs(true), trimmedModels(), true),
+      ];
+    let last: CallToolResult | undefined;
+    for (const [index, attempt] of attempts.entries()) {
+      const final = index === attempts.length - 1;
+      try {
+        last = attempt();
+        // Empty pages (no search hits or offset past the end) return an oversized error result instead of throwing; compact too.
+        if (!last.isError || final) return last;
+      } catch (cause) {
+        // With every harness ready the richer rows can leave no room for one model card; try the next, leaner page.
+        if (final || typeof cause !== "object" || cause === null || !oversizedPages.has(cause)) throw cause;
+      }
+    }
+    return last!;
+  }, args.detail === "brief" ? BRIEF_CATALOG_BYTES : DEFAULT_OUTPUT_BYTES));
 
   server.registerTool("orch_plan_preview", {
     description: "Preview a routing plan and save its ID for later runs.",
@@ -1445,24 +1889,61 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         { refresh: args.refresh_health, ...(cwd ? { cwd: cwd.realCwd } : {}) });
       const locale = args.locale ?? config.defaults.locale ?? "en";
       const liveConcurrency = cwd ? liveConcurrencyFor(runner, config, cwd, contextId, worktreesDir) : undefined;
+      const runtimeDegradations = runner.getRuntimeDegradations();
       const preview = buildPlanPreview({ config, healthByHarness, subtasks, workflow, auto_advance: args.auto_advance,
-        preset: args.preset, locale, cwdDirty: cwd?.isDirty,
-        excludeHarnesses: args.exclude_harnesses, excludeModels: args.exclude_models, runtimeDegradations: runner.getRuntimeDegradations(),
+        preset: args.preset, locale, cwdDirty: cwd?.isDirty, ...(cwd ? { cwd: cwd.realCwd } : {}),
+        excludeHarnesses: args.exclude_harnesses, excludeModels: args.exclude_models, runtimeDegradations,
         host_vendor: args.host_vendor, intent: args.intent, concurrencyByHarness,
         ...(liveConcurrency ? { liveConcurrency } : {}) });
       const plan = { ...preview, locale, cwd: cwd?.realCwd ?? null, git_dirty: cwd?.isDirty ?? null,
         ...(contextId === undefined ? {} : { context_id: contextId }),
         expires_at: new Date(Date.parse(preview.created_at) + PLAN_TTL_MS).toISOString() };
+      // Effective readiness: use the planner's model-adjusted health (e.g. Pi provider overrides), plus exclusions and active cooldowns.
+      const rowReady = (item: PlanPreviewResult["items"][number]): boolean => {
+        const probeReady = item.harness_installed !== undefined
+          ? Boolean(config.harnesses[item.harness]?.enabled && item.harness_installed && item.harness_auth_status !== "unauthenticated")
+          : isReady(healthByHarness[item.harness]);
+        return probeReady
+          && !plan.exclude_harnesses?.includes(item.harness) && !plan.exclude_models?.includes(item.model)
+          && !runtimeDegradations.some((entry) => Date.parse(entry.expires_at) > Date.now() && entry.harness === item.harness
+            && (entry.scope === "harness" || entry.model === item.model));
+      };
       const items = plan.items.map((item) => {
         const { id, title, task_type: role, mode, isolation, harness, harness_installed, model, effort, tier,
           cost_tier, selection_source, warnings, alternatives, wave, depends_on, scope, acceptance, output, inputs,
-          cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation } = item;
+          cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation,
+          execution_envelope, requires, launchable, blocked_reason, missing_capabilities } = item;
         return { id, title, role, wave, depends_on, scope, acceptance, output, inputs, cwd_from, prompt,
           tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation,
-          mode, isolation, harness, harness_installed, harness_ready: isReady(healthByHarness[harness]),
-          model, effort, tier, cost_tier, selection_source, reason: item.pros, warnings,
-          ...(warnings.length ? { alternatives } : {}) };
+          mode, isolation, harness, harness_installed, harness_ready: rowReady(item),
+          model, effort, tier, cost_tier, selection_source, execution_envelope, requires, launchable, blocked_reason, missing_capabilities,
+          reason: item.pros, warnings, ...(warnings.length ? { alternatives } : {}) };
       });
+      const peerWarnings = plan.warnings.filter((warning) => PEER_WARNING.test(warning));
+      if (!preview.launchable && preview.blocked_reason === "CAPABILITY_MISMATCH") {
+        // Plan-local: delegation itself is fine, so no hard stop. The plan is not saved; fix the rows and preview again.
+        const blockedRows = items.filter((item) => item.blocked_reason === "CAPABILITY_MISMATCH");
+        const error: StructuredError = {
+          code: "CAPABILITY_MISMATCH",
+          message: `${blockedRows.length} subtask(s) need access their harness cannot give (${blockedRows.map((row) => row.id).join(", ")}). ` +
+            "Drop the incompatible override, pick a harness whose execution envelope fits (see each row's warnings and alternatives), " +
+            "or stage copies inside cwd / pass excerpts via inputs. This is not a delegation outage.",
+          retryable: false, failure_scope: "harness", safe_to_reroute: false,
+          details: { subtasks: blockedRows.map(({ id, harness, model, missing_capabilities }) => ({ id, harness, model, missing: missing_capabilities })) },
+        };
+        const stub = { plan_id: null, launchable: false, delegation_status: preview.delegation_status, blocked_reason: "CAPABILITY_MISMATCH" as const };
+        const peerNote = peerWarnings.length > 0 ? { warnings: peerWarnings } : {};
+        const { markdown_table: _table, ...withoutTable } = plan;
+        return budget.firstFitting([
+          { ...withoutTable, ...ignored, ...stub, error, items },
+          { ...stub, ...ignored, warnings: preview.warnings, error, items: items.map(({ alternatives: _alternatives, prompt: _prompt, ...row }) => row) },
+          { ...stub, ...peerNote, error },
+          { ...stub, error },
+          { ...stub, error: { code: error.code, message: error.message, retryable: false } },
+          { ...stub, error: { code: error.code, message: "Subtask requires unsupported access.", retryable: false } },
+          { ...stub, error: { code: error.code, retryable: false } },
+        ], true);
+      }
       if (!preview.launchable) {
         // Never save an unlaunchable plan: a stale plan_id must not tempt the host into running subtasks anyway.
         const retryable = Boolean(preview.earliest_retry_at);
@@ -1481,7 +1962,9 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       }
       // A large plan sheds optional detail stepwise instead of failing, so a launchable plan is never lost to its byte budget.
       const { markdown_table: _table, ...withoutTable } = plan;
-      const { warnings: _warnings, ...withoutWarnings } = withoutTable;
+      // Peer diagnostics are plan-level only, so the leaner steps keep them while shedding the per-row warning list.
+      const { warnings: _warnings, ...rest } = withoutTable;
+      const withoutWarnings = peerWarnings.length > 0 ? { ...rest, warnings: peerWarnings } : rest;
       const bareItems = items.map(({ alternatives: _alternatives, ...item }) => item);
       const shortItems = bareItems.map(({ prompt, ...item }) => ({ ...item, ...(prompt === undefined ? {} : { prompt_stored: true }) }));
       const result = budget.firstFitting([
@@ -1518,9 +2001,16 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
   }, (args, extra) => respond(args, RUN_KEYS, async (config, budget, ignored) => {
     if (args.launch === "ready") {
       if (args.plan_id === undefined) throw invalidInputError("plan_id is required for a ready launch.", ["plan_id"], LAUNCH_EXAMPLE);
+      if (args.requires !== undefined) {
+        throw invalidInputError("requires cannot be passed with launch: \"ready\": a batch launch runs saved subtasks, whose own requires apply. " +
+          "Set requires on the subtask in orch_plan_preview.", ["requires"], LAUNCH_EXAMPLE);
+      }
       if (!runner.launchReady) throw new Error("This runner does not support ready launches.");
+      // The caller's MCP tightening applies to every launched node, checked against all of them before any starts.
       const { plan_id, launched, skipped } = await runner.launchReady(args.plan_id, {
         cwd: args.cwd, client_request_id_prefix: args.client_request_id,
+        ...(args.inherit_mcp !== undefined ? { inherit_mcp: args.inherit_mcp } : {}),
+        ...(args.mcp_allowlist !== undefined ? { mcp_allowlist: args.mcp_allowlist } : {}),
       });
       const header = { plan_id, launch: "ready" as const };
       return budget.firstFitting([
@@ -1530,14 +2020,61 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       ]);
     }
     // The loose input schema keeps unknown keys; only declared arguments may reach the runner.
-    const { launch: _launch, ...request } = pickKnown(args, RUN_KEYS);
+    const { launch: _launch, requires: rawRequires, ...picked } = pickKnown(args, RUN_KEYS);
+    const callerRequires = toRequires(rawRequires);
+    const request = { ...picked, ...(callerRequires ? { requires: callerRequires } : {}) };
+    const rawFingerprint = runFingerprint(request);
+    // The saved subtask's requires are part of the call, so they are hydrated before the fingerprint: an explicit copy
+    // (including non-canonical forms like duplicate paths) and an omitted one deduplicate alike.
+    const savedRequires = await savedSubtaskRequires(runner, request, config.defaults.require_plan_id);
+    if (request.requires !== undefined && savedRequires.found) {
+      if (request.mode === "write") {
+        throw invalidInputError("requires applies to readonly runs only: a write run is confined to its worktree by its sandbox. " +
+          'Use mode "readonly", or remove requires.', ["requires"]);
+      }
+      const effectiveCwd = request.cwd?.trim() || savedRequires.cwd;
+      if (!requirementsMatchSaved(request.requires, savedRequires.requires, effectiveCwd, { keepPathsInsideCwd: savedRequires.keepPathsInsideCwd })) {
+        throw invalidInputError("requires cannot be changed or added on a run of a saved plan subtask. Run a new orch_plan_preview with the " +
+          "requires you need, then run that plan's subtask.", ["requires"]);
+      }
+    }
+    if (savedRequires.found && request.mode !== "write") {
+      if (savedRequires.requires) request.requires = savedRequires.requires;
+      else delete request.requires;
+    }
     // A blank ID is left for the runner to reject; any other one is answered from the ledger before the plan is even looked up.
     const clientRequestId = request.client_request_id?.trim() ? request.client_request_id : undefined;
+    // When the parent or plan has already been pruned from memory, still normalize equivalent non-canonical `requires`
+    // against the remembered ledger context so an equivalent retry hits the ledger instead of failing with a mismatch.
+    if (!savedRequires.found && clientRequestId !== undefined && request.requires !== undefined) {
+      const priorContext = runLedger.peek(clientRequestId)?.requiresContext;
+      if (priorContext) {
+        const effectiveCwd = request.cwd?.trim() || priorContext.cwd;
+        try {
+          if (requirementsMatchSaved(request.requires, priorContext.requires, effectiveCwd,
+            { keepPathsInsideCwd: priorContext.keepPathsInsideCwd })) {
+            if (priorContext.requires) request.requires = priorContext.requires;
+            else delete request.requires;
+          }
+        } catch {
+          // Malformed requires falls through so normal input validation reports INVALID_INPUT.
+        }
+      }
+    }
     const fingerprint = runFingerprint(request);
     const earlier = clientRequestId === undefined ? undefined : runLedger.find(clientRequestId, fingerprint);
     if (earlier) return replayRun(earlier, request, extra.signal, config, budget, ignored);
+    const mcpRequest = canonicalMcpRequest(request);
     let job: JobRecord;
     try {
+      // The runner may have pruned the job (and its own record of the ID) while this ledger still remembers it: a changed
+      // payload is then refused here, before the runner could start a fresh job under the reused ID.
+      if (clientRequestId !== undefined &&
+          runLedger.conflicts(clientRequestId, fingerprint, mcpRequest, (jobId) => runner.getJob(jobId) !== undefined)) {
+        const mcpChanged = runLedger.peek(clientRequestId)?.mcpRequest !== mcpRequest;
+        throw { code: "IDEMPOTENCY_CONFLICT", retryable: false, message: "The client request ID already exists with a different payload" +
+          `${mcpChanged ? " (inherit_mcp or mcp_allowlist changed)" : ""}. Use a new client_request_id for a different call.` };
+      }
       let plan = request.plan_id === undefined ? undefined : runner.getPlan(request.plan_id);
       if (request.plan_id !== undefined && plan === undefined) {
         const persisted = await runner.getPersistedPlan?.(request.plan_id);
@@ -1556,6 +2093,9 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       const scope = original.failure_scope ?? defaultFailureScope(original.code);
       const error = { ...original, failure_scope: scope, safe_to_reroute: !extra.signal.aborted && REROUTABLE_ADMISSION_ERRORS.has(original.code),
         raw_error: original.raw_error || original.stderr_tail?.trim() || original.message };
+      // A capability refusal is already typed and plan-local: its alternatives were filtered by the runner, so nothing is probed or
+      // re-derived here, and no delegation-wide state is attached to it.
+      if (error.code === "CAPABILITY_MISMATCH") return budget.firstFitting(capabilityMismatchPayloads(error, ignored), true);
       if (scope === "job" || error.suggested_alternatives?.length) {
         return budget.result({ ...ignored, error: { ...error, ...errorSummary(error) } }, true);
       }
@@ -1572,12 +2112,29 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       ], true);
     }
     if (clientRequestId !== undefined) {
-      runLedger.remember(clientRequestId, { jobId: job.job_id, fingerprint, snapshot: tightJobSummary(job, {}) });
+      const alternates = savedRequires.found
+        ? [...new Set([rawFingerprint, runFingerprint({ ...request, requires: undefined })])].filter((fp) => fp !== fingerprint)
+        : [];
+      const requiresContext = savedRequires.found
+        ? {
+          ...(savedRequires.requires ? { requires: savedRequires.requires } : {}),
+          cwd: request.cwd?.trim() || savedRequires.cwd || job.cwd,
+          keepPathsInsideCwd: savedRequires.keepPathsInsideCwd,
+        }
+        : undefined;
+      runLedger.remember(clientRequestId, {
+        jobId: job.job_id,
+        fingerprint,
+        ...(alternates.length > 0 ? { alternateFingerprints: alternates } : {}),
+        ...(requiresContext ? { requiresContext } : {}),
+        snapshot: tightJobSummary(job, {}),
+        mcpRequest,
+      });
     }
     const isError = Boolean(job.error && (request.async !== true || job.started_at === undefined));
     const { jobs: [enriched], delegation } = await enrichJobs([job], config);
     return budget.job(enriched, isError, { ...ignored, ...(delegation ? { delegation } : {}) });
-  }));
+  }, MAX_OUTPUT_BYTES, args.requires ? [{ path: "requires.", raw: args.requires, knownKeys: REQUIRES_KEYS }] : [], RUN_KEY_HINTS));
 
   server.registerTool("orch_status", {
     description: "List compact job summaries, or hold until selected jobs change or finish (until: any_terminal | all_terminal). " +
@@ -1887,7 +2444,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
   server.registerTool("orch_integrate", {
     description: "Check, stage, apply, or discard completed worktree job results safely without running project code.",
     inputSchema: INTEGRATE_INPUT,
-  }, (args, extra) => respond(args, INTEGRATE_KEYS, async (_config, budget, ignored) => {
+  }, (args, extra) => respond(args, INTEGRATE_KEYS, async (config, budget, ignored) => {
     const { action, plan_id, integration_id, target_cwd, cleanup } = args;
     if (action === undefined) throw invalidInputError("action is required.", ["action"], INTEGRATE_EXAMPLE);
     const job_ids = resolveJobIds(args, INTEGRATE_EXAMPLE);
@@ -1901,6 +2458,14 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     if (integration_id !== undefined && job_ids?.length && (action === "apply" || action === "discard")) {
       throw invalidInputError("Use integration_id by itself to select staged jobs for apply or discard.", undefined,
         { action, integration_id: "<integration_id>" });
+    }
+    // A nested orchestrator at the depth limit may not change Git, worktrees or the plan ledger: refused after the pure argument checks but before the target
+    // checkout is even resolved, so it can never learn about (or fail on) the parent's paths. `check` only reads.
+    if (action !== "check") {
+      // The runner's own environment decides, exactly as its integrate() gate does; a runner without the method falls back
+      // to this process's environment.
+      const blocked = runner.recursionLimitError ? runner.recursionLimitError() : checkRecursionLimit(config.defaults.orch_max_depth, process.env);
+      if (blocked) return budget.firstFitting([{ ...ignored, error: blocked }, { error: errorCore(blocked) }], true);
     }
     if (!runner.integrate) throw new Error("This runner does not support integration.");
     const roots = allowedRootsFromEnv(process.env);

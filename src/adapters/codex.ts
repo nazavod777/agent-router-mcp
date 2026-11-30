@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
+import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import type { HarnessConfig } from "../config/schema.js";
 import { redactSecrets } from "../logging.js";
@@ -8,10 +9,13 @@ import { ProgressTracker } from "../runtime/checkpoint.js";
 import { getEnvValue } from "../runtime/guard.js";
 import { truncateUtf8 } from "../runtime/output.js";
 import type { NormalizedActionEvent } from "../runtime/stuck-detector.js";
-import type { HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, UsageStats } from "../types.js";
+import type { EcosystemEnvelope, ExecutionEnvelope, HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, UsageStats } from "../types.js";
+import { missingAllowlistWarning, mcpRunPolicy, selectMcpServers, type ConfiguredMcpServer, type McpConfigPurpose } from "./mcp-policy.js";
 import { BoundedMessages, assertSandboxExtraArgs } from "./parsers.js";
 import {
   BoundedLines,
+  configOverrideValues,
+  CODEX_FORBIDDEN_SANDBOX_ARGS as FORBIDDEN_SANDBOX_ARGS,
   DEFAULT_PROBE_TIMEOUT_MS,
   adapterError,
   asNumber,
@@ -22,6 +26,7 @@ import {
   execProbe,
   exitedCleanly,
   healthNow,
+  isForbiddenSandboxConfigOverride,
   isObject,
   isExplicitEffort,
   mapEffortWith,
@@ -34,6 +39,7 @@ import {
   writePrivateFile,
   type JsonObject,
 } from "./probe-utils.js";
+export { isForbiddenSandboxConfigOverride };
 import {
   actionOutcomeSignature,
   BoundedEventQueue,
@@ -62,55 +68,6 @@ const EFFORT_SYNONYMS: Record<string, string> = {
 };
 const AGENT_MESSAGE_TYPES = new Set(["agent_message", "assistant_message"]);
 /** Sandbox and approval flags (refused in readonly mode always, in write mode unless unsandboxed writes are allowed), long and short (`-s`, `-a`, `-C` also take an attached value); `-c` overrides are checked separately. */
-const FORBIDDEN_SANDBOX_ARGS = new RegExp(`^(?:${[
-  "--sandbox", "--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto", "--ask-for-approval", "--approve-for-me",
-  // Extra writable directories widen the sandbox just as much as a weaker sandbox mode.
-  "--add-dir",
-  // The working root is the job's cwd or worktree; a second `-C`/`--cd` would move the sandbox root out of it.
-  "--cd",
-].join("|")})(?:=|$)|^-[saC]`);
-const SANDBOX_CONFIG_KEYS = "sandbox_mode|approval_policy|sandbox_workspace_write|sandbox_permissions|default_permissions|permissions";
-/** `windows.sandbox` picks the Windows sandbox implementation; as a dotted key or inside an inline `windows = { ... }` table. */
-const WINDOWS_SANDBOX_KEY = "windows\\.sandbox";
-const WINDOWS_SANDBOX_TABLE = "windows[\"']?\\s*=\\s*\\{[^]*sandbox";
-/**
- * A `-c key=value` override of the sandbox, permission or approval setting: either the key itself (optionally nested under
- * a table such as `profiles.x`), or an inline table assigned to `profile(s)` that carries one of those keys.
- */
-const FORBIDDEN_SANDBOX_CONFIG_KEY = new RegExp(
-  `^\\s*["']?(?:[\\w-]+\\.)*(?:${SANDBOX_CONFIG_KEYS}|${WINDOWS_SANDBOX_KEY})["']?\\s*[=.]` +
-  `|^\\s*["']?(?:[\\w-]+\\.)*${WINDOWS_SANDBOX_TABLE}` +
-  `|^\\s*["']?profiles?["']?\\s*=\\s*\\{[^]*(?:${SANDBOX_CONFIG_KEYS}|windows[^]*sandbox)`);
-const SANDBOX_CONFIG_KEY_SET: ReadonlySet<string> = new Set(SANDBOX_CONFIG_KEYS.split("|"));
-const PROFILE_TABLE_NAMES: ReadonlySet<string> = new Set(["profiles", "profile"]);
-
-/** True when a parsed TOML table sets a sandbox, permission or approval key, or `windows.sandbox`, directly in it. */
-function tableSetsSandboxKey(table: Record<string, unknown>): boolean {
-  if (Object.keys(table).some((key) => SANDBOX_CONFIG_KEY_SET.has(key))) return true;
-  const windows = table.windows;
-  return typeof windows === "object" && windows !== null && !Array.isArray(windows) && "sandbox" in windows;
-}
-
-/**
- * True when a `-c` override (`key=value`, parsed as TOML so dotted, quoted and inline-table spellings all normalize to the
- * same key path) assigns a sandbox or permission setting at the top level or under any `profiles.<name>` / `profile.<name>`.
- * A value that is not valid TOML (Codex also accepts a bare word such as `sandbox_mode=danger-full-access`) falls back to
- * the textual check, which every override passes through first.
- */
-export function isForbiddenSandboxConfigOverride(value: string): boolean {
-  if (FORBIDDEN_SANDBOX_CONFIG_KEY.test(value)) return true;
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = parseToml(value) as Record<string, unknown>;
-  } catch {
-    return false;
-  }
-  if (tableSetsSandboxKey(parsed)) return true;
-  const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-  return Object.entries(parsed).some(([name, table]) => PROFILE_TABLE_NAMES.has(name) && isTable(table)
-    && (tableSetsSandboxKey(table) || Object.values(table).some((profile) => isTable(profile) && tableSetsSandboxKey(profile))));
-}
-
 /** The Codex config is a small TOML file; anything bigger is not read. */
 const MAX_CODEX_CONFIG_BYTES = 1024 * 1024;
 const MAX_DISABLED_MCP_SERVERS = 64;
@@ -439,50 +396,456 @@ export function codexWindowsWarnings(
 }
 
 /**
- * Names of the MCP servers the user's Codex config defines (`[mcp_servers.<name>]`), to be switched off by name:
- * `-c mcp_servers={}` merges into the user's table instead of replacing it. A missing config file means no servers. A
- * config that exists but cannot be read safely (not a regular file, oversized, unreadable, invalid TOML), or that holds
- * more servers than can be named (too many, empty or overlong names), fails closed: running with `inherit_mcp = false`
- * while some servers stay enabled would break the isolation the caller asked for.
+ * Names of the MCP servers the user's Codex config defines (`[mcp_servers.<name>]`, plus `[profiles.<profile>.mcp_servers.<name>]`
+ * of the active profile), to be switched off by name: `-c mcp_servers={}` merges into the user's table instead of replacing it.
+ * A missing config file means no servers. A config that exists but cannot be read safely (not a regular file, oversized,
+ * unreadable, invalid TOML), or that holds more servers than can be named (too many, empty or overlong names), fails
+ * closed: running with `inherit_mcp = false` while some servers stay enabled would break the isolation the caller asked for.
  */
-export async function readConfiguredMcpServerNames(env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
-  const path = codexConfigPath(env);
-  const refuse = (reason: string) => adapterError("SANDBOX_POLICY_VIOLATION",
-    `inherit_mcp is false, but the Codex config ${path} ${reason}, so its MCP servers cannot all be switched off. ` +
-    `Repair the file (valid TOML, at most ${MAX_DISABLED_MCP_SERVERS} MCP servers, names of 1-${MAX_MCP_SERVER_NAME_CHARS} characters) ` +
-    "or set inherit_mcp = true for this harness or run.", false);
+export async function readConfiguredMcpServerNames(env: NodeJS.ProcessEnv = process.env, profile?: string, cwd?: string): Promise<string[]> {
+  return (await readConfiguredMcpServers(env, "off", profile, cwd)).map((server) => server.name);
+}
+
+/**
+ * The MCP servers of the user's Codex config with their definitions (command, args, url), the active profile's own
+ * `mcp_servers` layer included, read under the same fail-closed rules as `readConfiguredMcpServerNames`. `purpose` names
+ * why the servers are filtered, for the refusal message. With `cwd`, the `.codex/config.toml` layers of a trusted project
+ * containing it are included too.
+ */
+export async function readConfiguredMcpServers(
+  env: NodeJS.ProcessEnv = process.env, purpose: McpConfigPurpose = "off", profile?: string, cwd?: string,
+): Promise<ConfiguredMcpServer[]> {
+  return (await readCodexMcpLayers(env, purpose, profile, [], { cwd })).servers;
+}
+
+/** The Codex MCP servers by config layer: the top-level table and, when a profile is active, that profile's own table. */
+interface CodexMcpLayers {
+  servers: ConfiguredMcpServer[];
+  /** Names defined in the top-level `[mcp_servers]` table. */
+  baseNames: string[];
+  /** Each candidate active profile and the names its `[profiles.<name>.mcp_servers]` table defines (empty when none). */
+  profiles: Array<{ name: string; names: string[] }>;
+}
+
+function codexRefusal(path: string, purpose: McpConfigPurpose, reason: string) {
+  const lead = {
+    off: `inherit_mcp is false, but the Codex config ${path} ${reason}, so its MCP servers cannot all be switched off. `,
+    allowlist: `mcp_allowlist is set, but the Codex config ${path} ${reason}, so the servers outside the allowlist cannot be switched off. `,
+    inherit: `inherit_mcp is true, but the Codex config ${path} ${reason}, so an agent-router MCP server in it cannot be excluded. `,
+  }[purpose];
+  const fix = {
+    off: "or set inherit_mcp = true for this harness or run.",
+    allowlist: "or remove mcp_allowlist.",
+    inherit: "or set inherit_mcp = false for this harness or run.",
+  }[purpose];
+  return adapterError("SANDBOX_POLICY_VIOLATION", lead +
+    `Repair the file (valid TOML, at most ${MAX_DISABLED_MCP_SERVERS} MCP servers, names of 1-${MAX_MCP_SERVER_NAME_CHARS} characters, ` +
+    `a profile name of letters, digits, "_" or "-") ${fix}`, false);
+}
+
+/** The server names of one `mcp_servers` table, checked against the naming limits (undefined table: none). */
+function serverTableNames(table: unknown, where: string, refuse: (reason: string) => never): Record<string, unknown> {
+  if (table === undefined) return {};
+  if (!isObject(table)) refuse(`has a ${where} entry that is not a table`);
+  const servers = table as Record<string, unknown>;
+  const names = Object.keys(servers);
+  if (names.some((name) => name === "" || name.length > MAX_MCP_SERVER_NAME_CHARS)) {
+    refuse(`has an MCP server in ${where} whose name is empty or too long`);
+  }
+  return servers;
+}
+
+/** Where a run's trusted project layers come from: the worker's directory and whether `extra_args` passes `--trust`. */
+interface CodexProjectContext {
+  cwd?: string;
+  trustFlag?: boolean;
+}
+
+/** Codex finds the project root by walking up to the nearest directory holding one of these markers. */
+const DEFAULT_PROJECT_ROOT_MARKERS: readonly string[] = [".git"];
+const MAX_PROJECT_ROOT_MARKERS = 16;
+/** Directories walked up from the working directory (and down again for project layers); deeper trees are not followed. */
+export const MAX_PROJECT_WALK_DIRS = 64;
+/** A worktree's `.git` file and its `commondir` each hold one short path. */
+const MAX_GIT_POINTER_BYTES = 8 * 1024;
+const GIT_ENTRY = ".git";
+const PROJECT_CONFIG_DIR = ".codex";
+const CONFIG_FILE_NAME = "config.toml";
+const TRUSTED_LEVEL = "trusted";
+const UNTRUSTED_LEVEL = "untrusted";
+
+type Refuse = (reason: string) => never;
+
+/** One Codex TOML layer read fail closed: undefined when absent; a non-regular, oversized, unreadable or invalid file refuses. */
+async function readTomlLayer(path: string, refuse: Refuse): Promise<Record<string, unknown> | undefined> {
   let text: string | undefined;
   try {
     text = await readOptionalConfigText(path, MAX_CODEX_CONFIG_BYTES);
   } catch (error) {
-    throw refuse(`could not be read safely (${error instanceof Error ? error.message : "unknown error"})`);
+    refuse(`could not be read safely (${error instanceof Error ? error.message : "unknown error"})`);
   }
-  if (text === undefined) return [];
-  let config: unknown;
+  if (text === undefined) return undefined;
+  let parsed: unknown;
   try {
-    config = parseToml(text);
+    parsed = parseToml(text);
   } catch {
-    throw refuse("is not valid TOML");
+    // The parser's message may quote file content, so it is not repeated.
+    refuse("is not valid TOML");
   }
-  const servers = isObject(config) ? config.mcp_servers : undefined;
-  if (servers === undefined) return [];
-  if (!isObject(servers)) throw refuse("has an mcp_servers entry that is not a table");
-  const names = Object.keys(servers);
-  if (names.length > MAX_DISABLED_MCP_SERVERS) throw refuse(`defines ${names.length} MCP servers`);
-  if (names.some((name) => name === "" || name.length > MAX_MCP_SERVER_NAME_CHARS)) {
-    throw refuse("has an MCP server whose name is empty or too long");
+  return isObject(parsed) ? parsed : {};
+}
+
+/** The real path of `path`, or its resolved form when it cannot be resolved: a comparison key, never opened. */
+async function comparableProjectPath(path: string): Promise<string> {
+  return realpath(path).catch(() => resolve(path));
+}
+
+/** The `projects` table of one config layer: a table of tables whose `trust_level`, when set, is a string. */
+function projectTrustTable(value: unknown, refuse: Refuse): Record<string, unknown> {
+  if (value === undefined) return {};
+  if (!isObject(value)) refuse("has a projects entry that is not a table");
+  const table = value as Record<string, unknown>;
+  for (const entry of Object.values(table)) {
+    if (!isObject(entry) || (entry.trust_level !== undefined && typeof entry.trust_level !== "string")) {
+      refuse("has a projects entry that is not a table with a string trust_level");
+    }
   }
-  return names;
+  return table;
+}
+
+/** The `project_root_markers` of one config layer: plain file names only (an empty list makes the working directory the root). */
+function projectRootMarkers(value: unknown, refuse: Refuse): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  const plain = (marker: unknown) => typeof marker === "string" && marker.trim() !== "" && marker !== "." && marker !== ".."
+    && !/[\\/\0]/.test(marker);
+  if (!Array.isArray(value) || value.length > MAX_PROJECT_ROOT_MARKERS || !value.every(plain)) {
+    refuse(`has a project_root_markers entry that is not a list of at most ${MAX_PROJECT_ROOT_MARKERS} plain file names`);
+  }
+  return value as string[];
+}
+
+/** True when `path` exists; an entry whose existence cannot be checked refuses (it might be the marker Codex finds). */
+async function entryExists(path: string, purpose: McpConfigPurpose): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw codexRefusal(path, purpose, "could not be inspected while looking for the project root");
+  }
 }
 
 /**
- * The `-c mcp_servers=...` override that switches the given servers off. Codex splits dotted `-c` keys on every dot and
+ * The nearest directory from `start` upwards that holds one of `markers`, or undefined once the filesystem root is
+ * reached without one. A walk that exhausts its bound before the root refuses: a marker above it might be the one Codex finds.
+ */
+async function nearestAncestorWith(start: string, markers: readonly string[], purpose: McpConfigPurpose): Promise<string | undefined> {
+  let dir = start;
+  for (let level = 0; level < MAX_PROJECT_WALK_DIRS; level += 1) {
+    for (const marker of markers) {
+      if (await entryExists(join(dir, marker), purpose)) return dir;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+  throw codexRefusal(start, purpose, "exceeds the maximum directory depth while looking for the project root");
+}
+
+/**
+ * The checkout whose trust a Git checkout at `gitRoot` inherits: `gitRoot` itself when its `.git` is a directory, else
+ * (a worktree, `.git` holding `gitdir: <dir>`) the parent of its common Git directory (`<dir>/commondir`, or the `.git`
+ * above `<dir>` when that is `.git/worktrees/<name>`). A `.git` file that cannot be read or holds no `gitdir` refuses;
+ * one that points at a Git directory that is no worktree (a submodule) inherits nothing.
+ */
+async function gitTrustRoot(gitRoot: string, purpose: McpConfigPurpose): Promise<string> {
+  const pointer = join(gitRoot, GIT_ENTRY);
+  const refuse: Refuse = (reason) => { throw codexRefusal(pointer, purpose, reason); };
+  let info;
+  try {
+    info = await stat(pointer);
+  } catch {
+    return refuse("could not be inspected, so the repository whose trust it inherits cannot be verified");
+  }
+  if (!info.isFile()) return gitRoot;
+  let text: string | undefined;
+  try {
+    text = await readOptionalConfigText(pointer, MAX_GIT_POINTER_BYTES);
+  } catch {
+    refuse("could not be read safely, so the repository whose trust it inherits cannot be verified");
+  }
+  const target = /^gitdir:[ \t]*(.+?)[ \t]*$/m.exec(text ?? "")?.[1];
+  if (!target) refuse("has no gitdir line, so the repository whose trust it inherits cannot be verified");
+  const gitDir = resolve(gitRoot, target!);
+  let common: string | undefined;
+  try {
+    const written = (await readOptionalConfigText(join(gitDir, "commondir"), MAX_GIT_POINTER_BYTES))?.trim();
+    if (written) common = resolve(gitDir, written);
+  } catch {
+    refuse("points at a worktree whose commondir could not be read safely");
+  }
+  if (common === undefined && basename(dirname(gitDir)) === "worktrees") common = dirname(dirname(gitDir));
+  return common === undefined ? gitRoot : dirname(await comparableProjectPath(common));
+}
+
+/** True when the `relative()` result `inside` leaves its base (a `..` path component, or another root or drive). */
+function escapesBase(inside: string): boolean {
+  return inside === ".." || inside.startsWith(`..${sep}`) || (sep !== "/" && inside.startsWith("../")) || isAbsolute(inside);
+}
+
+/**
+ * The directories from `root` down to `cwd`, both included (just `cwd` when it is not inside `root`). A child named
+ * like `..foo` is inside; a `cwd` deeper below `root` than the walk bound refuses rather than skipping layers.
+ */
+function directoriesFromRoot(root: string, cwd: string, purpose: McpConfigPurpose): string[] {
+  const inside = relative(root, cwd);
+  if (inside === "") return [root];
+  if (escapesBase(inside)) return [cwd];
+  const segments = inside.split(sep);
+  if (segments.length > MAX_PROJECT_WALK_DIRS) {
+    throw codexRefusal(cwd, purpose, "exceeds the maximum directory depth below the project root");
+  }
+  const dirs = [root];
+  for (const segment of segments) dirs.push(join(dirs.at(-1)!, segment));
+  return dirs;
+}
+
+/**
+ * The `.codex/config.toml` layers Codex loads for a run in `project.cwd`, read fail closed: none unless the project is
+ * trusted, else every one from the project root (the nearest directory holding a root marker, else the working
+ * directory) down to the working directory. Trust comes from the `projects."<path>".trust_level` of the user config and
+ * the standalone profile config, looked up by real path for the working directory, then the project root, then the Git
+ * checkout (the main checkout for a worktree); `--trust` trusts a project that is not explicitly untrusted.
+ */
+async function trustedProjectLayers(
+  project: CodexProjectContext, trustTables: ReadonlyArray<Record<string, unknown>>, markers: readonly string[], purpose: McpConfigPurpose,
+): Promise<Array<{ path: string; config: Record<string, unknown> }>> {
+  if (project.cwd === undefined) return [];
+  const levels = new Map<string, string>();
+  for (const table of trustTables) {
+    for (const [key, entry] of Object.entries(table)) {
+      const level = (entry as Record<string, unknown>).trust_level;
+      if (typeof level === "string") levels.set(await comparableProjectPath(key), level);
+    }
+  }
+  if (levels.size === 0 && project.trustFlag !== true) return [];
+  const cwd = await comparableProjectPath(project.cwd);
+  const root = markers.length === 0 ? cwd : await nearestAncestorWith(cwd, markers, purpose) ?? cwd;
+  const gitRoot = await nearestAncestorWith(cwd, [GIT_ENTRY], purpose);
+  const keys = [cwd, root, ...(gitRoot === undefined ? [] : [await gitTrustRoot(gitRoot, purpose)])];
+  const level = keys.map((key) => levels.get(key)).find((value) => value !== undefined);
+  if (level !== TRUSTED_LEVEL && !(project.trustFlag === true && level !== UNTRUSTED_LEVEL)) return [];
+  const layers: Array<{ path: string; config: Record<string, unknown> }> = [];
+  for (const dir of directoriesFromRoot(root, cwd, purpose)) {
+    const path = join(dir, PROJECT_CONFIG_DIR, CONFIG_FILE_NAME);
+    const config = await readTomlLayer(path, (reason) => { throw codexRefusal(path, purpose, reason); });
+    if (config !== undefined) layers.push({ path, config });
+  }
+  return layers;
+}
+
+/** Adds one layer's server definitions to `into`, keeping every layer's definition per name. */
+function addServerDefinitions(into: Map<string, unknown[]>, servers: Record<string, unknown>): void {
+  for (const [name, definition] of Object.entries(servers)) {
+    const definitions = into.get(name);
+    if (definitions) definitions.push(definition);
+    else into.set(name, [definition]);
+  }
+}
+
+/** The `mcp_servers` table of profile `name` in one layer's `profiles` table (none when the layer does not define it). */
+function profileServers(profileTables: Record<string, unknown>, name: string, refuse: Refuse): Record<string, unknown> {
+  const table = Object.hasOwn(profileTables, name) ? profileTables[name] : undefined;
+  if (table !== undefined && !isObject(table)) refuse(`has a profiles.${name} entry that is not a table`);
+  const servers = isObject(table) ? serverTableNames(table.mcp_servers, `profiles.${name}.mcp_servers`, refuse) : {};
+  if (Object.keys(servers).length > 0 && !BARE_TOML_KEY.test(name)) {
+    refuse(`selects a profile (${JSON.stringify(name.slice(0, 64))}) whose MCP servers a -c override cannot name`);
+  }
+  return servers;
+}
+
+/**
+ * Reads the Codex config once, fail closed, and returns its MCP servers by layer. The candidate active profiles are the
+ * harness profile (passed with `-p`), else the config's own top-level `profile` key, plus any profile an `extra_args`
+ * `-c profile=...` override selects (its precedence over `-p` is not relied on: both layers are inspected). A profile
+ * `mcp_servers` table overrides a top-level server of the same name, so every definition is inspected for an orchestrator
+ * alias. A profile entry that is not a table, or a profile name that a `-c profiles.<name>...` override cannot spell,
+ * refuses the run. Each candidate's standalone `$CODEX_HOME/<name>.config.toml` and, for a trusted project, every
+ * `.codex/config.toml` from the project root down to `project.cwd` add their servers to the top-level layer (switched off
+ * with top-level `-c mcp_servers=...`); an untrusted project's layers are never read, since Codex does not load them and a
+ * `-c` override naming a server Codex did not load breaks its startup.
+ */
+async function readCodexMcpLayers(
+  env: NodeJS.ProcessEnv = process.env, purpose: McpConfigPurpose, profile?: string, extraProfiles: readonly string[] = [],
+  project: CodexProjectContext = {},
+): Promise<CodexMcpLayers> {
+  const path = codexConfigPath(env);
+  const codexDir = dirname(path);
+  const refuse: Refuse = (reason) => { throw codexRefusal(path, purpose, reason); };
+  const config = await readTomlLayer(path, refuse) ?? {};
+  const baseDefinitions = new Map<string, unknown[]>();
+  addServerDefinitions(baseDefinitions, serverTableNames(config.mcp_servers, "mcp_servers", refuse));
+  const trustTables = [projectTrustTable(config.projects, refuse)];
+  let markers = projectRootMarkers(config.project_root_markers, refuse);
+  const ownProfile = profile ?? (typeof config.profile === "string" && config.profile !== "" ? config.profile : undefined);
+  const candidates = [...new Set([...(ownProfile !== undefined ? [ownProfile] : []), ...extraProfiles])];
+  if (candidates.length > 0 && config.profiles !== undefined && !isObject(config.profiles)) refuse("has a profiles entry that is not a table");
+  const profileTables = isObject(config.profiles) ? config.profiles : {};
+  const profiles: Array<{ name: string; servers: Map<string, unknown[]> }> = [];
+  for (const name of candidates) {
+    const servers = new Map<string, unknown[]>();
+    addServerDefinitions(servers, profileServers(profileTables, name, refuse));
+    // Codex 0.172.0 also loads standalone `$CODEX_HOME/<name>.config.toml` for `-p <name>`; its top-level `mcp_servers`
+    // entries are disabled via top-level `-c mcp_servers.<id>.enabled=false`, and its `projects` trust counts too.
+    if (/^[A-Za-z0-9._-]+$/.test(name) && !name.includes("..")) {
+      const standalonePath = join(codexDir, `${name}.config.toml`);
+      const refuseStandalone: Refuse = (reason) => { throw codexRefusal(standalonePath, purpose, reason); };
+      const standalone = await readTomlLayer(standalonePath, refuseStandalone);
+      if (standalone !== undefined) {
+        addServerDefinitions(baseDefinitions, serverTableNames(standalone.mcp_servers, "mcp_servers", refuseStandalone));
+        trustTables.push(projectTrustTable(standalone.projects, refuseStandalone));
+        markers = projectRootMarkers(standalone.project_root_markers, refuseStandalone) ?? markers;
+      }
+    }
+    profiles.push({ name, servers });
+  }
+  for (const layer of await trustedProjectLayers(project, trustTables, markers ?? DEFAULT_PROJECT_ROOT_MARKERS, purpose)) {
+    const refuseProject: Refuse = (reason) => { throw codexRefusal(layer.path, purpose, reason); };
+    addServerDefinitions(baseDefinitions, serverTableNames(layer.config.mcp_servers, "mcp_servers", refuseProject));
+    const selected = layer.config.profile;
+    if (profile === undefined && typeof selected === "string" && selected !== "" && !candidates.includes(selected)) {
+      refuseProject("selects a profile whose MCP servers this run does not inspect; set harnesses.<id>.profile instead");
+    }
+    if (layer.config.profiles !== undefined && !isObject(layer.config.profiles)) refuseProject("has a profiles entry that is not a table");
+    const projectProfileTables = isObject(layer.config.profiles) ? layer.config.profiles : {};
+    for (const entry of profiles) addServerDefinitions(entry.servers, profileServers(projectProfileTables, entry.name, refuseProject));
+  }
+  const names = [...new Set([...baseDefinitions.keys(), ...profiles.flatMap((layer) => [...layer.servers.keys()])])];
+  if (names.length > MAX_DISABLED_MCP_SERVERS) refuse(`defines ${names.length} MCP servers`);
+  const servers = names.map((name) => {
+    const layers = [...profiles.flatMap((layer) => layer.servers.get(name) ?? []), ...(baseDefinitions.get(name) ?? [])];
+    return { name, definition: layers.length === 1 ? layers[0] : layers };
+  });
+  return {
+    servers,
+    baseNames: [...baseDefinitions.keys()],
+    profiles: profiles.map((layer) => ({ name: layer.name, names: [...layer.servers.keys()] })),
+  };
+}
+
+/** `-c` overrides in `extra_args` that name an MCP server table directly, or a profile table that holds one. */
+const MCP_SERVERS_OVERRIDE = /^\s*["']?mcp_servers\b/;
+const PROFILES_MCP_OVERRIDE = /^\s*["']?profiles\b[^]*mcp_servers/;
+/** A `-c profile=<name>` override in `extra_args`: it selects a profile, whose MCP servers are then inspected too. */
+const PROFILE_SELECTION_OVERRIDE = /^\s*["']?profile["']?\s*=([^]*)$/;
+/** `-p` / `--profile` in `extra_args` would load another profile than the one whose MCP servers were inspected. */
+const PROFILE_FLAG = /^(?:-p|--profile)(?:=|$)|^-p./;
+/** `-c` overrides that change which project Codex trusts or where its root is, and so which project layers load. */
+const PROJECT_TRUST_OVERRIDE = /^\s*["']?(?:projects|project_root_markers)\b/;
+/** `-C` / `--cd` in `extra_args` would move the checkout whose project layers were inspected. */
+const CHECKOUT_FLAG = /^(?:-C|--cd)(?:=|$)|^-C./;
+/** `--trust` trusts the run's project (unless the config explicitly marks it untrusted), so its layers load. */
+const TRUST_FLAG = "--trust";
+
+/** What `extra_args` decides about the MCP layers: profiles its `-c profile=...` overrides select, and `--trust`. */
+interface ExtraArgsMcpSelection {
+  profiles: string[];
+  trustFlag: boolean;
+}
+
+/**
+ * Refuses `extra_args` that could switch an MCP server back on or change which project layers load (another checkout,
+ * project trust or root markers), and returns the profiles its `-c profile=...` overrides select (a selection that is not
+ * a plain TOML string refuses the run: its servers could not be inspected) and whether it passes `--trust`.
+ */
+function assertNoMcpServerOverride(userArgs: readonly string[]): ExtraArgsMcpSelection {
+  const overrides = configOverrideValues(userArgs);
+  const trustOverride = overrides.find((value) => PROJECT_TRUST_OVERRIDE.test(value));
+  if (trustOverride !== undefined) {
+    throw adapterError("SANDBOX_POLICY_VIOLATION",
+      `${LABEL} extra_args overrides the project trust or root markers with -c, which decides which project .codex/config.toml ` +
+      "layers (and their MCP servers) load unchecked. Remove the override; trust the project in the Codex config instead.", false);
+  }
+  const checkoutFlag = userArgs.find((arg) => CHECKOUT_FLAG.test(arg));
+  if (checkoutFlag !== undefined) {
+    throw adapterError("SANDBOX_POLICY_VIOLATION",
+      `${LABEL} extra_args moves the working directory (${JSON.stringify(checkoutFlag.startsWith("--cd") ? "--cd" : "-C")}); the ` +
+      "project layers of another checkout would load unchecked. The run's directory is the job's cwd or worktree.", false);
+  }
+  const override = overrides.find((value) => MCP_SERVERS_OVERRIDE.test(value) || PROFILES_MCP_OVERRIDE.test(value));
+  if (override !== undefined) {
+    const keyName = override.includes("=") ? override.slice(0, override.indexOf("=")).trim() : override.trim();
+    throw adapterError("SANDBOX_POLICY_VIOLATION",
+      `${LABEL} extra_args overrides ${JSON.stringify(keyName.slice(0, 80))}, which could switch on an MCP server (or a profile's ` +
+      "servers) this run must keep off. Remove the override; use mcp_allowlist or inherit_mcp to choose the servers, and " +
+      "harnesses.<id>.profile to choose the profile.", false);
+  }
+  const profileFlag = userArgs.find((arg) => PROFILE_FLAG.test(arg));
+  if (profileFlag !== undefined) {
+    const flagOnly = profileFlag.startsWith("--profile") ? "--profile" : "-p";
+    throw adapterError("SANDBOX_POLICY_VIOLATION",
+      `${LABEL} extra_args selects a profile (${JSON.stringify(flagOnly)}); its MCP servers would load unchecked. ` +
+      "Set harnesses.<id>.profile instead.", false);
+  }
+  const profiles = overrides.flatMap((value) => {
+    const match = PROFILE_SELECTION_OVERRIDE.exec(value);
+    if (!match) return [];
+    let parsed: unknown;
+    try {
+      parsed = parseToml(`profile = ${match[1]}`).profile;
+    } catch {
+      parsed = undefined;
+    }
+    if (typeof parsed !== "string" || parsed === "") {
+      throw adapterError("SANDBOX_POLICY_VIOLATION",
+        `${LABEL} extra_args selects a profile via -c profile=..., which is not a plain TOML string, ` +
+        "so its MCP servers cannot be inspected. Set harnesses.<id>.profile instead.", false);
+    }
+    return [parsed];
+  });
+  return { profiles, trustFlag: userArgs.includes(TRUST_FLAG) };
+}
+
+/**
+ * The `-c ...mcp_servers=...` overrides for this run. Readonly and `inherit_mcp = false` switch every configured server
+ * off; an allowlist keeps only the named servers; a full inherit still switches the orchestrator itself off. Every policy
+ * reads the config fail closed, the candidate profiles' layers included: a server that cannot be inspected might be the
+ * orchestrator. A server is switched off in the layer that defines it, so no override entry ever lacks its command.
+ */
+async function mcpServersArgs(input: BuildInvocationInput, warnings: string[], extraArgs: ExtraArgsMcpSelection): Promise<string[]> {
+  const policy = mcpRunPolicy(input);
+  const layers = await readCodexMcpLayers(input.env, policy.kind, input.harness.profile, extraArgs.profiles, {
+    cwd: input.cwd, trustFlag: extraArgs.trustFlag,
+  });
+  let disable: string[];
+  if (policy.kind === "off") {
+    disable = layers.servers.map((server) => server.name);
+  } else {
+    const selection = selectMcpServers(LABEL, layers.servers, policy.kind === "allowlist" ? policy.names : undefined);
+    warnings.push(...missingAllowlistWarning(LABEL, selection.missing));
+    disable = selection.disable;
+  }
+  const off = new Set(disable);
+  const baseOff = layers.baseNames.filter((name) => off.has(name));
+  const args: string[] = [];
+  // MCP off always states the (possibly empty) override, so a reader of the argv sees that this run loads no server.
+  if (baseOff.length > 0 || policy.kind === "off") args.push("-c", disabledMcpServersOverride(baseOff));
+  for (const layer of layers.profiles) {
+    const profileOff = layer.names.filter((name) => off.has(name));
+    if (profileOff.length > 0) args.push("-c", disabledMcpServersOverride(profileOff, `profiles.${layer.name}.mcp_servers`));
+  }
+  return args;
+}
+
+/**
+ * The `-c <table>=...` override that switches the given servers off. Codex splits dotted `-c` keys on every dot and
  * ignores quotes (`mcp_servers."a.b".enabled=false` fails to load), so the servers go into ONE inline table whose keys
  * may be quoted; the table merges with the user's own `[mcp_servers.<name>]` entries instead of replacing them.
  */
-function disabledMcpServersOverride(names: readonly string[]): string {
+function disabledMcpServersOverride(names: readonly string[], table = "mcp_servers"): string {
   const entries = names.map((name) => `${BARE_TOML_KEY.test(name) ? name : JSON.stringify(name)}={enabled=false}`);
-  return `mcp_servers={${entries.join(",")}}`;
+  return `${table}={${entries.join(",")}}`;
 }
 
 /**
@@ -582,6 +945,15 @@ export class CodexAdapter implements CliAdapter {
     readonly: "os_sandbox",
     write: "os_sandbox",
   };
+  readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope> = {
+    readonly: { read_scope: "host_readable", shell: "readonly_sandboxed", host_secrets_readable: true, verified: "flags" },
+    write: { read_scope: "host_readable", shell: "workspace_sandboxed", host_secrets_readable: true, verified: "flags" },
+  };
+  /** AGENTS.md and skills load as usual; subagent depth is clamped by `-c` overrides; MCP is filtered by name in write mode. */
+  readonly ecosystemEnvelopes: Record<RunMode, EcosystemEnvelope> = {
+    readonly: { instructions: "native", skills: "native", native_subagents: "enforced_clamp", mcp_isolation: "enforced" },
+    write: { instructions: "native", skills: "native", native_subagents: "enforced_clamp", mcp_isolation: "selective_allowlist" },
+  };
 
   mapEffort(effort: string): string {
     return mapEffortWith(EFFORT_SYNONYMS, effort);
@@ -589,7 +961,7 @@ export class CodexAdapter implements CliAdapter {
 
   async probe(harnessId: string, harness: HarnessConfig, options: { timeoutMs?: number } = {}): Promise<HarnessHealth> {
     const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees };
+    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees, executionEnvelopes: this.executionEnvelopes };
     const binary = await probeBinaryAndVersion(base, timeoutMs);
     if (binary.health) return binary.health;
 
@@ -670,13 +1042,15 @@ export class CodexAdapter implements CliAdapter {
       args.push("--output-schema", schemaFile);
     }
     const warnings: string[] = codexWindowsWarnings(input.cwd, input.env ?? process.env);
-    if (!input.inheritMcp) {
-      args.push("-c", disabledMcpServersOverride(await readConfiguredMcpServerNames(input.env)));
-    }
+    // Readonly never loads MCP, whatever inherit_mcp or an allowlist says; the user's extra_args may not switch a server
+    // (or another profile) on in any mode, since even a full inherit keeps the orchestrator itself off.
+    const extraArgsSelection = assertNoMcpServerOverride(userArgs);
+    const mcpArgs = await mcpServersArgs(input, warnings, extraArgsSelection);
     if (!input.isGitRepo) args.push("--skip-git-repo-check");
     if (input.systemContext) args.push("-c", `developer_instructions=${JSON.stringify(input.systemContext)}`);
     args.push(...nativeSubagentArgs(input.nativeSubagents));
-    args.push(...userArgs, "-");
+    // The MCP overrides come after the user's own `-c` overrides, so a later `profiles={...}` table cannot replace them.
+    args.push(...userArgs, ...mcpArgs, "-");
 
     return {
       command: launch.command,

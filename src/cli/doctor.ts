@@ -12,7 +12,7 @@ import { getStateDir } from "../config/paths.js";
 import { ConfigManager, type ConfigSnapshot } from "../config/resolver.js";
 import { redactSecrets } from "../logging.js";
 import { resolveHarnessConcurrency } from "../runtime/concurrency.js";
-import type { HarnessConcurrencyInfo, HarnessHealth } from "../types.js";
+import type { EcosystemEnvelope, HarnessConcurrencyInfo, HarnessHealth, RunMode } from "../types.js";
 import { coldStartBanner } from "./config-cmd.js";
 import { createInstallContext, inspectRelevantClients, targetDisplayId, type ClientStatus, type InstallContext } from "./mcp-install.js";
 import { CLI_NAME, LEGACY_CLI_NAMES } from "./name.js";
@@ -24,6 +24,25 @@ function formatParallelDepth(info: HarnessConcurrencyInfo | undefined): string {
   if (!info) return "-";
   const depth = info.native_subagents.startsWith("disabled") ? "off" : info.native_subagents === "unknown" ? "-" : String(info.native_max_depth ?? "-");
   return `${info.effective_cap}${info.fallback_used ? "~" : ""}/${depth}`;
+}
+
+const ECOSYSTEM_FIELDS = ["instructions", "skills", "native_subagents", "mcp_isolation"] as const;
+
+/** One cell per ecosystem field: the shared value, or `readonly/write` when the two modes differ. */
+function ecosystemCells(envelopes: Record<RunMode, EcosystemEnvelope> | undefined): string[] {
+  return ECOSYSTEM_FIELDS.map((field) => {
+    if (!envelopes) return "-";
+    const { readonly, write } = { readonly: envelopes.readonly[field], write: envelopes.write[field] };
+    return readonly === write ? readonly : `${readonly}/${write}`;
+  });
+}
+
+/** Compact text table of what a worker of each harness keeps from its CLI's own ecosystem (readonly/write). */
+export function ecosystemTable(harnesses: ReadonlyArray<Pick<HarnessHealth, "harness" | "ecosystem_envelopes">>): string {
+  return formatTable(
+    ["Harness", "Instructions", "Skills", "Subagents", "MCP isolation"],
+    harnesses.map((health) => [health.harness, ...ecosystemCells(health.ecosystem_envelopes)]),
+  );
 }
 
 const DOCTOR_USAGE = `Usage: ${CLI_NAME} doctor [--json]
@@ -315,6 +334,7 @@ export async function runDoctorCommand(args: string[], mcpContext: InstallContex
     ...platformReport.warnings.map((warning) => `Warning: ${warning}`),
     ...(platformReport.claudeForwardedEnv.length > 0 ? [claudeForwardedEnvLine(platformReport.claudeForwardedEnv)] : []),
     ...(hints !== undefined && discoveryHintLine(hints) !== undefined ? [discoveryHintLine(hints) as string] : []), "", formatTable(headings, rows),
+    "", "Worker ecosystem (readonly/write when the modes differ)", ecosystemTable(harnesses),
     "", "MCP client registrations",
     mcpClients.length > 0
       ? formatTable(["Client", "MCP", "Skill", "Config Path"], mcpClients.map((client) => [targetDisplayId(client), client.mcp_status, client.skill_status, client.config_path]))

@@ -3,20 +3,66 @@ import { DRIVER_METADATA } from "../drivers.js";
 import { assertArgvPromptFits, assertCommandLineFits, assertSandboxExtraArgs, createJsonResultParser, extractContentText, versionAtLeast, withInlineSystemContext } from "./parsers.js";
 import { asNumber, asString, compactUsage, execProbe, healthNow, isExplicitEffort, isObject, mapEffortWith, probeBinaryAndVersion, requireLaunch } from "./probe-utils.js";
 import type { BuildInvocationInput, BuiltInvocation, CliAdapter } from "./types.js";
+import type { EcosystemEnvelope, ExecutionEnvelope, RunMode } from "../types.js";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { getEnvValue } from "../runtime/guard.js";
+import { assertNoSelectiveMcpAllowlist, isOrchestratorMcpServer, mcpPolicyViolation, mcpRunPolicy, type ConfiguredMcpServer } from "./mcp-policy.js";
+import { readOptionalConfigText, tryParseJson, UNVERIFIED_ECOSYSTEM_ENVELOPE } from "./probe-utils.js";
 
 const LABEL = DRIVER_METADATA.antigravity.label;
+const MAX_MCP_CONFIG_BYTES = 1024 * 1024;
+
+/**
+ * The MCP servers of Antigravity's configs: `<GEMINI_HOME or ~/.gemini>/config/mcp_config.json` (current layout) and
+ * `antigravity/mcp_config.json` (legacy), both read since either may be the one in use. A missing file holds none; one
+ * that exists but cannot be read or parsed refuses an inheriting run: a server in it might be the orchestrator.
+ */
+export async function readAntigravityMcpServers(env: NodeJS.ProcessEnv): Promise<ConfiguredMcpServer[]> {
+  const gemini = getEnvValue(env, "GEMINI_HOME")?.trim() || join(homedir(), ".gemini");
+  const servers: ConfiguredMcpServer[] = [];
+  for (const path of [join(gemini, "config", "mcp_config.json"), join(gemini, "antigravity", "mcp_config.json")]) {
+    const refuse = (reason: string) => mcpPolicyViolation(
+      `inherit_mcp is true, but the Antigravity MCP config ${path} ${reason}, so an agent-router MCP server in it cannot be excluded. ` +
+      "Repair the file (valid JSON) or set inherit_mcp = false for this harness or run.");
+    let text: string | undefined;
+    try {
+      text = await readOptionalConfigText(path, MAX_MCP_CONFIG_BYTES);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOTDIR") continue;
+      throw refuse(`could not be read safely (${error instanceof Error ? error.message : "unknown error"})`);
+    }
+    if (text === undefined || !text.trim()) continue;
+    const config = tryParseJson(text);
+    if (!isObject(config)) throw refuse("is not a valid JSON object");
+    if (config.mcpServers === undefined) continue;
+    if (!isObject(config.mcpServers)) throw refuse("has an mcpServers entry that is not an object");
+    for (const [name, definition] of Object.entries(config.mcpServers)) servers.push({ name, definition });
+  }
+  return servers;
+}
+
 const READONLY_INSTRUCTION = "Read-only analysis task: do not modify files and do not ask for plan confirmation; output the final answer directly.";
 
 export class AntigravityAdapter implements CliAdapter {
   readonly driver = "antigravity" as const;
   readonly securityGuarantees = { readonly: "tool_allowlist", write: "unsandboxed" } as const;
+  readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope> = {
+    readonly: { read_scope: "cwd_only", shell: "none", verified: "flags" },
+    write: { read_scope: "host_readable", shell: "unsandboxed", host_secrets_readable: true, verified: "unverified" },
+  };
+  /** No flag strips instructions or skills, bounds native subagents, or switches MCP servers off: nothing is claimed. */
+  readonly ecosystemEnvelopes: Record<RunMode, EcosystemEnvelope> = {
+    readonly: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE },
+    write: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE },
+  };
 
   mapEffort(effort: string): string {
     return mapEffortWith({ minimal: "low", off: "low", none: "low", "extra-high": "xhigh", "x-high": "xhigh", maximum: "max" }, effort);
   }
 
   async probe(harnessId: string, harness: HarnessConfig, { timeoutMs = DRIVER_METADATA.antigravity.probeTimeoutMs } = {}) {
-    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees };
+    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees, executionEnvelopes: this.executionEnvelopes };
     const binary = await probeBinaryAndVersion(base, timeoutMs);
     if (binary.health) return binary.health;
     const models = await execProbe(binary.binaryPath!, ["models"], timeoutMs);
@@ -30,6 +76,7 @@ export class AntigravityAdapter implements CliAdapter {
   }
 
   async buildInvocation(input: BuildInvocationInput): Promise<BuiltInvocation> {
+    assertNoSelectiveMcpAllowlist(LABEL, input);
     const readonly = input.mode === "readonly";
     const prompt = withInlineSystemContext(input.prompt, input.systemContext, readonly ? READONLY_INSTRUCTION : undefined).text;
     assertArgvPromptFits(LABEL, prompt);
@@ -57,6 +104,19 @@ export class AntigravityAdapter implements CliAdapter {
       warnings.push("Antigravity write mode runs without an OS filesystem sandbox (unsandboxed). Prefer isolation='worktree'.");
     }
     if (!input.inheritMcp || readonly) warnings.push("Antigravity CLI has no per-run MCP disable flag; configured MCP servers may remain loaded.");
+    else if (mcpRunPolicy(input).kind === "inherit") {
+      // No flag keeps a configured server from starting, so a write run that inherits MCP is refused when one is the orchestrator.
+      const orchestrator = (await readAntigravityMcpServers(input.env ?? process.env))
+        .filter((server) => isOrchestratorMcpServer(server.name, server.definition)).map((server) => server.name);
+      if (orchestrator.length > 0) {
+        throw mcpPolicyViolation(
+          `inherit_mcp is true, but the Antigravity MCP config defines the agent-router orchestrator (${[...new Set(orchestrator)].map((name) => JSON.stringify(name)).join(", ")}), ` +
+          "and Antigravity CLI has no flag that keeps a configured MCP server from starting; a worker may never load it. " +
+          "Set inherit_mcp = false for this harness or run, or remove the server from the Antigravity config.",
+          { servers: [...new Set(orchestrator)] },
+        );
+      }
+    }
     args.push(...extra, `--print=${prompt}`);
     const finalArgs = [...launch.prefixArgs, ...args];
     assertCommandLineFits(LABEL, launch.command, finalArgs);

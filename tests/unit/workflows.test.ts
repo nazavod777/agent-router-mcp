@@ -38,8 +38,8 @@ const shape = (subtasks: PlanSubtaskInput[]) => subtasks.map(({ id, task_type, m
   ({ id, task_type, mode, isolation, depends_on, inputs, cwd_from, output }));
 
 describe("workflow kinds", () => {
-  it("lists the five templates and recognizes only them", () => {
-    expect(WORKFLOW_KINDS).toEqual(["design_consult", "ultraplan", "two_stage_review", "spec_driven", "tournament"]);
+  it("lists the six templates and recognizes only them", () => {
+    expect(WORKFLOW_KINDS).toEqual(["design_consult", "ultraplan", "two_stage_review", "spec_driven", "tournament", "research_review"]);
     for (const kind of WORKFLOW_KINDS) expect(isWorkflowKind(kind)).toBe(true);
     for (const value of ["", "Tournament", "swarm", 3, undefined, null]) expect(isWorkflowKind(value)).toBe(false);
   });

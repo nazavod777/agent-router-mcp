@@ -5,6 +5,7 @@ import { delimiter, join } from "node:path";
 /** Environment variables that move a CLI's own configuration; tests point them at an empty directory. */
 const CLI_HOME_VARIABLES = [
   "CODEX_HOME", "DSH_HOME", "COPILOT_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
+  "GEMINI_CLI_HOME", "GEMINI_HOME",
 ] as const;
 
 const FX_STUB = `#!/bin/sh
@@ -12,6 +13,17 @@ if [ "$1" = "--help" ]; then echo "Usage: fx ask | fx acp"; fi
 exit 0
 `;
 const DEFAULT_STUB = "#!/bin/sh\nexit 0\n";
+/**
+ * The bundle layers a stock `dsh --profile <p> --dump-default-config` prints, cut to its one MCP plugin. The adapter asks
+ * for them when it cannot find the DSH installation from the binary (as with this stub).
+ */
+export const DSH_DEFAULT_DUMP = "# == @deepseek-ai/dsh-base\n- id: mcp-resources\n  name: '@deepseek-ai/dsh-mcp-resources'\n";
+const DSH_STUB = `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--dump-default-config" ]; then printf '%s' "${DSH_DEFAULT_DUMP}"; exit 0; fi
+done
+exit 0
+`;
 
 /**
  * Points every CLI home variable at `emptyHome` (and clears the inline OpenCode config), so the real user's CLI
@@ -55,13 +67,15 @@ export function installStubClis(names: readonly string[], stubs: Record<string, 
   const isWindows = process.platform === "win32";
   for (const name of names) {
     const path = join(binDir, name);
-    writeFileSync(path, stubs[name] ?? (name === "fx" ? FX_STUB : DEFAULT_STUB), { mode: 0o755 });
+    writeFileSync(path, stubs[name] ?? (name === "fx" ? FX_STUB : name === "dsh" ? DSH_STUB : DEFAULT_STUB), { mode: 0o755 });
     chmodSync(path, 0o755);
     if (isWindows) {
       const scriptName = `_stub_${name}.cjs`;
       const scriptBody = name === "fx"
         ? 'if (process.argv[2] === "--help") console.log("Usage: fx ask | fx acp");\nprocess.exit(0);\n'
-        : 'if (process.argv[2] === "--version") console.log("1.0.0");\nprocess.exit(0);\n';
+        : 'if (process.argv[2] === "--version") console.log("1.0.0");\n' +
+          (name === "dsh" ? `if (process.argv.includes("--dump-default-config")) process.stdout.write(${JSON.stringify(DSH_DEFAULT_DUMP)});\n` : "") +
+          "process.exit(0);\n";
       writeFileSync(join(binDir, scriptName), scriptBody, "utf8");
       writeFileSync(join(binDir, `${name}.cmd`), `@ECHO off\r\nnode "%~dp0\\${scriptName}" %*\r\n`, "utf8");
     }

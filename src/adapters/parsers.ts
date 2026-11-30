@@ -8,6 +8,7 @@ import {
   asString,
   classifiedFailure,
   compactUsage,
+  configOverrideValues,
   degradedOrParseError,
   exitedCleanly,
   isObject,
@@ -109,11 +110,13 @@ export async function writePromptFile(jobDir: string, fileName: string, content:
 }
 
 function readonlyPolicyViolation(label: string, arg: string, readonly = true): StructuredError {
+  // Never echo values after `=` (e.g. inline JSON in `--mcp-config={...}` or `--additional-mcp-config={...}`).
+  const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
   return {
     code: "SANDBOX_POLICY_VIOLATION",
     message: readonly
-      ? `${label} extra_args contains ${JSON.stringify(arg)}, which would weaken readonly restrictions.`
-      : `${label} extra_args contains ${JSON.stringify(arg)}, which would weaken the sandbox while allow_unsandboxed_write is false.`,
+      ? `${label} extra_args contains ${JSON.stringify(flagName)}, which would weaken readonly restrictions.`
+      : `${label} extra_args contains ${JSON.stringify(flagName)}, which would weaken the sandbox while allow_unsandboxed_write is false.`,
     retryable: false,
   };
 }
@@ -122,22 +125,6 @@ function readonlyPolicyViolation(label: string, arg: string, readonly = true): S
 export function assertNoForbiddenReadonlyArgs(label: string, extraArgs: readonly string[], forbidden: RegExp, readonly = true): void {
   const match = extraArgs.find((arg) => forbidden.test(arg));
   if (match) throw readonlyPolicyViolation(label, match, readonly);
-}
-
-/** Values of `key=value` config overrides in every spelling: `-c v`, `-cv`, `-c=v`, `--config v` and `--config=v`. */
-function configOverrideValues(args: readonly string[]): string[] {
-  const values: string[] = [];
-  args.forEach((arg, index) => {
-    if (arg === "-c" || arg === "--config") {
-      const next = args[index + 1];
-      if (next !== undefined) values.push(next);
-    } else if (arg.startsWith("--config=")) {
-      values.push(arg.slice("--config=".length));
-    } else if (arg.startsWith("-c") && !arg.startsWith("--")) {
-      values.push(arg.slice(2).replace(/^=/, ""));
-    }
-  });
-  return values;
 }
 
 /** Throws when a `-c`/`--config` override assigns a key matched by `forbiddenKey` (the regex is tested against `key=value`). */

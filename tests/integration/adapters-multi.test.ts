@@ -245,7 +245,8 @@ describe("driver-specific contracts", () => {
     const run = await registry.get(driver).buildInvocation(request);
     expect(run.args.slice(-2)).toEqual(["-p", " "]);
     expect(run.stdin).toContain(request.systemContext);
-    containsSequence(run.args, ["--allowed-mcp-server-names", "__orch_none__"]);
+    // A random placeholder no configured server can be named after keeps every server off.
+    expect(run.args[run.args.indexOf("--allowed-mcp-server-names") + 1]).toMatch(/^__orch_none_[0-9a-f]{24}__$/);
     // Readonly never forces workspace trust.
     expect(run.args).not.toContain("--skip-trust");
     if (driver === "gemini") containsSequence(run.args, ["-e", "none"]);

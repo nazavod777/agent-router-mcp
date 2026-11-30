@@ -1,6 +1,6 @@
 import type { HarnessConfig } from "../config/schema.js";
 import { DRIVER_METADATA, type DriverKind } from "../drivers.js";
-import type { HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee } from "../types.js";
+import type { EcosystemEnvelope, ExecutionEnvelope, HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee } from "../types.js";
 import {
   BoundedMessages, assertArgvPromptFits, assertCommandLineFits, assertSandboxExtraArgs, createJsonResultParser, createNdjsonParser,
   extractClaudeLikeResult, extractContentText, isToolTrafficEvent, outputModeFor, versionAtLeast, withInlineSystemContext,
@@ -12,6 +12,20 @@ import {
   verifyBinaryIdentity, type IdentityVerdict, type JsonObject,
 } from "./probe-utils.js";
 import type { AdapterStreamParser, BuildInvocationInput, BuiltInvocation, CliAdapter, StreamParserOptions } from "./types.js";
+import { assertNoSelectiveMcpAllowlist } from "./mcp-policy.js";
+
+/**
+ * Ecosystem envelope of an experimental CLI whose argv neither strips nor verifies instructions, skills, native subagents
+ * or MCP servers: nothing is claimed.
+ */
+export const UNVERIFIED_EXPERIMENTAL_ECOSYSTEM: Readonly<Record<RunMode, EcosystemEnvelope>> = Object.freeze({
+  readonly: Object.freeze({ instructions: "unknown", skills: "unknown", native_subagents: "unverified", mcp_isolation: "unverified" }),
+  write: Object.freeze({ instructions: "unknown", skills: "unknown", native_subagents: "unverified", mcp_isolation: "unverified" }),
+}) as Readonly<Record<RunMode, EcosystemEnvelope>>;
+
+function unverifiedEcosystem(): Record<RunMode, EcosystemEnvelope> {
+  return { readonly: { ...UNVERIFIED_EXPERIMENTAL_ECOSYSTEM.readonly }, write: { ...UNVERIFIED_EXPERIMENTAL_ECOSYSTEM.write } };
+}
 
 /** Cursor's own build ids look like `2025.09.18-7ae6800`; a generic `agent` binary does not print one. */
 const CURSOR_VERSION_PATTERN = /^\d{4}\.\d{2}\.\d{2}-[a-f0-9]+$/;
@@ -43,6 +57,9 @@ async function identifyFx(path: string, timeoutMs: number): Promise<IdentityVerd
 export abstract class ExperimentalAdapter implements CliAdapter {
   abstract readonly driver: DriverKind;
   readonly securityGuarantees: Record<RunMode, SecurityGuarantee> = { readonly: "tool_allowlist", write: "unsandboxed" };
+  abstract readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope>;
+  /** Nothing about the CLI's own ecosystem is enforced by the argv unless a driver overrides this. */
+  readonly ecosystemEnvelopes: Record<RunMode, EcosystemEnvelope> = unverifiedEcosystem();
   protected get label(): string { return DRIVER_METADATA[this.driver].label; }
   protected readonly authEnv: readonly string[] = [];
 
@@ -54,7 +71,7 @@ export abstract class ExperimentalAdapter implements CliAdapter {
   }
 
   async probe(harnessId: string, harness: HarnessConfig, { timeoutMs = DRIVER_METADATA[this.driver].probeTimeoutMs } = {}) {
-    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees };
+    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees, executionEnvelopes: this.executionEnvelopes };
     const binary = await probeBinaryAndVersion(base, timeoutMs);
     if (binary.health && (!binary.health.installed || this.driver !== "cursor")) return binary.health;
     // A generic "agent" must still prove its identity if its version command failed.
@@ -66,6 +83,8 @@ export abstract class ExperimentalAdapter implements CliAdapter {
   }
 
   protected invocation(input: BuildInvocationInput, args: string[]): BuiltInvocation {
+    // None of these CLIs can load only some MCP servers, so a selective allowlist is refused before anything runs.
+    assertNoSelectiveMcpAllowlist(this.label, input);
     // An unresolvable binary is a CLI_NOT_FOUND failure here: the raw string is never spawned in the job's directory.
     const launch = requireLaunch(input.harness.binary);
     return {
@@ -76,6 +95,7 @@ export abstract class ExperimentalAdapter implements CliAdapter {
 
   /** Runs the readonly / write extra_args gate with this adapter's flag lists. */
   protected assertExtraArgs(input: BuildInvocationInput, readonlyForbidden: RegExp, writeForbidden?: RegExp): void {
+    assertNoSelectiveMcpAllowlist(this.label, input);
     const policy: SandboxArgsPolicy = {
       mode: input.mode, allowUnsandboxedWrite: input.allowUnsandboxedWrite, readonlyForbidden, writeForbidden,
     };
@@ -199,6 +219,10 @@ export function createAssistantEventParser(
 
 export class CursorAdapter extends ExperimentalAdapter {
   readonly driver = "cursor" as const;
+  override readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope> = {
+    readonly: { read_scope: "unknown", shell: "none", verified: "unverified" },
+    write: { read_scope: "unknown", shell: "unsandboxed", verified: "unverified" },
+  };
 
   protected override async probeDetails(path: string, version: string | undefined, timeoutMs: number): Promise<Partial<HarnessHealth>> {
     if (binaryStem(path) !== AMBIGUOUS_CURSOR_STEM) return {};
@@ -235,6 +259,10 @@ export class CursorAdapter extends ExperimentalAdapter {
 
 export class GrokAdapter extends ExperimentalAdapter {
   readonly driver = "grok" as const;
+  override readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope> = {
+    readonly: { read_scope: "unknown", shell: "unknown", verified: "unverified" },
+    write: { read_scope: "unknown", shell: "unsandboxed", verified: "unverified" },
+  };
   protected override readonly authEnv = ["XAI_API_KEY"];
 
   async buildInvocation(input: BuildInvocationInput) {
@@ -261,6 +289,10 @@ export class GrokAdapter extends ExperimentalAdapter {
 
 export class KiroAdapter extends ExperimentalAdapter {
   readonly driver = "kiro" as const;
+  override readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope> = {
+    readonly: { read_scope: "unknown", shell: "none", verified: "flags" },
+    write: { read_scope: "unknown", shell: "unsandboxed", verified: "unverified" },
+  };
 
   protected override async probeDetails(path: string, _version: string | undefined, timeoutMs: number): Promise<Partial<HarnessHealth>> {
     const who = await execProbe(path, ["whoami", "--format", "json"], timeoutMs);
@@ -296,6 +328,10 @@ export class KiroAdapter extends ExperimentalAdapter {
 
 export class FxAdapter extends ExperimentalAdapter {
   readonly driver = "fx" as const;
+  override readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope> = {
+    readonly: { read_scope: "unsupported", shell: "none", verified: "flags" },
+    write: { read_scope: "unknown", shell: "unsandboxed", verified: "unverified" },
+  };
   override readonly securityGuarantees = { readonly: "unsandboxed", write: "unsandboxed" } as const;
 
   override mapEffort(effort: string) {
@@ -303,7 +339,7 @@ export class FxAdapter extends ExperimentalAdapter {
   }
 
   override async probe(harnessId: string, harness: HarnessConfig, { timeoutMs = DRIVER_METADATA.fx.probeTimeoutMs } = {}) {
-    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees };
+    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees, executionEnvelopes: this.executionEnvelopes };
     const path = resolveBinary(harness.binary, harnessLookup());
     if (!path) return healthNow(base, { note: `Binary ${JSON.stringify(harness.binary)} was not found on PATH (CLI_NOT_FOUND).` });
     const status = await execProbe(path, ["status", "--json"], timeoutMs);
@@ -333,6 +369,7 @@ export class FxAdapter extends ExperimentalAdapter {
     if (input.mode === "readonly") {
       throw { code: "SANDBOX_POLICY_VIOLATION", message: "Vercel fx has no verified readonly profile.", retryable: false };
     }
+    assertNoSelectiveMcpAllowlist(this.label, input);
     const prompt = this.argvPrompt(input);
     // A bare `fx` is also a JSON viewer: prove it is Vercel fx before running it with a prompt.
     await this.assertBinaryIdentity(input, AMBIGUOUS_FX_STEM, "fx", identifyFx);
@@ -348,6 +385,10 @@ export class FxAdapter extends ExperimentalAdapter {
 
 export class MuseAdapter extends ExperimentalAdapter {
   readonly driver = "muse" as const;
+  override readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope> = {
+    readonly: { read_scope: "unknown", shell: "unknown", verified: "unverified" },
+    write: { read_scope: "unknown", shell: "unsandboxed", verified: "unverified" },
+  };
 
   protected override async probeDetails(_path: string, version: string | undefined): Promise<Partial<HarnessHealth>> {
     return { version_supported: versionAtLeast(version, [1, 4, 2]) };

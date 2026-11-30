@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { ClaudeAdapter } from "../../src/adapters/claude.js";
+import { CLAUDE_READONLY_INSTRUCTION, ClaudeAdapter } from "../../src/adapters/claude.js";
 import { CodexAdapter } from "../../src/adapters/codex.js";
 import { DshAdapter } from "../../src/adapters/dsh.js";
 import { GeminiAdapter } from "../../src/adapters/gemini.js";
@@ -44,6 +44,8 @@ if (DRIVER === "claude" && argv[0] === "auth") { record({ probe: "auth" }); out(
 if (DRIVER === "codex" && argv[0] === "login") { record({ probe: "auth" }); process.stderr.write("Logged in using ChatGPT\n"); process.exit(0); }
 if (DRIVER === "pi" && argv[0] === "auth") { record({ probe: "auth" }); out({ status: "not_ready", provider: argv[3] }); process.exit(0); }
 if (DRIVER === "hang") { setTimeout(() => {}, 60000); return; }
+// The adapter asks DSH for its bundle layers when the installation cannot be found from the binary (as with this mock).
+if (DRIVER === "dsh" && argv.includes("--dump-default-config")) { process.stdout.write("- id: mcp-resources\n"); process.exit(0); }
 
 let stdin = "";
 process.stdin.setEncoding("utf8");
@@ -322,7 +324,7 @@ describe("Claude adapter", () => {
       "--verbose-x",
     ]);
     expect(invocation.tempFiles).toEqual([systemFile]);
-    expect(readFileSync(systemFile, "utf8")).toBe("be careful");
+    expect(readFileSync(systemFile, "utf8")).toBe(`be careful\n\n${CLAUDE_READONLY_INSTRUCTION}`);
     expect(fileMode(systemFile)).toBe(0o600);
     expect(invocation.stdin).toBe("SCENARIO:success");
   });
@@ -349,6 +351,426 @@ describe("Claude adapter", () => {
     const { result } = await run(adapter, makeInput("claude", { prompt: "SCENARIO:denied" }));
     expect(result.ok).toBe(true);
     expect(result.warnings).toContain("Claude denied 2 tool call(s): Write, Bash.");
+  });
+
+  it("always writes the readonly instruction to the system prompt file, with or without caller context", async () => {
+    const bare = makeInput("claude");
+    const bareInvocation = await adapter.buildInvocation(bare);
+    const bareFile = join(bare.jobDir, "claude-system.txt");
+    expect(bareInvocation.args).toContain("--append-system-prompt-file");
+    expect(bareInvocation.args[bareInvocation.args.indexOf("--append-system-prompt-file") + 1]).toBe(bareFile);
+    expect(bareInvocation.tempFiles).toEqual([bareFile]);
+    expect(readFileSync(bareFile, "utf8")).toBe(CLAUDE_READONLY_INSTRUCTION);
+    expect(fileMode(bareFile)).toBe(0o600);
+
+    const contextual = makeInput("claude", { systemContext: "ctx" });
+    await adapter.buildInvocation(contextual);
+    expect(readFileSync(join(contextual.jobDir, "claude-system.txt"), "utf8")).toBe(`ctx\n\n${CLAUDE_READONLY_INSTRUCTION}`);
+    expect(CLAUDE_READONLY_INSTRUCTION).toContain("ExitPlanMode");
+  });
+
+  it("leaves write-mode system prompts untouched and keeps every readonly security flag", async () => {
+    const write = makeInput("claude", { mode: "write" });
+    expect((await adapter.buildInvocation(write)).args).not.toContain("--append-system-prompt-file");
+    const writeContext = makeInput("claude", { mode: "write", systemContext: "only this" });
+    await adapter.buildInvocation(writeContext);
+    expect(readFileSync(join(writeContext.jobDir, "claude-system.txt"), "utf8")).toBe("only this");
+
+    const { args } = await adapter.buildInvocation(makeInput("claude"));
+    for (const [flag, value] of [["--tools", "Read,Glob,Grep"], ["--permission-mode", "plan"], ["--permission-prompts", "none"], ["--disallowed-tools", "mcp__*"]]) {
+      expect(args[args.indexOf(flag) + 1]).toBe(value);
+    }
+    expect(args).toEqual(expect.arrayContaining(["--restricted", "--strict-mcp-config"]));
+    await expect(adapter.buildInvocation(makeInput("claude", { harness: { extra_args: ["--add-dir", "/etc"] } }))).rejects.toMatchObject({ code: "SANDBOX_POLICY_VIOLATION" });
+    await expect(adapter.buildInvocation(makeInput("claude", { mode: "write", harness: { extra_args: ["--add-dir=/etc"] } }))).rejects.toMatchObject({ code: "SANDBOX_POLICY_VIOLATION" });
+  });
+
+  describe("access denial classification", () => {
+    const finishInput = { exitCode: 0, signal: null, stderrTail: "", stdoutTruncated: false, oversizedLinesDropped: 0 };
+    const cwd = "/work/project";
+
+    function parse(lines: unknown[], parserCwd: string | null = cwd, finish = finishInput): ParsedAdapterResult {
+      const parser = adapter.createStreamParser(parserCwd === null ? {} : { cwd: parserCwd });
+      for (const line of lines) parser.pushLine(JSON.stringify(line));
+      return parser.finish(finish);
+    }
+    const resultWith = (denials: unknown[], extra: Record<string, unknown> = {}) =>
+      ({ type: "result", subtype: "success", is_error: false, result: "answer", permission_denials: denials, ...extra });
+
+    it("separates outside_cwd reads from tools the readonly profile does not offer", () => {
+      const result = parse([resultWith([
+        { tool_name: "Read", tool_use_id: "a", tool_input: { file_path: "/var/log/Xorg.0.log.old" } },
+        { tool_name: "Read", tool_use_id: "b", tool_input: { file_path: "/etc/hosts" } },
+        { tool_name: "Read", tool_use_id: "c", tool_input: { file_path: "/work/project/src/ok.ts" } },
+        { tool_name: "Glob", tool_use_id: "d", tool_input: { pattern: "~/.config/**" } },
+        { tool_name: "Bash", tool_use_id: "e", tool_input: { command: "journalctl -b --token=hunter2supersecret" } },
+        { tool_name: "ExitPlanMode", tool_use_id: "f", tool_input: { plan: "step one" } },
+        { tool_name: "mcp__other__tool", tool_use_id: "g", tool_input: {} },
+      ])]);
+      expect(result.ok).toBe(true);
+      expect(result.accessDenials).toEqual([
+        { kind: "outside_cwd", tool: "Read", count: 2, sample_target: "/var/log/Xorg.0.log.old" },
+        { kind: "permission_denied", tool: "Read", count: 1, sample_target: "/work/project/src/ok.ts" },
+        { kind: "outside_cwd", tool: "Glob", count: 1, sample_target: "~/.config/**" },
+        { kind: "tool_not_allowed", tool: "Bash", count: 1 },
+        { kind: "tool_not_allowed", tool: "ExitPlanMode", count: 1 },
+        { kind: "permission_denied", tool: "mcp__other__tool", count: 1 },
+      ]);
+      expect(JSON.stringify(result.accessDenials)).not.toContain("journalctl");
+      expect(JSON.stringify(result.accessDenials)).not.toContain("step one");
+    });
+
+    it("keeps the existing warning and adds a --restricted note only for outside_cwd denials", () => {
+      const outside = parse([resultWith([{ tool_name: "Read", tool_use_id: "a", tool_input: { file_path: "/tmp/brief.md" } }])]);
+      expect(outside.warnings).toContain("Claude denied 1 tool call(s): Read.");
+      expect(outside.warnings?.some((warning) => warning.includes("--restricted") && warning.includes("working directory"))).toBe(true);
+      const blocked = parse([resultWith([{ tool_name: "Write", tool_use_id: "a", tool_input: { file_path: "/work/project/a.txt" } }])]);
+      expect(blocked.warnings).toEqual(["Claude denied 1 tool call(s): Write."]);
+      expect(blocked.accessDenials).toEqual([{ kind: "tool_not_allowed", tool: "Write", count: 1 }]);
+    });
+
+    it("uses a correlated tool error that blames --restricted when the path alone is not conclusive", () => {
+      const blameRestricted = [
+        { type: "assistant", message: { id: "m1", content: [{ type: "tool_use", id: "u1", name: "Read", input: { file_path: "linked/escape.txt" } }] } },
+        { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "u1", is_error: true, content: "Path is outside the working directory (--restricted confines the file tools)." }] } },
+      ];
+      const denial = { tool_name: "Read", tool_use_id: "u1", tool_input: { file_path: "linked/escape.txt" } };
+      expect(parse([...blameRestricted, resultWith([denial])]).accessDenials).toEqual([
+        { kind: "outside_cwd", tool: "Read", count: 1, sample_target: "linked/escape.txt" },
+      ]);
+      const unrelated = [
+        blameRestricted[0],
+        { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "u1", is_error: true, content: "File does not exist." }] } },
+      ];
+      expect(parse([...unrelated, resultWith([denial])]).accessDenials).toEqual([
+        { kind: "permission_denied", tool: "Read", count: 1, sample_target: "linked/escape.txt" },
+      ]);
+    });
+
+    it("treats relative escapes as outside and stays silent about path position when cwd is unknown", () => {
+      const escape = { tool_name: "Read", tool_use_id: "a", tool_input: { path: "../../secrets/key.pem" } };
+      expect(parse([resultWith([escape])]).accessDenials?.[0]).toMatchObject({ kind: "outside_cwd" });
+      expect(parse([resultWith([escape])], null).accessDenials?.[0]).toMatchObject({ kind: "permission_denied" });
+      const windows = { tool_name: "Read", tool_use_id: "a", tool_input: { file_path: "C:\\Windows\\win.ini" } };
+      expect(parse([resultWith([windows])]).accessDenials?.[0]).toMatchObject({ kind: "outside_cwd" });
+    });
+
+    it("does not treat a Grep regex pattern as a path, but keeps Glob patterns and Grep paths", () => {
+      const grep = { tool_name: "Grep", tool_use_id: "a", tool_input: { pattern: "/etc/passwd", path: "/work/project/src" } };
+      expect(parse([resultWith([grep])]).accessDenials).toEqual([
+        { kind: "permission_denied", tool: "Grep", count: 1, sample_target: "/work/project/src" },
+      ]);
+      const regexOnly = { tool_name: "Grep", tool_use_id: "a", tool_input: { pattern: "/etc/passwd" } };
+      expect(parse([resultWith([regexOnly])]).accessDenials).toEqual([{ kind: "permission_denied", tool: "Grep", count: 1 }]);
+      const outsidePath = { tool_name: "Grep", tool_use_id: "a", tool_input: { pattern: "TODO", path: "/var/log" } };
+      expect(parse([resultWith([outsidePath])]).accessDenials?.[0]).toMatchObject({ kind: "outside_cwd", tool: "Grep" });
+      const glob = { tool_name: "Glob", tool_use_id: "a", tool_input: { pattern: "/etc/*.conf" } };
+      expect(parse([resultWith([glob])]).accessDenials?.[0]).toMatchObject({ kind: "outside_cwd", tool: "Glob" });
+    });
+
+    it("redacts secrets, truncates samples and bounds the number of groups", () => {
+      const secret = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef";
+      const long = `/var/${"x".repeat(400)}`;
+      const result = parse([resultWith([
+        { tool_name: "Read", tool_use_id: "a", tool_input: { file_path: `/var/${secret}` } },
+        { tool_name: "Read", tool_use_id: "b", tool_input: { file_path: long } },
+        ...Array.from({ length: 30 }, (_, index) => ({ tool_name: `Custom${index}`, tool_use_id: `c${index}`, tool_input: {} })),
+      ])]);
+      const denials = result.accessDenials ?? [];
+      expect(denials.length).toBeLessThanOrEqual(8);
+      expect(JSON.stringify(denials)).not.toContain(secret);
+      expect(denials.every((denial) => (denial.sample_target?.length ?? 0) <= 120)).toBe(true);
+      expect(denials[0]).toMatchObject({ kind: "outside_cwd", tool: "Read", count: 2 });
+    });
+
+    it("reports denials on the error path too and omits the field when nothing was denied", () => {
+      const failed = parse([resultWith([{ tool_name: "Bash", tool_use_id: "a", tool_input: {} }], { is_error: true, result: "could not finish" })],
+        cwd, { ...finishInput, exitCode: 1 });
+      expect(failed.ok).toBe(false);
+      expect(failed.accessDenials).toEqual([{ kind: "tool_not_allowed", tool: "Bash", count: 1 }]);
+      expect(parse([resultWith([])]).accessDenials).toBeUndefined();
+    });
+
+    it("strips the tool_input of every denied call from stdout.log, keeps the rest and survives array-wrapped results", () => {
+      const parser = adapter.createStreamParser({ cwd });
+      const secret = "hunter2supersecret";
+      const denied = { tool_name: "Bash", tool_use_id: "a", tool_input: { command: `journalctl --token=${secret}` } };
+      const line = JSON.stringify(resultWith([denied, { tool_name: "Read", tool_use_id: "b", tool_input: { file_path: "/etc/shadow" } }]));
+      const cleaned = parser.sanitizeLogLine?.(line) ?? line;
+      expect(cleaned).not.toContain(secret);
+      expect(cleaned).not.toContain("/etc/shadow");
+      expect(JSON.parse(cleaned).permission_denials).toEqual([
+        { tool_name: "Bash", tool_use_id: "a", tool_input: "[tool_input omitted from log]" },
+        { tool_name: "Read", tool_use_id: "b", tool_input: "[tool_input omitted from log]" },
+      ]);
+      expect(JSON.parse(cleaned).result).toBe("answer");
+      const wrapped = parser.sanitizeLogLine?.(JSON.stringify([{ type: "system" }, resultWith([denied])])) ?? "";
+      expect(wrapped).not.toContain(secret);
+      const untouched = JSON.stringify(resultWith([]));
+      expect(parser.sanitizeLogLine?.(untouched)).toBe(untouched);
+      const noInput = JSON.stringify(resultWith([{ tool_name: "Write", tool_use_id: "c" }]));
+      expect(parser.sanitizeLogLine?.(noInput)).toBe(noInput);
+    });
+
+    it("sanitizes untyped result objects and results nested in arrays or messages", () => {
+      const parser = adapter.createStreamParser({ cwd });
+      const secret = "hunter2supersecret";
+      const denied = { tool_name: "Bash", tool_use_id: "a", tool_input: { command: `journalctl --token=${secret}` } };
+      const { type: _type, ...untyped } = resultWith([denied]);
+      for (const shape of [untyped, [untyped], { messages: [untyped] }]) {
+        const cleaned = parser.sanitizeLogLine?.(JSON.stringify(shape)) ?? "";
+        expect(cleaned, JSON.stringify(shape)).not.toContain(secret);
+        expect(cleaned).toContain("[tool_input omitted from log]");
+        expect(cleaned).toContain('"tool_use_id":"a"');
+      }
+    });
+
+    it("still drops tool_result bodies from a line that also mentions permission_denials", () => {
+      const parser = adapter.createStreamParser({ cwd });
+      const fileBody = "SECRET-FILE-BODY-9f3a";
+      const event = {
+        type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: fileBody }] },
+        note: "mentions permission_denials", permission_denials: [{ tool_name: "Bash", tool_use_id: "a", tool_input: { command: "cat /etc/shadow" } }],
+      };
+      const cleaned = parser.sanitizeLogLine?.(JSON.stringify(event)) ?? "";
+      expect(cleaned).not.toContain(fileBody);
+      expect(cleaned).not.toContain("/etc/shadow");
+      expect(cleaned).toContain("[tool_result omitted from log]");
+    });
+
+    it("strips tool_input from pretty-printed multi-line result output, line by line", () => {
+      const parser = adapter.createStreamParser({ cwd });
+      const secret = "hunter2supersecret";
+      const result = resultWith([
+        { tool_name: "Bash", tool_use_id: "a", tool_input: { command: `journalctl --token=${secret}`, nested: { deep: ["/etc/shadow", { x: "}]\"" }] } } },
+        { tool_name: "Read", tool_use_id: "b", tool_input: "/etc/gshadow" },
+        { tool_name: "Write", tool_use_id: "c" },
+      ], { result: "answer with {braces} and [brackets]" });
+      const cleaned = JSON.stringify(result, null, 2).split("\n").map((line) => parser.sanitizeLogLine?.(line) ?? line);
+      const joined = cleaned.join("\n");
+      expect(joined).not.toContain(secret);
+      expect(joined).not.toContain("/etc/shadow");
+      expect(joined).not.toContain("/etc/gshadow");
+      // What is left is still the same JSON document, with the inputs replaced and everything else intact.
+      const reparsed = JSON.parse(joined);
+      expect(reparsed.result).toBe("answer with {braces} and [brackets]");
+      expect(reparsed.permission_denials).toEqual([
+        { tool_name: "Bash", tool_use_id: "a", tool_input: "[tool_input omitted from log]" },
+        { tool_name: "Read", tool_use_id: "b", tool_input: "[tool_input omitted from log]" },
+        { tool_name: "Write", tool_use_id: "c" },
+      ]);
+      // The scrubber is back to normal afterwards: an ordinary line passes through verbatim.
+      expect(parser.sanitizeLogLine?.('{"type":"system"}')).toBe('{"type":"system"}');
+    });
+
+    it("scrubs tool_result bodies inside buffered event arrays and tracks permission_denials across line breaks before `[`", () => {
+      const parser = adapter.createStreamParser({ cwd });
+      const fileSecret = "BUFFERED-ARRAY-SECRET-4411";
+      const bashSecret = "NEWLINE-ARRAY-SECRET-7722";
+      const arrayLine = JSON.stringify([
+        { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: fileSecret }] } },
+        resultWith([{ tool_name: "Bash", tool_use_id: "b1", tool_input: { command: `echo ${bashSecret}` } }]),
+      ]);
+      const cleanedArray = parser.sanitizeLogLine?.(arrayLine) ?? "";
+      expect(cleanedArray).not.toContain(fileSecret);
+      expect(cleanedArray).not.toContain(bashSecret);
+      expect(cleanedArray).toContain("[tool_result omitted from log]");
+      expect(cleanedArray).toContain("[tool_input omitted from log]");
+
+      const splitLines = [
+        "{",
+        '  "type": "result",',
+        '  "permission_denials":',
+        "  [",
+        "    {",
+        '      "tool_name": "Bash",',
+        '      "tool_use_id": "b2",',
+        '      "tool_input": {',
+        `        "command": "curl ${bashSecret}"`,
+        "      }",
+        "    }",
+        "  ]",
+        "}",
+      ];
+      const cleanedSplit = splitLines.map((line) => parser.sanitizeLogLine?.(line) ?? line).join("\n");
+      expect(cleanedSplit).not.toContain(bashSecret);
+      expect(JSON.parse(cleanedSplit).permission_denials).toEqual([
+        { tool_name: "Bash", tool_use_id: "b2", tool_input: "[tool_input omitted from log]" },
+      ]);
+    });
+
+    it("bounds and redacts the legacy denial warning without losing the exact count", () => {
+      const secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+      const denials = [
+        { tool_name: `tool ${secret}`, tool_use_id: "x" },
+        { tool_name: "T".repeat(500), tool_use_id: "y" },
+        ...Array.from({ length: 40 }, (_, index) => ({ tool_name: `tool_${index}`, tool_use_id: `u${index}` })),
+      ];
+      const [warning] = parse([resultWith(denials)]).warnings ?? [];
+      expect(warning).toMatch(/^Claude denied 42 tool call\(s\): /);
+      expect(warning).not.toContain(secret);
+      expect(warning).not.toContain("T".repeat(100));
+      expect((warning.match(/tool_\d+/g) ?? []).length).toBeLessThanOrEqual(8);
+      expect(warning.length).toBeLessThan(700);
+    });
+
+    it("does not classify readonly confinement for a write-mode run", () => {
+      const parser = adapter.createStreamParser({ cwd, mode: "write" });
+      parser.pushLine(JSON.stringify(resultWith([
+        { tool_name: "Read", tool_use_id: "a", tool_input: { file_path: "/etc/hosts" } },
+        { tool_name: "Bash", tool_use_id: "b", tool_input: { command: "ls" } },
+      ])));
+      const result = parser.finish(finishInput);
+      const kinds = (result.accessDenials ?? []).map((denial) => denial.kind);
+      expect(kinds).not.toContain("outside_cwd");
+      expect(kinds).not.toContain("tool_not_allowed");
+      expect(result.warnings?.join("\n") ?? "").not.toContain("--restricted");
+      expect(result.warnings).toContain("Claude denied 2 tool call(s): Read, Bash.");
+    });
+
+    it("scrubs assistant tool_use inputs, key-before-colon line breaks, multi-line tool_result, deep subtrees, and truncated fallbacks", () => {
+      const parser = adapter.createStreamParser({ cwd, mode: "readonly" });
+      const secret = "SECRET_CMD_TOKEN_987654";
+
+      // Single-line assistant tool_use input is scrubbed before hitting stdout.log.
+      const toolUseLine = JSON.stringify({
+        type: "assistant",
+        message: { role: "assistant", content: [{ type: "tool_use", id: "u1", name: "Bash", input: { command: `curl ${secret}` } }] },
+      });
+      const scrubbedUse = parser.sanitizeLogLine!(toolUseLine);
+      expect(scrubbedUse).not.toContain(secret);
+      expect(JSON.parse(scrubbedUse).message.content[0].input).toBe("[tool_input omitted from log]");
+
+      // Multi-line JSON with newline between key and `:` for permission_denials, tool_input, tool_result, and tool_use_result.
+      const multiLines = [
+        "{",
+        '  "type": "user",',
+        '  "message": {',
+        '    "content": [',
+        "      {",
+        '        "type": "tool_result",',
+        '        "tool_use_id": "t1",',
+        '        "content"',
+        "        :",
+        `        "BODY_${secret}"`,
+        "      },",
+        "      {",
+        '        "type": "tool_use",',
+        '        "name": "Bash",',
+        '        "input"',
+        "        :",
+        "        {",
+        `          "command": "echo ${secret}"`,
+        "        }",
+        "      }",
+        "    ]",
+        "  },",
+        '  "tool_use_result"',
+        "  :",
+        `  { "stdout": "${secret}" },`,
+        '  "permission_denials"',
+        "  :",
+        "  [",
+        "    {",
+        '      "tool_name": "Bash",',
+        '      "tool_use_id": "b9",',
+        '      "tool_input"',
+        "      :",
+        "      {",
+        `        "command": "wget ${secret}"`,
+        "      }",
+        "    }",
+        "  ]",
+        "}",
+      ];
+      const cleanedMulti = multiLines.map((l) => parser.sanitizeLogLine!(l)).join("\n");
+      expect(cleanedMulti).not.toContain(secret);
+      const parsedMulti = JSON.parse(cleanedMulti);
+      expect(parsedMulti.message.content[0].content).toBe("[tool_result omitted from log]");
+      expect(parsedMulti.message.content[1].input).toBe("[tool_input omitted from log]");
+      expect(parsedMulti.tool_use_result).toBe("[tool_result omitted from log]");
+      expect(parsedMulti.permission_denials[0].tool_input).toBe("[tool_input omitted from log]");
+
+      // Deeply nested object past MAX_SCRUB_DEPTH fails closed instead of returning raw subtree.
+      let deep: Record<string, unknown> = { tool_input: { command: secret } };
+      for (let i = 0; i < 40; i += 1) deep = { nested: deep };
+      const scrubbedDeep = parser.sanitizeLogLine!(JSON.stringify(deep));
+      expect(scrubbedDeep).not.toContain(secret);
+
+      // Single-line denial object nested inside a multi-line permission_denials array must stay in the outer container context.
+      const nestedSingleLineParser = adapter.createStreamParser({ cwd, mode: "readonly" });
+      const nestedSingleLine = [
+        "{",
+        '  "type": "result",',
+        '  "permission_denials": [',
+        `    {"tool_name": "Bash", "tool_use_id": "b1", "tool_input": {"command": "curl ${secret}"}},`,
+        `    {"tool_name": "Bash", "tool_use_id": "b2", "tool_input": {"command": "wget ${secret}"}}`,
+        "  ]",
+        "}",
+      ].map((l) => nestedSingleLineParser.sanitizeLogLine!(l)).join("\n");
+      expect(nestedSingleLine).not.toContain(secret);
+      expect(JSON.parse(nestedSingleLine).permission_denials).toEqual([
+        { tool_name: "Bash", tool_use_id: "b1", tool_input: "[tool_input omitted from log]" },
+        { tool_name: "Bash", tool_use_id: "b2", tool_input: "[tool_input omitted from log]" },
+      ]);
+
+      // Truncated multi-line result with split key/colon on BOTH exit paths must not leak tool_input into raw_error or summary.
+      const splitTruncatedLines = [
+        "{",
+        '  "type": "result",',
+        '  "permission_denials": [',
+        "    {",
+        '      "tool_name": "Bash",',
+        '      "tool_input"',
+        "      :",
+        "      {",
+        `        "command": "curl ${secret}"`,
+      ];
+      const truncatedParser = adapter.createStreamParser({ cwd, mode: "readonly" });
+      for (const l of splitTruncatedLines) truncatedParser.pushLine(l);
+      const failed = truncatedParser.finish({ ...finishInput, exitCode: 1 });
+      expect(failed.ok).toBe(false);
+      expect(JSON.stringify(failed)).not.toContain(secret);
+      // Also check clean-exit truncated fallback (degradedOrParseError path).
+      const cleanTrunc = adapter.createStreamParser({ cwd, mode: "readonly" });
+      for (const l of splitTruncatedLines) cleanTrunc.pushLine(l);
+      const parsedClean = cleanTrunc.finish(finishInput);
+      expect(JSON.stringify(parsedClean)).not.toContain(secret);
+
+      // A nested single-line object shaped like a final result inside a multi-line `tool_input` must NOT be parsed as
+      // a top-level event/result or leak into summary / raw_error on either exit path.
+      const nestedResultLikeLines = [
+        "{",
+        '  "type": "result",',
+        '  "permission_denials": [',
+        "    {",
+        '      "tool_name": "Bash",',
+        '      "tool_input":',
+        `      {"type": "result", "result": "LEAKED_${secret}", "is_error": true}`,
+      ];
+      for (const exitCode of [1, 0]) {
+        const nestedParser = adapter.createStreamParser({ cwd, mode: "readonly" });
+        for (const l of nestedResultLikeLines) nestedParser.pushLine(l);
+        const parsed = nestedParser.finish({ ...finishInput, exitCode });
+        expect(JSON.stringify(parsed), `exitCode=${exitCode}`).not.toContain(secret);
+      }
+    });
+
+    it("does not strip glob metacharacters from literal Read or Grep paths inside bracketed directories", () => {
+      const bracketCwd = "/tmp/demo[copy]";
+      const parser = adapter.createStreamParser({ cwd: bracketCwd, mode: "readonly" });
+      parser.pushLine(JSON.stringify(resultWith([
+        { tool_name: "Read", tool_use_id: "r1", tool_input: { file_path: "/tmp/demo[copy]/src/file.ts" } },
+        { tool_name: "Grep", tool_use_id: "g1", tool_input: { path: "/tmp/demo[copy]/src", pattern: "foo" } },
+        { tool_name: "Glob", tool_use_id: "gl1", tool_input: { pattern: "/etc/*.conf" } },
+      ])));
+      const result = parser.finish(finishInput);
+      expect(result.accessDenials).toEqual([
+        { kind: "permission_denied", tool: "Read", count: 1, sample_target: "/tmp/demo[copy]/src/file.ts" },
+        { kind: "permission_denied", tool: "Grep", count: 1, sample_target: "/tmp/demo[copy]/src" },
+        { kind: "outside_cwd", tool: "Glob", count: 1, sample_target: "/etc/*.conf" },
+      ]);
+    });
   });
 
   it("maps is_error auth failures to AUTH_REQUIRED", async () => {
@@ -386,10 +808,11 @@ describe("Codex adapter", () => {
       "-C", input.cwd, "-m", "codex-cli-model", "-s", "read-only",
       "-c", 'model_reasoning_effort="high"',
       "-o", outputFile,
-      "-c", "mcp_servers={}",
       "--skip-git-repo-check",
       "-c", 'developer_instructions="line1\\n\\"quoted\\""',
       "--foo",
+      // The MCP override follows the user's own arguments, so no later `-c` table can replace it.
+      "-c", "mcp_servers={}",
       "-",
     ]);
     expect(invocation.outputFile).toBe(outputFile);
@@ -449,6 +872,7 @@ describe("DSH adapter", () => {
     });
     const invocation = await adapter.buildInvocation(input);
     const patchPath = join(input.jobDir, "dsh-patch.yml");
+    // dsh hands everything from `--json` on to the booted app, so the policy patch (after any of the user's) must precede it.
     expect(invocation.args).toEqual([
       "--profile", "headless", "--patch", patchPath, "--json",
       "--permission-mode", "workspace-write", "--approval-policy", "never", "-",
@@ -658,7 +1082,10 @@ describe("Pi adapter", () => {
   });
 
   it("warns about unsandboxed write mode and honours inheritMcp", async () => {
-    const invocation = await adapter.buildInvocation(makeInput("pi", { mode: "write", inheritMcp: true }));
+    // An empty agent directory: the inherited Pi MCP config is read (to keep agent-router out), never the host's own.
+    const agentDir = join(root, "pi-agent-empty");
+    mkdirSync(agentDir, { recursive: true });
+    const invocation = await adapter.buildInvocation({ ...makeInput("pi", { mode: "write", inheritMcp: true }), env: { PI_CODING_AGENT_DIR: agentDir } });
     expect(invocation.warnings).toEqual([PI_UNSANDBOXED_WRITE_WARNING]);
     expect(invocation.args).not.toContain("--tools");
     expect(invocation.args).not.toContain("--no-mcp");

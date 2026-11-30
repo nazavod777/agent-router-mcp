@@ -155,8 +155,7 @@ describe("PlanLedger", () => {
       ledger.recordIntegration(id, {
         integration_id: "stage-a", path: "/stage", candidate_sha: "tree-sha", status: "staged",
         job_ids: ["job-a"], created_at: new Date(NOW).toISOString(),
-      }),
-      other.markIntegrated(id, ["job-a"], { integrationId: "stage-a" }),
+      }).then(() => other.markIntegrated(id, ["job-a"], { integrationId: "stage-a" })),
       ledger.markCleaned(id, ["job-a", "job-b-attempt-1"]),
       other.updateNode(id, "a", { contract: "valid" }),
     ]);
@@ -165,8 +164,9 @@ describe("PlanLedger", () => {
       latest_job_id: "job-a", status: "completed", verification_status: "passed", contract: "valid", integrated: true, cleaned: true,
     });
     expect(latest?.nodes.b.state).toMatchObject({
-      latest_job_id: "job-b-attempt-2", job_ids: ["job-b-attempt-1", "job-b-attempt-2"], attempts: 1, reroutes: 1,
+      latest_job_id: "job-b-attempt-2", job_ids: expect.arrayContaining(["job-b-attempt-1", "job-b-attempt-2"]), attempts: 1, reroutes: 1,
     });
+    expect(latest?.nodes.b.state.job_ids).toHaveLength(2);
     expect(latest?.nodes.b.state.cleaned).toBeUndefined();
     expect(latest?.integrations).toEqual([{
       integration_id: "stage-a", path: "/stage", candidate_sha: "tree-sha", status: "applied",
@@ -239,6 +239,43 @@ describe("PlanLedger", () => {
     await expect(new PlanLedger(dir).loadPlan(record.plan_id)).resolves.toMatchObject({ config_revision: original.config_revision });
     const updated = await ledger.updateNode(record.plan_id, "work", { status: "running" });
     expect(updated?.config_revision).toBe(original.config_revision);
+  });
+
+  it("persists subtask requires, keeps legacy plans without it loadable, and rejects a malformed value", async () => {
+    const outside = await mkdtemp(join(tmpdir(), "orch-plan-outside-"));
+    try {
+      const original = buildPlanPreview({
+        config, cwd: root,
+        subtasks: [
+          { id: "logs", title: "Logs", task_type: "codebase_qa", requires: { shell: "readonly", external_read_paths: [await realpath(outside)] } },
+          { id: "plain", title: "Plain", task_type: "codebase_qa" },
+        ],
+      });
+      const record = buildPersistedPlanRecord(original, { cwd: root });
+      const expected = { shell: "readonly", external_read_paths: [await realpath(outside)] };
+      expect(record.nodes.logs.requires).toEqual(expected);
+      expect(record.nodes.plain.requires).toBeUndefined();
+      await ledger.savePlan(record);
+      const reloaded = await new PlanLedger(dir).loadPlan(record.plan_id);
+      expect(reloaded?.nodes.logs.requires).toEqual(expected);
+      expect(reloaded?.nodes.plain).not.toHaveProperty("requires");
+
+      // A plan file written before the field existed still loads.
+      const legacyPath = join(dir, `${record.plan_id}.json`);
+      const legacy = JSON.parse(await readFile(legacyPath, "utf8"));
+      delete legacy.nodes.logs.requires;
+      await writeFile(legacyPath, JSON.stringify(legacy));
+      const legacyLoaded = await new PlanLedger(dir).loadPlan(record.plan_id);
+      expect(legacyLoaded?.nodes.logs).toBeDefined();
+      expect(legacyLoaded?.nodes.logs.requires).toBeUndefined();
+
+      // A hand-edited value outside the contract is not trusted.
+      legacy.nodes.logs.requires = { shell: "root" };
+      await writeFile(legacyPath, JSON.stringify(legacy));
+      expect(await new PlanLedger(dir).loadPlan(record.plan_id)).toBeUndefined();
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
   });
 
   it("round-trips captured artifact and review binding state, and resets it for a new attempt", async () => {

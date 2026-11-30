@@ -1,6 +1,25 @@
 import { z } from "zod";
 import { DRIVER_KINDS, DRIVER_METADATA, LEGACY_WRITE_PERMISSION_MODES } from "../drivers.js";
 
+/** Longest MCP server name an allowlist entry may hold. */
+export const MAX_MCP_ALLOWLIST_NAME_CHARS = 128;
+/** Most MCP server names one allowlist may hold. */
+export const MAX_MCP_ALLOWLIST_ENTRIES = 64;
+
+/** Trimmed names in first-seen order without repeats. */
+function dedupePreservingOrder(names: readonly string[]): string[] {
+  return [...new Set(names)];
+}
+
+/**
+ * MCP server names a write-mode worker may load (every other server is switched off). Entries are trimmed; an empty or
+ * whitespace-only entry is rejected, and repeats are dropped in first-seen order. The orchestrator's own server is never
+ * allowed, whatever this list holds.
+ */
+export const McpAllowlistSchema = z.array(z.string().trim().min(1).max(MAX_MCP_ALLOWLIST_NAME_CHARS))
+  .max(MAX_MCP_ALLOWLIST_ENTRIES)
+  .transform(dedupePreservingOrder);
+
 export const DefaultsSchema = z.strictObject({
   locale: z.enum(["en", "ru"]).default("en"),
   stale_after_days: z.number().int().positive().default(90),
@@ -14,6 +33,8 @@ export const DefaultsSchema = z.strictObject({
   max_log_bytes_per_job: z.number().int().positive().default(10485760),
   orch_max_depth: z.number().int().min(0).default(1),
   inherit_mcp: z.boolean().default(false),
+  /** Write-mode workers load only these MCP servers (never the orchestrator itself); unset means `inherit_mcp` decides. */
+  mcp_allowlist: McpAllowlistSchema.optional(),
   require_plan_id: z.boolean().default(false),
   allow_unsandboxed_write: z.boolean().default(true),
   /** 0 = auto self-calibrating hold cap; 1..600 = explicit per-call hold cap for orch_status waits, in seconds. */
@@ -81,6 +102,8 @@ export const HarnessSchema = z.strictObject({
   default_upstream_provider: z.string().optional(),
   write_permission_mode: z.string().min(1).max(64).optional(),
   inherit_mcp: z.boolean().optional(),
+  /** Overrides `defaults.mcp_allowlist` for this harness. */
+  mcp_allowlist: McpAllowlistSchema.optional(),
   extra_args: z.array(z.string()).optional(),
   /** Per-harness cap on parallel jobs; overrides what the CLI's own config states. */
   max_concurrency: z.number().int().min(1).max(64).optional(),
@@ -145,7 +168,8 @@ export const ModelSchema = z.strictObject({
 
 /** Optional fields a sparse override may clear again through `_unset`, so an inherited value can be removed. */
 export const HARNESS_UNSETTABLE_FIELDS = [
-  "profile", "default_upstream_provider", "write_permission_mode", "inherit_mcp", "extra_args", "max_concurrency", "model_discovery",
+  "profile", "default_upstream_provider", "write_permission_mode", "inherit_mcp", "mcp_allowlist", "extra_args", "max_concurrency",
+  "model_discovery",
 ] as const;
 export const MODEL_UNSETTABLE_FIELDS = [
   "cli_model", "cli_provider", "vendor_family", "context_window", "checked_at", "source", "metadata_quality", "discovered_at",

@@ -453,7 +453,8 @@ describe("OpenCode adapter", () => {
       const invocation = await adapter.buildInvocation(adapterInput("opencode", { env: envWith({ OPENCODE_CONFIG_CONTENT: content }) }));
       const config = inlineConfig(invocation);
       expect(config.theme).toBe("dark");
-      expect(config.mcp).toEqual({ docs: { type: "remote", url: "https://docs.example.test/mcp", enabled: false } });
+      // OpenCode replaces a server's whole definition, so the switched-off entry is a complete placeholder, not the old fields.
+      expect(config.mcp).toEqual({ docs: { type: "local", command: ["orch-disabled-mcp-server"], enabled: false } });
       expect(invocation.warnings.join(" ")).not.toContain("OPENCODE_CONFIG_CONTENT");
     });
 
@@ -510,12 +511,13 @@ describe("OpenCode adapter", () => {
       });
       const config = inlineConfig(await adapter.buildInvocation(adapterInput("opencode", { env: envWith({ OPENCODE_CONFIG_CONTENT: inline }) })));
       expect(config.keep).toEqual({ me: true });
-      expect(config.mcp.legacy).toEqual({ enabled: false });
-      expect(config.mcp.inlineV1).toEqual({ type: "remote", url: "https://v1.example.test", enabled: false });
+      const offV1 = { type: "local", command: ["orch-disabled-mcp-server"], enabled: false };
+      expect(config.mcp.legacy).toEqual(offV1);
+      expect(config.mcp.inlineV1).toEqual(offV1);
       expect(config.mcp.enabled).toBeUndefined();
-      // V2 gets both spellings of "off"; nothing is copied from the file.
-      expect(config.mcp.servers.modern).toEqual({ enabled: false, disabled: true });
-      expect(config.mcp.servers.inlineV2).toEqual({ type: "remote", url: "https://v2.example.test", headers: { a: "b" }, enabled: false, disabled: true });
+      // V2 gets both spellings of "off"; nothing is copied from the file or the inline entry.
+      expect(config.mcp.servers.modern).toEqual({ ...offV1, disabled: true });
+      expect(config.mcp.servers.inlineV2).toEqual({ ...offV1, disabled: true });
       // `servers` is the V2 table, never a V1 server of its own.
       expect(config.mcp.servers.enabled).toBeUndefined();
       expect(Object.keys(config.mcp.servers).sort()).toEqual(["inlineV2", "modern"]);
@@ -524,13 +526,16 @@ describe("OpenCode adapter", () => {
     it("does not add a V2 'servers' table to a V1-only setup", async () => {
       writeConfig(configDir, "opencode.json", JSON.stringify({ mcp: { legacy: { type: "local", command: ["x"] } } }));
       const config = inlineConfig(await adapter.buildInvocation(adapterInput("opencode", { env: envWith() })));
-      expect(config.mcp).toEqual({ legacy: { enabled: false } });
+      expect(config.mcp).toEqual({ legacy: { type: "local", command: ["orch-disabled-mcp-server"], enabled: false } });
     });
 
-    it("leaves MCP alone when it is inherited in write mode", async () => {
-      writeConfig(configDir, "opencode.json", "{ not even json");
+    it("leaves MCP alone when it is inherited in write mode, but refuses a config it cannot read (an orchestrator entry could hide in it)", async () => {
+      writeConfig(configDir, "opencode.json", JSON.stringify({ mcp: { github: { type: "local", command: ["gh"] } } }));
       const invocation = await adapter.buildInvocation(adapterInput("opencode", { env: envWith(), mode: "write", inheritMcp: true, allowUnsandboxedWrite: true }));
       expect(inlineConfig(invocation).mcp).toBeUndefined();
+      writeConfig(configDir, "opencode.json", "{ not even json");
+      await expect(adapter.buildInvocation(adapterInput("opencode", { env: envWith(), mode: "write", inheritMcp: true, allowUnsandboxedWrite: true })))
+        .rejects.toMatchObject({ code: "SANDBOX_POLICY_VIOLATION", message: expect.stringContaining("inherit_mcp is true") });
     });
 
     it("reads OPENCODE_CONFIG and the global directory from the snapshot", async () => {
@@ -701,6 +706,8 @@ describe("OpenCode adapter", () => {
 // 3. DSH
 // ---------------------------------------------------------------------------
 describe("DSH home patch", () => {
+  /** The profile's bundle layers as DSH composes them: none with an MCP plugin, so only the home patch is under test. */
+  const NO_BUNDLE_LAYERS = { dumpDefaultConfig: async () => "[]" };
   let dshHome: string;
   const adapter = new DshAdapter();
 
@@ -713,7 +720,7 @@ describe("DSH home patch", () => {
   const pluginList = (count: number, prefix = "mcp-p") => Array.from({ length: count }, (_, index) => `- id: ${prefix}${index}`).join("\n");
 
   it("returns no plugins when the patch file is missing", async () => {
-    expect(await readConfiguredMcpPluginIds({ DSH_HOME: dshHome })).toEqual([]);
+    expect(await readConfiguredMcpPluginIds({ DSH_HOME: dshHome }, undefined, NO_BUNDLE_LAYERS)).toEqual([]);
     const patch = patchOf(await adapter.buildInvocation(adapterInput("dsh", { env: { DSH_HOME: dshHome } })));
     expect(patch).toContain("id: mcp-resources");
     expect(patch).toContain("id: mcp-orchestrator");
@@ -721,7 +728,7 @@ describe("DSH home patch", () => {
 
   it("finds top-level and inserted mcp-* plugins and ignores other ids", async () => {
     writeConfig(dshHome, "cordis.patch.yml", "- id: mcp-github\n- id: tool-subagent\n- id: group\n  insert:\n    - id: mcp-nested.v1\n    - id: not-mcp\n");
-    expect((await readConfiguredMcpPluginIds({ DSH_HOME: dshHome })).sort()).toEqual(["mcp-github", "mcp-nested.v1"]);
+    expect((await readConfiguredMcpPluginIds({ DSH_HOME: dshHome }, undefined, NO_BUNDLE_LAYERS)).sort()).toEqual(["mcp-github", "mcp-nested.v1"]);
   });
 
   it("reads DSH_HOME from input.env, not from process.env", async () => {
@@ -741,7 +748,7 @@ describe("DSH home patch", () => {
   ])("fails closed on %s", async (_label, content) => {
     writeConfig(dshHome, "cordis.patch.yml", content);
     const env = { DSH_HOME: dshHome };
-    await expect(readConfiguredMcpPluginIds(env)).rejects.toMatchObject({ code: "SANDBOX_POLICY_VIOLATION", retryable: false });
+    await expect(readConfiguredMcpPluginIds(env, undefined, NO_BUNDLE_LAYERS)).rejects.toMatchObject({ code: "SANDBOX_POLICY_VIOLATION", retryable: false });
     const error = await rejection(adapter.buildInvocation(adapterInput("dsh", { env })));
     expect(error).toMatchObject({ code: "SANDBOX_POLICY_VIOLATION", retryable: false });
     expect(error.message).toContain("cordis.patch.yml");
@@ -749,24 +756,37 @@ describe("DSH home patch", () => {
 
   it("fails closed when the patch path is not a regular file", async () => {
     mkdirSync(join(dshHome, "cordis.patch.yml"));
-    await expect(readConfiguredMcpPluginIds({ DSH_HOME: dshHome })).rejects.toMatchObject({ code: "SANDBOX_POLICY_VIOLATION" });
+    await expect(readConfiguredMcpPluginIds({ DSH_HOME: dshHome }, undefined, NO_BUNDLE_LAYERS)).rejects.toMatchObject({ code: "SANDBOX_POLICY_VIOLATION" });
   });
 
   it("does not quote parser output in the refusal", async () => {
     writeConfig(dshHome, "cordis.patch.yml", "- id: [leak-canary-77x\n");
-    const error = await rejection(readConfiguredMcpPluginIds({ DSH_HOME: dshHome }));
+    const error = await rejection(readConfiguredMcpPluginIds({ DSH_HOME: dshHome }, undefined, NO_BUNDLE_LAYERS));
     expect(error.message).not.toContain("leak-canary-77x");
   });
 
   it("accepts exactly 64 distinct plugins, counting a repeated id once", async () => {
     writeConfig(dshHome, "cordis.patch.yml", `${pluginList(64)}\n- id: mcp-p0\n`);
-    expect(await readConfiguredMcpPluginIds({ DSH_HOME: dshHome })).toHaveLength(64);
+    expect(await readConfiguredMcpPluginIds({ DSH_HOME: dshHome }, undefined, NO_BUNDLE_LAYERS)).toHaveLength(64);
   });
 
-  it("does not read the patch when MCP is inherited", async () => {
-    writeConfig(dshHome, "cordis.patch.yml", "- id: [broken");
-    const invocation = await adapter.buildInvocation(adapterInput("dsh", { env: { DSH_HOME: dshHome }, inheritMcp: true }));
+  it("runs a write job that inherits MCP switching only the orchestrator plugin off, and refuses one whose patch is broken", async () => {
+    writeConfig(dshHome, "cordis.patch.yml", "- id: mcp-github\n");
+    const invocation = await adapter.buildInvocation(adapterInput("dsh", {
+      env: { DSH_HOME: dshHome }, inheritMcp: true, mode: "write", isGitRepo: true,
+    }));
     expect(patchOf(invocation)).not.toContain("mcp-resources");
+    expect(patchOf(invocation)).not.toContain("mcp-github");
+    expect(patchOf(invocation)).toContain("mcp-orchestrator");
+    writeConfig(dshHome, "cordis.patch.yml", "- id: [broken");
+    await expect(adapter.buildInvocation(adapterInput("dsh", { env: { DSH_HOME: dshHome }, inheritMcp: true, mode: "write", isGitRepo: true })))
+      .rejects.toMatchObject({ code: "SANDBOX_POLICY_VIOLATION", message: expect.stringContaining("inherit_mcp is true") });
+  });
+
+  it("still refuses a readonly job with inherit_mcp = true when the patch is broken: readonly never loads MCP", async () => {
+    writeConfig(dshHome, "cordis.patch.yml", "- id: [broken");
+    await expect(adapter.buildInvocation(adapterInput("dsh", { env: { DSH_HOME: dshHome }, inheritMcp: true })))
+      .rejects.toMatchObject({ code: "SANDBOX_POLICY_VIOLATION" });
   });
 });
 

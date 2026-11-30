@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import type { HarnessConfig, ModelConfig } from "../config/schema.js";
 import type { NormalizedActionEvent } from "../runtime/stuck-detector.js";
 import type {
+  AccessDenial,
   DriverKind,
+  EcosystemEnvelope,
+  ExecutionEnvelope,
   HarnessHealth,
   LiveProgressStats,
   ProgressCheckpoint,
@@ -37,6 +40,12 @@ export interface BuildInvocationInput {
   /** Private 0700 directory for per-job temp files (system prompt, -o file, dsh patch). */
   jobDir: string;
   inheritMcp: boolean;
+  /**
+   * Write mode with `inheritMcp: true` only: load just these MCP servers and switch every other one off (the orchestrator
+   * itself is never loaded). Absent means every configured server except the orchestrator; empty means none. A readonly
+   * run ignores it and loads no MCP server at all. A driver that cannot filter servers one by one refuses a non-empty list.
+   */
+  mcpAllowlist?: readonly string[];
   /**
    * `defaults.allow_unsandboxed_write`. A write run refuses extra_args that drop the sandbox or approvals unless this is
    * `true`; omitted means "not allowed" (fail closed).
@@ -133,6 +142,8 @@ export interface ParsedAdapterResult {
   parseDegraded?: boolean;
   error?: StructuredError;
   warnings?: string[];
+  /** Redacted, bounded groups of denied tool calls, when the CLI reported typed denials. */
+  accessDenials?: AccessDenial[];
 }
 
 export interface AdapterStreamParser {
@@ -167,11 +178,19 @@ export interface AdapterStreamParser {
 export interface StreamParserOptions {
   /** Job-scoped secrets redacted before any clip, in addition to the process-wide registry (which is bounded and can evict). */
   extraSecrets?: string[];
+  /** The job's working directory; lets a parser tell a path inside it from one outside. */
+  cwd?: string;
+  /** The job's run mode; confinement classifications only apply to the readonly profile. */
+  mode?: RunMode;
 }
 
 export interface CliAdapter {
   readonly driver: DriverKind;
   readonly securityGuarantees: Record<RunMode, SecurityGuarantee>;
+  /** What a run of this driver can read and execute, per mode; declared next to `securityGuarantees`. */
+  readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope>;
+  /** Which parts of the CLI's own ecosystem a run keeps, per mode; declare only what the built argv enforces. */
+  readonly ecosystemEnvelopes: Record<RunMode, EcosystemEnvelope>;
   mapEffort(effort: string): string;
   probe(harnessId: string, harness: HarnessConfig, options?: { timeoutMs?: number }): Promise<HarnessHealth>;
   buildInvocation(input: BuildInvocationInput): Promise<BuiltInvocation>;

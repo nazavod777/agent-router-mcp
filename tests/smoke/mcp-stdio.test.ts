@@ -1,8 +1,8 @@
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -159,6 +159,7 @@ function isAlive(pid: number): boolean {
 
 describe("agrmcp mcp over real stdio", () => {
   let directory: string;
+  let binDirectory: string;
   let configPath: string;
   let stateDir: string;
   let mockPidPath: string;
@@ -179,10 +180,14 @@ describe("agrmcp mcp over real stdio", () => {
     releasePath = join(directory, "release");
     protocolErrors = [];
     diagnostics = "";
-    const mock = join(directory, "mock-codex.cjs");
-    await writeFile(mock, MOCK_CODEX, { mode: 0o700 });
+    await writeFile(join(directory, "mock-codex.cjs"), MOCK_CODEX, { mode: 0o700 });
+    // The default harness runs the stock-named `codex` from a PATH directory: a binary given by path is a wrapper, whose
+    // readonly envelope is deliberately unverified, and these tests exercise the stock envelope.
+    binDirectory = join(directory, "bin");
+    await mkdir(binDirectory);
+    await writeFile(join(binDirectory, "codex"), MOCK_CODEX, { mode: 0o700 });
     const harnesses = Object.fromEntries(Object.keys(DEFAULT_CATALOG.harnesses).map((id) => [
-      id, id === "codex" ? { binary: mock } : { enabled: false },
+      id, id === "codex" ? {} : { enabled: false },
     ]));
     await writeFile(configPath, stringify({ defaults: { max_concurrency: 1 }, harnesses }));
   });
@@ -199,11 +204,14 @@ describe("agrmcp mcp over real stdio", () => {
 
   async function connect(options: {
     depth?: string; observeExit?: boolean; progressIntervalMs?: number; savedPlanLog?: string;
+    /** PATH entries after the stub directory; defaults to the developer's PATH (which may hold a real CLI). */
+    pathAfterStubs?: string;
   } = {}): Promise<StdioClientTransport> {
     const args = [CLI, "mcp"];
     const env: Record<string, string> = {
       ORCH_MODELS_PATH: configPath, ORCH_STATE_DIR: stateDir, ORCH_ALLOWED_ROOTS: directory,
       ORCH_SMOKE_PID: mockPidPath, ORCH_SMOKE_RELEASE: releasePath, ORCH_SMOKE_TOKEN: TOKEN,
+      PATH: `${binDirectory}${delimiter}${options.pathAfterStubs ?? process.env.PATH ?? ""}`,
       // Keeps CLI limit discovery away from the developer's real Codex config.
       CODEX_HOME: join(directory, "codex-home"),
     };
@@ -293,6 +301,11 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     expect(instructions).toMatch(/orch_run\(\{plan_id,launch:"ready"\}\)[^\n]*orch_cancel\(\{plan_id\}\)[^\n]*pause auto-advance/);
     expect(instructions).toMatch(/plan_progress[^\n]*next_actions[^\n]*structured verdicts[^\n]*judge_label_map[^\n]*stall_signal/);
     expect(instructions).toMatch(/check -> stage -> verify -> apply or discard[^\n]*orch_integrate[^\n]*Verify[^\n]*Apply leaves uncommitted changes/);
+    expect(instructions).toMatch(/never N subtasks dealt 1-per-model with overrides[^\n]*workflow\.deliverables[^\n]*"per_deliverable"[^\n]*"unified"[^\n]*research_review[^\n]*visual_review[^\n]*explorer_roles[^\n]*peer_route_skew[^\n]*peer_single_pass/);
+    const mcpLines = (instructions ?? "").split("\n").filter((line) => /^MCP:/.test(line));
+    expect(mcpLines).toHaveLength(1);
+    expect(mcpLines[0]).not.toMatch(/unconditionally/);
+    expect(mcpLines[0]).toMatch(/inherit_mcp and mcp_allowlist are tighten-only[^\n]*on drivers with enforced MCP isolation, readonly loads no MCP and the agent-router server is always excluded \(drivers and wrapper binaries without CLI-level enforcement report mcp_isolation:"unverified" in ecosystem_envelopes\)[^\n]*codex, claude, opencode, dsh and gemini[^\n]*RECURSION_BLOCKED/);
     const progressLines = (instructions ?? "").split("\n").filter((line) => /^Progress:/.test(line));
     expect(progressLines).toHaveLength(1);
     const [progressLine] = progressLines;
@@ -353,7 +366,7 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     expect(item).toMatchObject({ id: "review", role: "review", model: MODEL, harness_installed: true,
       harness_ready: true, reason: expect.any(String) });
     const itemKeys = ["id", "title", "role", "wave", "mode", "isolation", "harness", "harness_installed", "harness_ready",
-      "model", "effort", "tier", "cost_tier", "selection_source", "reason", "warnings"];
+      "model", "effort", "tier", "cost_tier", "selection_source", "reason", "warnings", "execution_envelope"];
     if (item.warnings.length > 0) itemKeys.push("alternatives");
     expect(Object.keys(item).sort()).toEqual(itemKeys.sort());
     expect(plan.data.markdown_table).toContain(MODEL);
@@ -574,6 +587,9 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     expect(reply.data.harnesses.map((entry) => entry.harness)).toEqual(["codex"]);
     // The brief view stays within its byte budget, so limits are only in the full view.
     expect(reply.data.harnesses[0]).not.toHaveProperty("concurrency");
+    // The brief view names what a readonly worker can read and run, without the per-mode table.
+    expect(reply.data.harnesses[0]).toMatchObject({ readonly_envelope: { read_scope: "host_readable", shell: "readonly_sandboxed" } });
+    expect(reply.data.harnesses[0]).not.toHaveProperty("execution_envelopes");
     expect(reply.data.unavailable_harnesses).toContain("cursor");
     expect(reply.data.models.length).toBeGreaterThan(0);
     expect(reply.data.returned).toBe(reply.data.models.length);
@@ -832,8 +848,164 @@ if (process.argv.includes("--version")) {
     expect(all.isError).toBe(false);
     expect(Object.keys(all.data.presets)).toHaveLength(presetCount);
     expect(all.data.presets.balanced.roles).toEqual(presets.balanced.roles);
-    expect(compact.data.models.length).toBeGreaterThan(all.data.models.length);
+    // The expanded presets leave no room for full model cards: the page sheds probe diagnostics and card prose instead,
+    // while the compact-preset page keeps the full cards.
+    expect(all.data).toHaveProperty("diagnostics_trimmed", expect.any(String));
+    for (const card of all.data.models) expect(card).not.toHaveProperty("strengths");
+    expect(compact.data).not.toHaveProperty("diagnostics_trimmed");
+    expect(compact.data.models[0]).toHaveProperty("strengths");
     expect(Buffer.byteLength(all.text)).toBeLessThanOrEqual(24_000);
+  });
+
+  describe("execution envelopes over stdio", () => {
+    const CLAUDE_MODEL = "claude-sonnet-5-5";
+    const DENIED_TARGET = "/var/log/Xorg.0.log.old";
+    let spawnMarker: string;
+
+    /** A Claude CLI mock that records every real worker spawn and finishes with a failing verdict after an outside-cwd denial. */
+    async function enableMockClaude(): Promise<void> {
+      spawnMarker = join(directory, "claude-spawns.log");
+      // Stock-named, found through PATH: a binary given by path would be an unverified wrapper.
+      const binary = join(binDirectory, "claude");
+      const findings = JSON.stringify({ items: [], verdict: "fail", summary: "Could not read the log." });
+      await writeFile(binary, `#!${process.execPath}
+const fs = require("node:fs");
+if (process.argv.includes("--version")) console.log("2.1.332");
+else if (process.argv.includes("auth")) console.log(JSON.stringify({ loggedIn: true }));
+else {
+  fs.appendFileSync(${JSON.stringify(spawnMarker)}, "spawn\\n");
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: ${JSON.stringify(findings)},
+    permission_denials: [{ tool_name: "Read", tool_use_id: "t1", tool_input: { file_path: ${JSON.stringify(DENIED_TARGET)} } }] }));
+}
+`, { mode: 0o700 });
+      const harnesses = Object.fromEntries(Object.keys(DEFAULT_CATALOG.harnesses).map((id) => [
+        id, id === "codex" || id === "claude" ? {} : { enabled: false },
+      ]));
+      await writeFile(configPath, stringify({ harnesses }));
+    }
+
+    async function spawnCount(): Promise<number> {
+      return existsSync(spawnMarker) ? (await readFile(spawnMarker, "utf8")).split("\n").filter(Boolean).length : 0;
+    }
+
+    it("routes requires to a host-readable harness and blocks a pinned cwd-only harness without a spawn", async () => {
+      await enableMockClaude();
+      await connect();
+      const instructions = client!.getInstructions() ?? "";
+      expect(instructions).toMatch(/CAPABILITY_MISMATCH[^\n]*DELEGATION_UNAVAILABLE/);
+      expect(instructions).toMatch(/requires[^\n]*external_read_paths/);
+
+      const routed = await call<PlanPreviewResult>("orch_plan_preview", {
+        cwd: directory,
+        subtasks: [{ id: "logs", title: "Logs", task_type: "codebase_qa", requires: { external_read_paths: [directory] } }],
+      });
+      // A path inside cwd needs nothing special, so it is dropped and the default pick stays.
+      expect(routed.isError).toBe(false);
+      expect(routed.data.items[0].requires).toBeUndefined();
+
+      const outside = await realpath(await mkdtemp(join(tmpdir(), "orch-stdio-outside-")));
+      try {
+        // Allowed roots cover only the test directory, so an unrelated host path is refused up front.
+        const refusedPath = await call<{ error: StructuredError }>("orch_plan_preview", {
+          cwd: directory, subtasks: [{ id: "logs", title: "Logs", task_type: "codebase_qa", requires: { external_read_paths: [outside] } }],
+        });
+        expect(refusedPath).toMatchObject({ isError: true, data: { error: { code: "SANDBOX_POLICY_VIOLATION" } } });
+      } finally {
+        await rm(outside, { recursive: true, force: true });
+      }
+
+      const shellRoute = await call<PlanPreviewResult>("orch_plan_preview", {
+        cwd: directory, subtasks: [{ id: "diag", title: "Diagnose", task_type: "codebase_qa", requires: { shell: "readonly" } }],
+      });
+      expect(shellRoute.isError).toBe(false);
+      expect(shellRoute.data).toMatchObject({ launchable: true, items: [{
+        harness: "codex", requires: { shell: "readonly" }, execution_envelope: { read_scope: "host_readable", shell: "readonly_sandboxed" },
+      }] });
+
+      const pinned = await call<Record<string, unknown> & { error: StructuredError }>("orch_plan_preview", {
+        cwd: directory,
+        subtasks: [{ id: "diag", title: "Diagnose", task_type: "codebase_qa", override: { harness: "claude" }, requires: { shell: "readonly" } }],
+      });
+      expect(pinned).toMatchObject({ isError: true, data: {
+        plan_id: null, launchable: false, delegation_status: "available", blocked_reason: "CAPABILITY_MISMATCH",
+        error: { code: "CAPABILITY_MISMATCH" },
+      } });
+      expect(pinned.data.error.code).not.toBe("DELEGATION_UNAVAILABLE");
+      expect(await spawnCount()).toBe(0);
+    });
+
+    it("treats a harness configured by binary path as an unverified wrapper that no requires is routed to", async () => {
+      const harnesses = Object.fromEntries(Object.keys(DEFAULT_CATALOG.harnesses).map((id) => [
+        id, id === "codex" ? { binary: join(directory, "mock-codex.cjs") } : { enabled: false },
+      ]));
+      await writeFile(configPath, stringify({ harnesses }));
+      await connect();
+      const catalog = await call<{ harnesses: Array<{ harness: string; execution_envelopes: Record<string, unknown> }> }>("orch_catalog", { detail: "full" });
+      const codex = catalog.data.harnesses.find((entry) => entry.harness === "codex")!;
+      expect(codex.execution_envelopes.readonly).toEqual({ read_scope: "unknown", shell: "unknown", verified: "unverified" });
+      expect(codex.execution_envelopes.write).toEqual({ read_scope: "unknown", shell: "unknown", verified: "unverified" });
+      const preview = await call<PlanPreviewResult>("orch_plan_preview", {
+        cwd: directory, subtasks: [{ id: "diag", title: "Diagnose", task_type: "codebase_qa", requires: { shell: "readonly" } }],
+      });
+      expect(preview).toMatchObject({ isError: true, data: { plan_id: null, launchable: false, blocked_reason: "CAPABILITY_MISMATCH", delegation_status: "available" } });
+    });
+
+    it("refuses an unsatisfiable run before spawning, with filtered alternatives, and refuses requires on write", async () => {
+      await enableMockClaude();
+      await connect();
+      // The refusal never probes: a cold health cache yields no alternatives, a warm one (any earlier catalog or preview call) does.
+      const cold = await call<JobRecord>("orch_run", {
+        cwd: directory, model: CLAUDE_MODEL, mode: "readonly", prompt: "read the log", requires: { shell: "readonly" },
+      });
+      expect(cold).toMatchObject({ isError: true, data: { error: { code: "CAPABILITY_MISMATCH", suggested_alternatives: [] } } });
+      expect(await spawnCount()).toBe(0);
+      expect((await call("orch_catalog", {})).isError).toBe(false);
+      const refused = await call<JobRecord>("orch_run", {
+        cwd: directory, model: CLAUDE_MODEL, mode: "readonly", prompt: "read the log", requires: { shell: "readonly" },
+      });
+      expect(refused).toMatchObject({ isError: true, data: { error: {
+        code: "CAPABILITY_MISMATCH", retryable: false, failure_scope: "harness", safe_to_reroute: true,
+        suggested_alternatives: expect.arrayContaining([expect.objectContaining({ harness: "codex" })]),
+      } } });
+      expect(refused.data.error?.suggested_alternatives?.every((alternative) => alternative.harness === "codex")).toBe(true);
+      expect(await spawnCount()).toBe(0);
+
+      const write = await call<JobRecord>("orch_run", {
+        cwd: directory, model: MODEL, mode: "write", prompt: "edit", requires: { shell: "readonly" },
+      });
+      expect(write).toMatchObject({ isError: true, data: { error: { code: "INVALID_INPUT" } } });
+
+      // The capable harness accepts the same requires and does run.
+      const accepted = await run("go", { requires: { shell: "readonly" } });
+      expect(accepted.data).toMatchObject({ status: "completed", requires: { shell: "readonly" } });
+    });
+
+    it("reports access_denials, remediation and the verdict warning for an outside-cwd read, without cooling down the harness", async () => {
+      await enableMockClaude();
+      await connect();
+      const reply = await call<JobRecord>("orch_run", {
+        cwd: directory, model: CLAUDE_MODEL, mode: "readonly", prompt: "audit the X log", output: "findings",
+      });
+      expect(reply.isError).toBe(false);
+      expect(await spawnCount()).toBe(1);
+      expect(reply.data).toMatchObject({ status: "completed", result: {
+        structured: { verdict: "fail" },
+        access_denials: [{ kind: "outside_cwd", tool: "Read", count: 1 }],
+        remediation: expect.stringContaining("host_readable"),
+      } });
+      expect(reply.text).toContain("verdict_may_reflect_access_block");
+      expect(reply.data.error).toBeUndefined();
+
+      const status = await call<{ jobs: JobRecord[] }>("orch_status", { job_ids: [reply.data.job_id] });
+      expect(status.data.jobs[0].result).toMatchObject({ access_denials: [{ kind: "outside_cwd" }], remediation: expect.any(String) });
+
+      // The block is not a provider failure: the next preview still routes to claude without a cooldown warning.
+      const next = await call<PlanPreviewResult>("orch_plan_preview", {
+        cwd: directory, subtasks: [{ id: "a", title: "Design", task_type: "architecture" }],
+      });
+      expect(next.data.items[0].harness).toBe("claude");
+      expect(next.data.warnings.join(" ")).not.toMatch(/cooldown|usage limit/i);
+    });
   });
 
   it("pages every catalog model within the byte limit and keeps unavailable harnesses compact", async () => {
@@ -861,10 +1033,23 @@ if (process.argv.includes("--version")) {
 
     const first = await call<CatalogResponse>("orch_catalog", { detail: "full", limit: 100 });
     const disabled = first.data.harnesses.find((entry) => entry.harness === "cursor");
+    // A compact stub, but one that still carries the ecosystem tables of the full view (cursor verifies none of them).
+    const unverified = { instructions: "unknown", skills: "unknown", native_subagents: "unverified", mcp_isolation: "unverified" };
     expect(disabled).toEqual({
       harness: "cursor", driver: "cursor", enabled: false, installed: false, auth_status: "unknown", contract: "experimental",
+      ecosystem_envelopes: { readonly: unverified, write: unverified },
     });
     expect(first.data.harnesses.find((entry) => entry.harness === "codex")).toHaveProperty("security_guarantees");
+    expect(first.data.harnesses.find((entry) => entry.harness === "codex")?.execution_envelopes).toEqual({
+      readonly: expect.objectContaining({ read_scope: "host_readable", shell: "readonly_sandboxed", verified: "flags" }),
+      write: expect.objectContaining({ shell: "workspace_sandboxed" }),
+    });
+    // All 17 harnesses in the brief view, with their readonly envelope, still fit the brief byte budget.
+    const everyBrief = await call<CatalogResponse>("orch_catalog", { include_unavailable: true });
+    expect(everyBrief.isError).toBe(false);
+    expect(everyBrief.data.harnesses).toHaveLength(17);
+    expect(Buffer.byteLength(everyBrief.text)).toBeLessThanOrEqual(8000);
+    expect(everyBrief.data.harnesses.find((entry) => entry.harness === "codex")).toHaveProperty("readonly_envelope");
     expect(first.data.harnesses.find((entry) => entry.harness === "codex")?.concurrency)
       .toMatchObject({ effective_cap: 1, global_cap: 1, limit_source: "fallback", fallback_used: true, native_subagents: "unknown" });
 
@@ -989,9 +1174,13 @@ else { console.log(${JSON.stringify(raw)}); process.exitCode = 1; }
 
   it("rejects an exhausted preview over stdio without saving a plan", async () => {
     const savedPlanLog = join(directory, "saved-plans");
-    const binary = join(directory, "mock-codex.cjs");
+    const binary = join(binDirectory, "codex");
     await rm(binary);
-    await connect({ savedPlanLog });
+    // Only Git stays reachable, so a real `codex` on the developer's PATH cannot stand in for the removed stub.
+    const gitOnly = join(directory, "git-only");
+    await mkdir(gitOnly);
+    await symlink(execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim(), join(gitOnly, "git"));
+    await connect({ savedPlanLog, pathAfterStubs: gitOnly });
     const preview = () => call<PlanPreviewResult & { error?: StructuredError }>("orch_plan_preview", {
       cwd: directory, refresh_health: true,
       subtasks: [{ id: "review", title: "Review changes", task_type: "review", override: { model: MODEL } }],

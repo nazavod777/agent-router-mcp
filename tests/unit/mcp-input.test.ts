@@ -383,6 +383,69 @@ describe("orch_* tools accept lenient arguments over MCP", () => {
     expect(reply.text).not.toContain("TOP-SECRET-PROMPT");
   });
 
+  it("orch_run normalizes requires aliases and real booleans, and drops an empty requires", async () => {
+    runner.run.mockResolvedValue(job());
+    await call("orch_run", {
+      prompt: "p", cwd: ROOT, requires: { read_scope: "External", external_read_paths: "/var/log/app", shell: true },
+    });
+    expect(runner.run.mock.calls[0][0]).toMatchObject({
+      requires: { read_scope: "host_readable", external_read_paths: ["/var/log/app"], shell: "readonly" },
+    });
+    for (const [shell, expected] of [["required", "readonly"], [false, "none"], ["false", "none"], ["Sandboxed", "readonly"]] as const) {
+      runner.run.mockClear();
+      await call("orch_run", { prompt: "p", cwd: ROOT, requires: { shell } });
+      expect(runner.run.mock.calls[0][0], String(shell)).toMatchObject({ requires: { shell: expected } });
+    }
+    runner.run.mockClear();
+    await call("orch_run", { prompt: "p", cwd: ROOT, requires: {} });
+    expect(runner.run.mock.calls[0][0]).not.toHaveProperty("requires");
+  });
+
+  it("orch_run reports unknown keys inside requires and never echoes their values", async () => {
+    runner.run.mockResolvedValue(job());
+    const reply = await call<{ ignored_arguments: string[] }>("orch_run", { prompt: "p", cwd: ROOT, requires: { shel: "TOP-SECRET-VALUE" } });
+    expect(reply.data.ignored_arguments).toEqual([expect.stringContaining("requires.shel")]);
+    expect(reply.text).not.toContain("TOP-SECRET-VALUE");
+  });
+
+  it("orch_run hydrates a saved subtask's requires, accepts an identical copy and refuses a changed or added one", async () => {
+    runner.run.mockResolvedValue(job());
+    const saved = { plan_id: "plan_1", items: [
+      { id: "a", requires: { shell: "readonly" } }, { id: "b" },
+    ] };
+    runner.getPlan.mockReturnValue(saved);
+    await call("orch_run", { plan_id: "plan_1", subtask_id: "a" });
+    expect(runner.run.mock.calls[0][0]).toMatchObject({ requires: { shell: "readonly" } });
+
+    runner.run.mockClear();
+    await call("orch_run", { plan_id: "plan_1", subtask_id: "a", requires: { shell: "required" } });
+    expect(runner.run.mock.calls[0][0]).toMatchObject({ requires: { shell: "readonly" } });
+
+    runner.run.mockClear();
+    for (const [subtask, requires] of [["a", { shell: "none" }], ["a", { external_read_paths: ["/var/log"] }], ["b", { shell: "readonly" }]] as const) {
+      const reply = await call<{ error: StructuredError }>("orch_run", { plan_id: "plan_1", subtask_id: subtask, requires });
+      expect(reply, subtask).toMatchObject({ isError: true, data: { error: {
+        code: "INVALID_INPUT", message: expect.stringContaining("requires cannot be changed or added"),
+      } } });
+    }
+    expect(runner.run).not.toHaveBeenCalled();
+    runner.getPlan.mockReset();
+  });
+
+  it("orch_plan_preview maps readonly_requirements and read_dirs to requires and checks nested requires keys", async () => {
+    const reply = await call<{ ignored_arguments: string[] }>("orch_plan_preview", {
+      subtasks: [
+        { id: "a", task_type: "review", readonly_requirements: { shell: "readonly" }, read_dirs: ["/var/log"] },
+        { id: "b", task_type: "review", requires: { shel: "readonly" } },
+      ],
+    });
+    expect(reply.data.ignored_arguments).toEqual([
+      'subtasks[0].readonly_requirements (did you mean "requires"?)',
+      'subtasks[0].read_dirs (did you mean "requires.external_read_paths"?)',
+      expect.stringContaining("subtasks[1].requires.shel"),
+    ]);
+  });
+
   it("orch_run keeps blank prompt, cwd, context_id and client_request_id so the runner can reject them", async () => {
     runner.run.mockResolvedValue(job());
     await call("orch_run", { prompt: "  ", cwd: "", context_id: " ", client_request_id: "" });

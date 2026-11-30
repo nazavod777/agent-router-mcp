@@ -258,10 +258,11 @@ function describeUnknownKey(nested: NestedArgs, key: string): string {
  */
 export function unknownArgsWarning(
   rawArgs: Record<string, unknown>, knownKeys: readonly string[], nested: readonly NestedArgs[] = [],
+  hints?: Readonly<Record<string, string>>,
 ): { ignored_arguments: string[] } | undefined {
   const entries: string[] = [];
   let total = 0;
-  for (const scope of [{ path: "", raw: rawArgs, knownKeys }, ...nested]) {
+  for (const scope of [{ path: "", raw: rawArgs, knownKeys, ...(hints ? { hints } : {}) }, ...nested]) {
     for (const key of unknownKeys(scope)) {
       if (total < MAX_IGNORED_ARGUMENTS) entries.push(describeUnknownKey(scope, key));
       total++;

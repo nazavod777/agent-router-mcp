@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: STRICT OPT-IN ONLY — activate ONLY when the user explicitly asks to use the orchestrator, agent-router, multi-model routing, swarm, or /orchestrate. NEVER activate spontaneously on ordinary requests. Once explicitly requested, autonomously split non-trivial tasks across CLIs/models via agent-router MCP with server-side plan validation, plan DAGs with output contracts, declarative workflows (two-stage review, tournaments), cross-vendor design consult & review, worktree isolation with a verified integration refinery, and sandbox guardrails.
+description: STRICT OPT-IN ONLY — activate ONLY when the user explicitly asks to use the orchestrator, agent-router, multi-model routing, swarm, or /orchestrate. NEVER activate spontaneously on ordinary requests. Once explicitly requested, autonomously split non-trivial tasks across CLIs/models via agent-router MCP with server-side plan validation, plan DAGs with output contracts, declarative workflows (two-stage review, tournaments, multi-deliverable pipelines), cross-vendor design consult & review, worktree isolation with a verified integration refinery, and sandbox guardrails.
 ---
 
 # Orchestrate: route subtasks to models, fast
@@ -32,6 +32,11 @@ communicate with the user in the user's conversation language.
   unless the Design Gate (§1a) triggers.
 - Do NOT pre-read large source files, READMEs, or logs before delegating. Workers read them.
 - Split into subtasks: goal, role, mode (`readonly` / `write`), isolation.
+- **N peer deliverables are NOT N independent subtasks to deal 1-per-model.** 3 monitors, 3 website
+  templates, or N modules of one kind are one job with N items: never hand item 1 to model A, item 2
+  to model B, item 3 to model C via `override` or mixed `task_type`s. Every peer gets the same best
+  model per role; multi-model diversity goes BETWEEN stages (author vs cross-vendor reviewer), never
+  across peers. Declare the peers as `workflow.deliverables` (§2e).
 
 ## 1a. Design gate: consult before designing
 - **Triggers** (ANY holds, before writing code): changing an external contract (public API,
@@ -96,7 +101,26 @@ communicate with the user in the user's conversation language.
   write job pass `isolation: "worktree"` explicitly. Stay within the harness `effective_cap`
   (`orch_catalog({ detail: "full" })` shows it per harness under `concurrency`; extra subtasks
   queue). `readonly` shards share the tree; `write` shards are forced into
-  `isolation: "worktree"`. Give each shard a disjoint slice in its prompt.
+  `isolation: "worktree"`. Give each shard a disjoint slice in its prompt. **`shards` is strictly
+  for disjoint slices of ONE artifact or workstream** (one large migration split by directory),
+  NEVER for peer deliverables: shards cannot carry a per-shard `cwd_from` review. Peer deliverables
+  use `workflow.deliverables` (§2e).
+- **MCP for workers is tighten-only.** `orch_run` `inherit_mcp` / `mcp_allowlist` may only narrow
+  what `defaults` / `harnesses.<id>` config already enables (`inherit_mcp`, `mcp_allowlist`);
+  widening fails closed with `SANDBOX_POLICY_VIOLATION`. `readonly` always loads no MCP server on
+  every enforcing driver (`codex` and `dsh` included). The `agent-router` server itself is excluded
+  unconditionally, by name or by an alias whose definition launches it. A selective
+  `mcp_allowlist` works only in `write` mode on `codex`, `claude`, `opencode`, `dsh`, and `gemini`,
+  needs `allow_unsandboxed_write = true`, and fails closed on every other driver and on wrappers.
+  `mcp_allowlist: []` or `inherit_mcp: false` always switches MCP off.
+- **Depth gates:** at `ORCH_DEPTH >= orch_max_depth`, mutating `orch_integrate` actions (`stage`,
+  `apply`, `discard`) and `orch_cancel` fail with `RECURSION_BLOCKED`, like `orch_run`; only
+  `check` still reads.
+- **Ecosystem envelopes:** what a worker keeps from its CLI's own ecosystem (`instructions`,
+  `skills`, `native_subagents`, `mcp_isolation`) per driver and mode. Brief `orch_catalog` rows
+  carry a 4-letter `eco` code per mode (`readonly/write`, legend in `eco_legend`); `detail: "full"`
+  and `agrmcp doctor` show the full `ecosystem_envelopes`. A wrapper binary downgrades both modes to
+  `unknown` / `unverified`. Use it to know whether a worker sees its `AGENTS.md`/skills or MCP.
 - **Native CLI subagents:** a CLI's own subagents are governed by `native_subagents`
   (`cli_limit`: allowed up to the CLI's own limits; `off`: disabled per job) and
   `native_subagent_depth`. The per-invocation clamp is enforced only by `claude`, `codex`,
@@ -131,13 +155,24 @@ Independent, one-shot subtasks need none of it.
     upstream write node, so a reviewer inspects the real tree.
   - `prompt`: a stored English prompt, needed for batch launch, auto-advance, and `next_actions`.
 - **Workflow templates:** `orch_plan_preview({ cwd, workflow: { kind, subject?, scope?, acceptance?,
-  author_prompt?, author_task_type?, explorers?, candidates?, diversity?, judge_permutations? },
-  subtasks? })` expands a template into ordinary, inspectable nodes (extra `subtasks` may depend on them):
+  author_prompt?, author_task_type?, explorers?, explorer_roles?, visual_review?, candidates?, diversity?,
+  judge_permutations?, requires?, deliverables?, layout?, coherence? }, subtasks? })` expands a template
+  into ordinary, inspectable nodes (extra `subtasks` may depend on them):
   - `design_consult`: `architecture` + `second_opinion` advisors (`output: "plan"`); applies vendor checks.
-  - `ultraplan`: 2-3 parallel `readonly` explorers (`explorers`) -> `critic_synthesis` (`output: "plan"`).
-  - `two_stage_review`: `author` (`write`, worktree) -> `spec_review` -> `code_review` (§2b).
-  - `spec_driven`: `spec` -> `spec_critic` -> `implement` (worktree) -> `spec_review` -> `code_review`.
-  - `tournament`: one `solve` node with `candidates` (2..4) and a blind judge (§2c).
+  - `ultraplan`: 2-3 parallel `readonly` explorers (`explorers`, or `explorer_roles: [...]` with 2..3
+    distinct readonly roles such as `research`, `architecture`, `root_cause`) -> `critic_synthesis`
+    (`output: "plan"`).
+  - `two_stage_review`: `author` (`write`, worktree) -> `spec_review` -> `code_review` (§2b), plus a
+    readonly `ui_review` on the author's worktree when `visual_review: true` (on by default for a
+    `ui`, `ui_design`, or `frontend` author; `false` opts out).
+  - `spec_driven`: `spec` -> `spec_critic` -> `implement` (worktree) -> `spec_review` -> `code_review`
+    (plus `ui_review` under the same `visual_review` rule).
+  - `research_review`: readonly `research` (`output: "plan"`) -> independent `verify`
+    (`second_opinion`, `output: "verdict"`); nothing writes. Use it for non-coding research, reports,
+    and analyses.
+  - `tournament`: one `solve` node with `candidates` (2..4) and a blind judge (§2c); refuses `deliverables`.
+  - `workflow.deliverables` (2..6 peers), `layout`, and `coherence` expand any non-tournament kind
+    over several peer items (§2e).
 - **Batch launch:** `orch_run({ plan_id, launch: "ready" })` starts every node whose prerequisites
   are complete and which has a stored `prompt` (or is a blind judge); `skipped[]` says why a node was
   not launched. Prefer it over hand-launching each node of a DAG. Announce each wave visibly before
@@ -191,6 +226,101 @@ for routine edits.
 - Do not trust the judge blindly: verify the winner mechanically (§7). Then integrate only the
   winner (§7a) and `orch_integrate({ action: "discard", job_ids: [losers] })` the rest.
 
+## 2d. Execution envelopes, `requires` & access denials
+- A `readonly` worker does not see the same machine on every harness. Each harness declares an
+  **execution envelope** (`read_scope`, `shell`): `claude` and `antigravity` are `cwd_only` with
+  no shell (they read only inside `cwd`); `codex` and `dsh` are `host_readable` with an
+  OS-sandboxed `readonly_sandboxed` shell (they can read host paths such as `/var/log` and run
+  `journalctl`, `ss`, `git log`; this includes host secrets, so name only the paths the task
+  needs); other CLIs are `unknown` and are never trusted for a declared requirement. Brief
+  `orch_catalog` rows carry `readonly_envelope`; `detail: "full"` and every `orch_plan_preview`
+  row (`execution_envelope`) carry the full envelope.
+- When the task needs host access (reading `/var/log/...`, `/etc/...`, another repository, or a
+  readonly diagnostic shell), declare it: `subtasks[].requires = { read_scope?, external_read_paths?,
+  shell? }` (`shell: "readonly"`; `external_read_paths` are absolute and must sit inside
+  `ORCH_ALLOWED_ROOTS`; paths inside the worker's effective checkout are dropped — `cwd` for
+  `isolation: "shared"`, whereas for an isolated `worktree` or `cwd_from` reader the source checkout
+  is external to the worker's worktree, so paths inside `cwd` are kept and can block `cwd_only`
+  harnesses like `claude`). The planner then ranks and offers only
+  harnesses whose envelope satisfies it. `requires` is refused on `write` mode and on
+  tournaments, `workflow.requires` only applies to `design_consult`, `ultraplan`, and `research_review` (other kinds reject it), and `external_read_paths` needs `cwd` on the preview. Omitting `requires` leaves
+  routing unchanged.
+- A saved plan's `requires` cannot be changed or added on `orch_run`: re-preview instead.
+- **`CAPABILITY_MISMATCH` is not `DELEGATION_UNAVAILABLE`.** A preview row pinned (`override`) to a
+  harness that cannot satisfy `requires` (by envelope, or because it is not ready, excluded or on cooldown), or a requirement no usable harness meets (every capable one is not ready, excluded or on cooldown), returns
+  `launchable: false` with a plan-local `blocked_reason: "CAPABILITY_MISMATCH"`
+  (`missing_capabilities` lists what is lacking) while `delegation_status` stays `"available"`.
+  It is NOT the HARD STOP: drop the incompatible `override`, re-preview once with the
+  `requires`, or stage the data (below). A direct `orch_run` that cannot be satisfied fails
+  before any process starts (`retryable: false`, `failure_scope: "harness"`,
+  `safe_to_reroute: true`, `suggested_alternatives` already filtered to capable harnesses): reroute
+  as in §6.
+- **Staging for `cwd_only` models:** when the best model for the job is `cwd_only` (for example
+  `claude` for architecture), do not make it read the host. Copy the needed files or logs into the
+  working tree (a scratch directory inside `cwd`), or pass bounded excerpts through `inputs` from an
+  upstream `codex`/`dsh` node that collected them (`inputs` content is untrusted data), then
+  ask the `cwd_only` worker to analyze only those copies. Do not copy secrets.
+- The planner also adds warning-only hints when a `readonly` prompt or acceptance names a path
+  outside `cwd` or a host command (`journalctl`, `systemctl`, `ss`, `docker ps`, `git log`) while the
+  chosen harness is `cwd_only` or has no shell: declare `requires` or stage the data. They never block.
+- **After a run, read `result.access_denials` and `result.remediation`.** `access_denials` groups
+  the tool calls the worker's sandbox refused (`kind`: `outside_cwd`, `tool_not_allowed`,
+  `permission_denied`, ...; a redacted sample target; never command bodies). A negative verdict
+  (`findings.verdict: "fail"` or `verdict.decision: "request_changes" | "block"`) with
+  denials carries the warning `verdict_may_reflect_access_block`: the worker may have failed because it
+  could not look, not because the code is bad. Do not treat it as a substantive failure and do not
+  fail over on provider grounds (no cooldown is recorded): follow `remediation` (re-preview with
+  `requires`, or stage the data) and re-run once.
+
+## 2e. Multi-deliverable orchestration (HARD RULE)
+For N peer deliverables of one kind (§1), never deal them 1-per-model and never set per-peer
+`override`s. Declare them once: `workflow: { kind, deliverables: [{ id, title, prompt?, scope?,
+acceptance? }], layout?, coherence? }` (2..6 deliverables; `id` is 1..32 letters, digits, `_` or
+`-`, and `coherence` is reserved). A deliverable that sets `override`, `harness`, `model`, or `effort`
+is refused with `INVALID_INPUT`: peers share one role routing. Choose ONE layout:
+1. **`layout: "unified"`**: one global pipeline covers all N deliverables together. Every vertical
+   cross-vendor stage (`research` -> `architecture` / design -> `implementation` / `ui_design` ->
+   cross-vendor `review` / `ui_review`) sees all N at once; add `coherence: true` (off by default
+   here) for a final cross-deliverable check. Pick it when the items share most code, assets, or
+   decisions, or to stay small.
+2. **`layout: "per_deliverable"`** (default) **+ `coherence: true`** (default here): every
+   deliverable gets its own full multi-model pipeline with namespaced `<id>.<stage>` nodes
+   (`m1.author`, `m1.spec_review`, ...) and uniform role routing (the same best model per role for
+   every deliverable), cross-vendor review per deliverable, and a final readonly `coherence` node
+   (`output: "verdict"`) that receives every deliverable output AND its terminal verdict. Pick it
+   when each item needs its own review. Keep at most 16 nodes when using `auto_advance`; otherwise
+   switch to `"unified"` or a leaner kind.
+- **Non-coding `readonly` deliverables (3 monitors):**
+  ```js
+  orch_plan_preview({ cwd, preset: "balanced", workflow: {
+    kind: "research_review", subject: "Pick 3 monitors",
+    deliverables: [
+      { id: "m_office", title: "Office monitor", prompt: "27in, USB-C 90W, under $400" },
+      { id: "m_photo",  title: "Photo-editing monitor", prompt: "wide gamut, hardware calibration" },
+      { id: "m_gaming", title: "Gaming monitor", prompt: "1440p, 165Hz+, low input lag" },
+    ],
+    acceptance: ["Cite a primary source for every spec", "Price checked within the last 30 days"],
+    coherence: true } })
+  ```
+  Each deliverable gets `research` -> `verify`; `coherence` compares the three picks. A single
+  multi-angle analysis can instead use `kind: "ultraplan", explorer_roles: ["research", "architecture"]`.
+- **UI / code deliverables (3 website templates):**
+  ```js
+  orch_plan_preview({ cwd, preset: "balanced", workflow: {
+    kind: "two_stage_review", author_task_type: "ui_design", subject: "Landing templates",
+    deliverables: [
+      { id: "t_saas",  title: "SaaS landing",  scope: ["templates/saas/**"] },
+      { id: "t_shop",  title: "Shop landing",  scope: ["templates/shop/**"] },
+      { id: "t_event", title: "Event landing", scope: ["templates/event/**"] },
+    ],
+    acceptance: ["Responsive at 360/768/1280 px", "WCAG AA contrast"],
+    coherence: true } })
+  ```
+  Each template gets `<id>.author` (worktree) -> `<id>.spec_review` -> `<id>.code_review` plus an
+  automatic `<id>.ui_review` in its own worktree (a `ui_design` author turns `visual_review` on), and
+  a final `coherence` verdict checks that the set is consistent (shared tokens, naming, structure).
+- Launch with `orch_run({ plan_id, launch: "ready" })` and integrate the approved author nodes (§7a).
+
 ## 3. Auto-handle preview warnings (max 1 re-preview before launch)
 - `self-review`: re-preview once with the review subtask on `alternatives[0]`
   (a different vendor).
@@ -201,6 +331,11 @@ for routine edits.
 - `dirty git tree` + `worktree`: never commit or stash for the user. If edits depend on
   uncommitted changes, run the `write` subtasks sequentially in `shared` mode.
 - `scope_overlap`: split the scopes or make the nodes depend on each other.
+- `peer_route_skew` (concurrent same-role peers sent to different models by explicit overrides):
+  drop the per-peer `override`s and re-preview once with the peers as `workflow.deliverables` (§2e).
+- `peer_single_pass` (3+ parallel same-role peers, each run once with no review of its own): switch
+  to `workflow.deliverables` (`layout: "per_deliverable"` for a review per item plus `coherence`, or
+  `"unified"` for one pipeline covering all) and re-preview once.
 - `premium` model: avoid unless the user explicitly asked for `max-quality` or that model;
   otherwise re-preview with a standard-tier alternative.
 - Surface server fallback warnings briefly in your launch/completion report.
@@ -223,7 +358,11 @@ for routine edits.
     `details.example`: fix the call and send it again; it is never retryable as is.
   - Use a unique `client_request_id` per subtask; a retry with the same id is deduplicated.
   - Never pass `inherit_mcp: true` unless the user explicitly asks (MCP isolation is
-    fail-closed by design).
+    fail-closed by design). Per-run `inherit_mcp` / `mcp_allowlist` only tighten config (§2): to
+    give a `write` worker just one server, pass `mcp_allowlist: ["<server>"]` (a subset of the
+    configured one); a widening request fails with `SANDBOX_POLICY_VIOLATION`, never retry it as is.
+    A retry with the same `client_request_id` but a different `inherit_mcp` / `mcp_allowlist` is an
+    `IDEMPOTENCY_CONFLICT`.
 - Give each worker a self-contained prompt that satisfies §1b: goal, exact files or areas,
   `scope`, `acceptance`, constraints, expected output, and how to verify. Write the prompt,
   `system_context`, and `label` in English, and tell the worker to reply in English (for example
@@ -384,6 +523,11 @@ Antigravity, generic MCP clients): the user must always see what is running and 
   - `MODEL_UNSUPPORTED` (`failure_scope: "model"`): only if `safe_to_reroute` is `true`, re-plan
     with `exclude_models: [failed_model, ...]` (or override to `suggested_alternatives[0]`) and
     launch immediately; if it is `false`, handle it as in the `safe_to_reroute: false` item below.
+  - `CAPABILITY_MISMATCH` (`failure_scope: "harness"`, `retryable: false`, `safe_to_reroute: true`,
+    no process was started): the harness cannot satisfy the run's `requires` (§2d). Re-plan with
+    the `requires` and no incompatible `override`, or launch the first entry of the already
+    capability-filtered `suggested_alternatives`; never retry the same harness, and this is not a
+    reason to stop all work.
   - `PROMPT_TOO_LARGE`: with `safe_to_reroute: true`, switch to a stdin/long-context harness from
     `suggested_alternatives`, or slim the prompt by passing file paths instead of dumps.
   - `TIMEOUT`: NEVER fail over to a different model. Check the termination warnings first
@@ -438,10 +582,14 @@ Antigravity, generic MCP clients): the user must always see what is running and 
 - Session cooldowns already steer later previews away from a degraded harness/model (with a
   warning); pass `refresh_health: true` only when you know the provider has recovered.
 - Policy errors (`SANDBOX_POLICY_VIOLATION`, `RECURSION_BLOCKED`): fix the plan or prompt;
-  never bypass the guard.
+  never bypass the guard. An MCP refusal (widening `inherit_mcp` / `mcp_allowlist`, MCP in
+  `readonly`, the orchestrator in an allowlist) is fixed by removing the MCP arguments; a selective
+  allowlist on an unsupported driver by removing it or re-planning onto a supporting driver (§2).
 - **HARD STOP** when all enabled delegation models are unavailable (`DELEGATION_UNAVAILABLE`,
-  `launchable: false`, `delegation_status: "exhausted"`, or `delegation_state: "exhausted"` /
-  top-level `delegation.state: "exhausted"`): immediately stop all main work. Do NOT run the delegated subtasks yourself
+  `launchable: false` with `blocked_reason: "DELEGATION_UNAVAILABLE"`, `delegation_status: "exhausted"`, or
+  `delegation_state: "exhausted"` / top-level `delegation.state: "exhausted"`; a plan-local
+  `launchable: false` with `blocked_reason: "CAPABILITY_MISMATCH"` and `delegation_status: "available"`
+  is NOT a hard stop, see §2d): immediately stop all main work. Do NOT run the delegated subtasks yourself
   and do not silently switch to another delegator. Cancel only meaningless dependent runs,
   preserve dirty shared edits and dirty worktrees, and notify the user (in the user's
   conversation language) with every blocked harness/model, its verbatim `raw_error`, and
@@ -490,7 +638,8 @@ Announce the integration and host-verification steps visibly before and after ea
    target working tree as UNCOMMITTED changes, and only when the touched paths are clean in the target
    (otherwise `TARGET_DIRTY` with `dirty_paths`: let the user handle their own edits; never stash or
    commit for them). `cleanup: true` removes the integrated job worktrees. `apply` is refused with
-   `SANDBOX_POLICY_VIOLATION` when `defaults.allow_integrate_apply = false`: tell the user.
+   `SANDBOX_POLICY_VIOLATION` when `defaults.allow_integrate_apply = false`: tell the user. A nested
+  orchestrator at the depth limit gets `RECURSION_BLOCKED` for `stage`, `apply`, and `discard` (§2).
    Re-run the project's checks on the real tree after `apply`.
 6. `orch_integrate({ action: "discard", job_ids | integration_id })` throws away worktrees you will not
    land (tournament losers, rejected attempts, a staged integration you abandoned).

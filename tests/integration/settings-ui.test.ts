@@ -32,7 +32,10 @@ it("covers every default in the offline settings UI and uses the shared SVG spri
   const groups = html.match(/^const DEFAULT_GROUPS = \[([\s\S]*?)^\];/m);
   expect(groups).not.toBeNull();
   const keys = [...groups![1].matchAll(/\bkey:\s*"([^"]+)"/g)].map((match) => match[1]);
-  expect(keys.sort()).toEqual(Object.keys(DefaultsSchema.shape).sort());
+  // `mcp_allowlist` is a server-name list; the defaults form has no list editor yet, so it is set with `agrmcp config set`.
+  const notInDefaultsForm = new Set(["mcp_allowlist"]);
+  expect(keys).not.toContain("mcp_allowlist");
+  expect(keys.sort()).toEqual(Object.keys(DefaultsSchema.shape).filter((key) => !notInDefaultsForm.has(key)).sort());
   expect(html).not.toMatch(/\sstyle\s*=/i);
   expect(html).toContain('<svg class="svg-sprite"');
 });

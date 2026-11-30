@@ -71,6 +71,8 @@ describe("Wave 3B MCP tools", () => {
       launchReady: vi.fn<NonNullable<Runner["launchReady"]>>(),
       cancelPlan: vi.fn<NonNullable<Runner["cancelPlan"]>>(),
       integrate: vi.fn<NonNullable<Runner["integrate"]>>(),
+      // The runner's own environment decides the depth gate, so these tests never depend on the host's ORCH_DEPTH.
+      recursionLimitError: vi.fn<NonNullable<Runner["recursionLimitError"]>>(() => null),
     } satisfies Runner;
   }
 
@@ -265,6 +267,14 @@ describe("Wave 3B MCP tools", () => {
     });
     expect(runner.launchReady).toHaveBeenCalledWith(PLAN_ID, { cwd: root, client_request_id_prefix: "batch-id" });
     expect(runner.run).not.toHaveBeenCalled();
+  });
+
+  it("forwards inherit_mcp and mcp_allowlist of a batch launch to the runner", async () => {
+    runner.launchReady.mockResolvedValue({ plan_id: PLAN_ID, launched: [], skipped: [] });
+    await call("orch_run", { plan_id: PLAN_ID, launch: "ready", mcp_allowlist: ["docs"] });
+    expect(runner.launchReady).toHaveBeenLastCalledWith(PLAN_ID, expect.objectContaining({ mcp_allowlist: ["docs"] }));
+    await call("orch_run", { plan_id: PLAN_ID, launch: "ready", inherit_mcp: false });
+    expect(runner.launchReady).toHaveBeenLastCalledWith(PLAN_ID, expect.objectContaining({ inherit_mcp: false }));
   });
 
   it("requires a plan ID before batch launch", async () => {
@@ -533,6 +543,24 @@ describe("Wave 3B MCP tools", () => {
       isError: true, data: { error: { code: "INVALID_INPUT", message: expect.stringContaining(field), details: { example: expect.any(Object) } } },
     });
     expect(runner.integrate).not.toHaveBeenCalled();
+  });
+
+  it("refuses stage, apply and discard with RECURSION_BLOCKED at the depth limit before resolving the target, but still serves check", async () => {
+    const blocked = { code: "RECURSION_BLOCKED", message: "ORCH_DEPTH 1 reached the limit 1.", retryable: false } as const;
+    runner.recursionLimitError.mockReturnValue(blocked);
+    const missing = join(root, "missing");
+    for (const args of [
+      { action: "stage", job_id: "job_1", target_cwd: missing },
+      { action: "apply", integration_id: "integration-fixture", target_cwd: missing },
+      { action: "discard", integration_id: "integration-fixture", target_cwd: missing },
+    ]) {
+      expect(await call("orch_integrate", args), JSON.stringify(args)).toMatchObject({ isError: true, data: { error: { code: "RECURSION_BLOCKED" } } });
+    }
+    expect(runner.integrate).not.toHaveBeenCalled();
+    // check only reads: it is not gated, so the bogus target is reported as such.
+    expect(await call("orch_integrate", { action: "check", job_id: "job_1", target_cwd: missing })).toMatchObject({
+      isError: true, data: { error: { code: "INVALID_CWD" } },
+    });
   });
 
   it("validates an explicit integration target before calling the runner", async () => {

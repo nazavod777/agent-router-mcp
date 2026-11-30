@@ -1,7 +1,12 @@
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { nodeToValue, parseJsonc } from "../cli/jsonc-edit.js";
 import type { HarnessConfig, ModelConfig } from "../config/schema.js";
+import { getEnvValue } from "../runtime/guard.js";
 import { redactSecrets } from "../logging.js";
 import { ProgressTracker } from "../runtime/checkpoint.js";
-import type { HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, UsageStats } from "../types.js";
+import type { EcosystemEnvelope, ExecutionEnvelope, HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, UsageStats } from "../types.js";
+import { assertNoSelectiveMcpAllowlist, isOrchestratorMcpServer, mcpPolicyViolation, mcpRunPolicy, type ConfiguredMcpServer } from "./mcp-policy.js";
 import { BoundedMessages, assertNoForbiddenReadonlyArgs, outputModeFor } from "./parsers.js";
 import {
   BoundedLines,
@@ -18,6 +23,7 @@ import {
   isObject,
   mapEffortWith,
   probeBinaryAndVersion,
+  readOptionalConfigText,
   requireLaunch,
   safeToolTarget,
   safeToolVariant,
@@ -44,6 +50,13 @@ const FORBIDDEN_READONLY_ARGS = /^(?:--tools|-t|--extension|-e|--mcp|--export)(?
 export const PI_UNSANDBOXED_WRITE_WARNING =
   "Pi write mode runs without an OS filesystem sandbox (unsandboxed). Prefer isolation='worktree'.";
 const FAILED_STOP_REASONS = new Set(["error", "aborted", "failed"]);
+/** Pi keeps its MCP servers in `<agent dir>/mcp.json` and, for a trusted project, `<project>/.pi/mcp.json`. */
+const PI_MCP_FILE = "mcp.json";
+const MAX_PI_MCP_CONFIG_BYTES = 1024 * 1024;
+const MAX_PI_MCP_SERVERS = 64;
+const AGENT_DIR_ARG = /^--agent-dir(?:=|$)/;
+/** A project entry with one of these keys defines a server; without them it only overrides the global entry's switches. */
+const SERVER_DEFINING_KEYS = ["command", "url", "type"] as const;
 const EFFORT_SYNONYMS: Record<string, string> = {
   none: "off",
   "extra-high": "xhigh",
@@ -246,11 +259,105 @@ class PiStreamParser implements AdapterStreamParser {
   }
 }
 
+/** Pi's agent directory: `--agent-dir` of `extra_args`, else `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`. */
+function piAgentDir(env: NodeJS.ProcessEnv, extraArgs: readonly string[], cwd: string): string {
+  const index = extraArgs.findIndex((arg) => AGENT_DIR_ARG.test(arg));
+  const fromArgs = index < 0 ? undefined : extraArgs[index].includes("=") ? extraArgs[index].slice(extraArgs[index].indexOf("=") + 1) : extraArgs[index + 1];
+  const configured = fromArgs?.trim() || getEnvValue(env, "PI_CODING_AGENT_DIR")?.trim();
+  if (!configured) return join(homedir(), ".pi", "agent");
+  return isAbsolute(configured) ? configured : resolve(cwd, configured);
+}
+
+function refusePiMcpConfig(path: string, reason: string) {
+  return mcpPolicyViolation(
+    `inherit_mcp is true, but the Pi MCP config ${path} ${reason}, so an agent-router MCP server in it cannot be excluded. ` +
+    `Repair the file (valid JSON, at most ${MAX_PI_MCP_SERVERS} servers) or set inherit_mcp = false for this harness or run.`,
+  );
+}
+
+async function readPiMcpTable(path: string): Promise<Record<string, unknown>> {
+  let text: string | undefined;
+  try {
+    text = await readOptionalConfigText(path, MAX_PI_MCP_CONFIG_BYTES);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return {};
+    throw refusePiMcpConfig(path, `could not be read safely (${error instanceof Error ? error.message : "unknown error"})`);
+  }
+  if (text === undefined || !text.trim()) return {};
+  let config: unknown;
+  try {
+    config = nodeToValue(parseJsonc(text));
+  } catch {
+    throw refusePiMcpConfig(path, "is not valid JSON");
+  }
+  if (!isObject(config)) throw refusePiMcpConfig(path, "is not a JSON object");
+  if (config.mcpServers === undefined) return {};
+  if (!isObject(config.mcpServers)) throw refusePiMcpConfig(path, "has an mcpServers entry that is not an object");
+  if (Object.keys(config.mcpServers).length > MAX_PI_MCP_SERVERS) throw refusePiMcpConfig(path, "defines too many MCP servers");
+  return config.mcpServers;
+}
+
+/**
+ * The MCP servers a write run of Pi would start: the global `mcp.json` plus the project one (inspected even though Pi
+ * reads it only for a trusted project), a project entry with `command`, `url` or `type` replacing the global one and any
+ * other project entry only overriding its switches (as Pi merges them). Servers with `enabled: false` are left out.
+ * Extension servers never load, since every run passes `--no-extensions`. A file that cannot be read refuses the run.
+ */
+export async function readPiMcpServers(env: NodeJS.ProcessEnv, cwd: string, extraArgs: readonly string[] = []): Promise<ConfiguredMcpServer[]> {
+  const globalPath = join(piAgentDir(env, extraArgs, cwd), PI_MCP_FILE);
+  const projectPath = join(resolve(cwd), ".pi", PI_MCP_FILE);
+  const merged = new Map<string, { final: Record<string, unknown>; layers: unknown[] }>();
+  for (const [name, definition] of Object.entries(await readPiMcpTable(globalPath))) {
+    merged.set(name, { final: isObject(definition) ? definition : {}, layers: [definition] });
+  }
+  for (const [name, definition] of Object.entries(await readPiMcpTable(projectPath))) {
+    const entry = isObject(definition) ? definition : {};
+    const known = merged.get(name);
+    const defines = SERVER_DEFINING_KEYS.some((key) => entry[key] !== undefined);
+    if (defines || known === undefined) merged.set(name, { final: entry, layers: [...(known?.layers ?? []), definition] });
+    else merged.set(name, { final: { ...known.final, ...entry }, layers: [...known.layers, definition] });
+  }
+  return [...merged]
+    .filter(([, { final }]) => final.enabled !== false)
+    .map(([name, { final, layers }]) => ({ name, definition: [final, ...layers] }));
+}
+
+/**
+ * A write run that inherits MCP starts every enabled server of Pi's config, and Pi has no flag to switch one server off for
+ * a single run. So the run is refused when one of them is the agent-router orchestrator (by name or definition), or when
+ * the config cannot be read: a worker never loads the orchestrator.
+ */
+async function assertPiInheritExcludesOrchestrator(input: BuildInvocationInput): Promise<void> {
+  if (mcpRunPolicy(input).kind !== "inherit") return;
+  const extraArgs = input.harness.extra_args ?? [];
+  const servers = await readPiMcpServers(input.env ?? process.env, input.cwd, extraArgs);
+  const orchestrator = servers.filter((server) => isOrchestratorMcpServer(server.name, server.definition)).map((server) => server.name);
+  if (orchestrator.length === 0) return;
+  throw mcpPolicyViolation(
+    `${LABEL} would load the agent-router orchestrator as an MCP server (${orchestrator.map((name) => JSON.stringify(name)).join(", ")}), ` +
+    "and Pi has no flag to switch one server off for a run. Set \"enabled\": false for it in Pi's mcp.json, or set inherit_mcp = false " +
+    "for this harness or run.",
+    { servers: orchestrator },
+  );
+}
+
 export class PiAdapter implements CliAdapter {
   readonly driver = "pi" as const;
   readonly securityGuarantees: Record<RunMode, SecurityGuarantee> = {
     readonly: "tool_allowlist",
     write: "unsandboxed",
+  };
+  readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope> = {
+    readonly: { read_scope: "unknown", shell: "none", verified: "flags" },
+    write: { read_scope: "unknown", shell: "unsandboxed", verified: "unverified" },
+  };
+  /**
+   * `--no-context-files`, `--no-skills` and `--no-extensions` strip instructions, skills and extensions in both modes; Pi has
+   * no native subagents; `--no-mcp` switches every MCP server off (there is no way to keep only some).
+   */
+  readonly ecosystemEnvelopes: Record<RunMode, EcosystemEnvelope> = {
+    readonly: { instructions: "stripped", skills: "stripped", native_subagents: "always_off", mcp_isolation: "enforced" },
+    write: { instructions: "stripped", skills: "stripped", native_subagents: "always_off", mcp_isolation: "enforced" },
   };
 
   mapEffort(effort: string): string {
@@ -259,7 +366,7 @@ export class PiAdapter implements CliAdapter {
 
   async probe(harnessId: string, harness: HarnessConfig, options: { timeoutMs?: number } = {}): Promise<HarnessHealth> {
     const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees };
+    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees, executionEnvelopes: this.executionEnvelopes };
     const binary = await probeBinaryAndVersion(base, timeoutMs);
     if (binary.health) return binary.health;
 
@@ -294,6 +401,8 @@ export class PiAdapter implements CliAdapter {
   }
 
   async buildInvocation(input: BuildInvocationInput): Promise<BuiltInvocation> {
+    assertNoSelectiveMcpAllowlist(LABEL, input);
+    await assertPiInheritExcludesOrchestrator(input);
     const nativeEffort = this.mapEffort(input.effort);
     const launch = requireLaunch(input.harness.binary);
     const provider = resolveUpstreamProvider(input.harness, input.model);
@@ -313,7 +422,7 @@ export class PiAdapter implements CliAdapter {
       "--no-prompt-templates",
       "--no-context-files",
     ];
-    if (!input.inheritMcp || input.mode === "readonly") args.push("--no-mcp");
+    if (mcpRunPolicy(input).kind === "off") args.push("--no-mcp");
 
     if (input.systemContext) {
       // Pi treats --append-system-prompt values as paths when they match a file, so always pass a file.

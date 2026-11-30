@@ -1,10 +1,22 @@
+import { homedir } from "node:os";
+import { posix, win32 } from "node:path";
 import type { HarnessConfig } from "../config/schema.js";
 import { redactSecrets } from "../logging.js";
 import { ProgressTracker } from "../runtime/checkpoint.js";
 import { truncateUtf8 } from "../runtime/output.js";
 import type { NormalizedActionEvent } from "../runtime/stuck-detector.js";
-import type { HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, StructuredError, UsageStats } from "../types.js";
+import type { AccessDenial, AccessDenialKind, EcosystemEnvelope, ExecutionEnvelope, HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, StructuredError, UsageStats } from "../types.js";
+import {
+  DenialInputScrubber,
+  scrubParsedClaudePayload,
+  type ClaudeScrubMarkers,
+} from "./claude-denial-scrub.js";
+import {
+  assertExtraMcpConfigsExcludeOrchestrator, claudeManagedMcpPath, mayLoadClaudePluginMcp, readClaudeManagedMcpServers,
+  writeClaudeInheritMcpConfig, writeClaudeMcpAllowlistConfig,
+} from "./claude-mcp-config.js";
 import { inspectClaudeReadonlyForwardedEnv } from "./claude-settings-env.js";
+import { isOrchestratorMcpServer, mcpPolicyViolation, mcpRunPolicy } from "./mcp-policy.js";
 import { MAX_DIAGNOSTIC_ERROR_BYTES, assertSandboxExtraArgs, isNonResultEvent, outputModeFor } from "./parsers.js";
 import {
   BoundedLines,
@@ -52,7 +64,21 @@ const SETTINGS_FILE = "claude-settings.json";
 const SUBAGENT_DEPTH_ENV = "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH";
 const NATIVE_SUBAGENT_TOOLS = "Task,Agent";
 const TOOL_RESULT_OMITTED = "[tool_result omitted from log]";
+const TOOL_INPUT_OMITTED = "[tool_input omitted from log]";
+const CLAUDE_SCRUB_MARKERS: ClaudeScrubMarkers = {
+  toolInput: TOOL_INPUT_OMITTED,
+  toolResult: TOOL_RESULT_OMITTED,
+};
 const READONLY_TOOLS = "Read,Glob,Grep";
+/**
+ * Appended to the system prompt of every readonly run (with or without caller context). Under `--tools Read,Glob,Grep`
+ * and `--permission-mode plan` the model otherwise tries to write a plan file or call ExitPlanMode, and those calls are
+ * denied and wasted.
+ */
+export const CLAUDE_READONLY_INSTRUCTION =
+  "Read-only analysis task: only Read, Glob, and Grep inside the working directory are available " +
+  "(no Write, Edit, Bash, shell, or plan-file tools). Do not attempt to write a plan file or call ExitPlanMode; " +
+  "return your complete answer directly.";
 const DISALLOWED_TOOLS_FLAGS = ["--disallowed-tools", "--disallowedTools"] as const;
 /** Flags that would widen tools, permissions, MCP servers or settings beyond the readonly profile built below. */
 const FORBIDDEN_READONLY_ARGS = new RegExp(`^(?:${[
@@ -80,16 +106,26 @@ const EFFORT_SYNONYMS: Record<string, string> = {
 /**
  * Refuses `--mcp-config` in a write run whenever MCP isolation was requested (`inherit_mcp` is false) or the sandbox must hold
  * (`allow_unsandboxed_write` is not true): the flag would launch an MCP server process the run's policy never saw. The
- * readonly profile refuses it separately, whatever the settings.
+ * readonly profile refuses it separately, whatever the settings. A full inherit with unsandboxed writes allowed keeps the
+ * flag, but each of its configs is still read for the orchestrator (`assertExtraMcpConfigsExcludeOrchestrator`).
  */
-function assertNoWriteMcpConfig(input: BuildInvocationInput, userArgs: readonly string[]): void {
-  if (input.mode !== "write" || (input.inheritMcp && input.allowUnsandboxedWrite === true)) return;
+async function assertWriteMcpConfigArgs(input: BuildInvocationInput, userArgs: readonly string[]): Promise<void> {
+  const policy = mcpRunPolicy(input).kind;
+  if (input.mode !== "write") return;
+  if (policy === "inherit" && input.allowUnsandboxedWrite === true) {
+    await assertExtraMcpConfigsExcludeOrchestrator(userArgs, input.cwd);
+    return;
+  }
+  // An allowlisted run hands Claude its own MCP config; a second one from extra_args would load servers outside the allowlist.
   const arg = userArgs.find((candidate) => MCP_CONFIG_ARG.test(candidate));
   if (arg === undefined) return;
+  const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
   const error: StructuredError = {
     code: "SANDBOX_POLICY_VIOLATION",
-    message: `${LABEL} extra_args contains ${JSON.stringify(arg)}, which can start an arbitrary local MCP server process with your privileges. ` +
-      "It is refused in write mode unless inherit_mcp is true and allow_unsandboxed_write is true.",
+    message: `${LABEL} extra_args contains ${JSON.stringify(flagName)}, which can start an arbitrary local MCP server process with your privileges. ` +
+      (policy === "allowlist"
+        ? "It is refused while mcp_allowlist selects the MCP servers of this run."
+        : "It is refused in write mode unless inherit_mcp is true and allow_unsandboxed_write is true."),
     retryable: false,
   };
   throw error;
@@ -143,9 +179,112 @@ function claudeUsage(result: JsonObject): UsageStats | undefined {
   });
 }
 
-function describeDenials(denials: unknown[]): string {
-  const tools = denials.map((denial) => (isObject(denial) ? asString(denial.tool_name) : undefined) ?? "unknown");
-  return `Claude denied ${denials.length} tool call(s): ${[...new Set(tools)].join(", ")}.`;
+/** Distinct tool names listed in the legacy denial warning; the count always covers every denial. */
+const MAX_WARNING_TOOL_NAMES = 8;
+const MAX_DENIAL_TOOL_CHARS = 64;
+
+/** Legacy one-line denial warning; tool names are redacted and bounded, the total count is exact. */
+function describeDenials(denials: readonly unknown[], extraSecrets: readonly string[]): string {
+  const names = new Set<string>();
+  for (const denial of denials.slice(0, MAX_INSPECTED_DENIALS)) {
+    const raw = (isObject(denial) ? asString(denial.tool_name) : undefined) ?? "unknown";
+    names.add(redactSecrets(raw, [...extraSecrets]).slice(0, MAX_DENIAL_TOOL_CHARS));
+    if (names.size >= MAX_WARNING_TOOL_NAMES) break;
+  }
+  return `Claude denied ${denials.length} tool call(s): ${[...names].join(", ")}.`;
+}
+
+/** Tools whose target is a path or glob that `--restricted` confines to the working directory. */
+const FILE_TOOLS: ReadonlySet<string> = new Set(["Read", "Glob", "Grep", "LS", "NotebookRead"]);
+/** Tools the readonly profile does not offer at all (writes, shell, network, plan and subagent tools). */
+const NON_READONLY_TOOLS: ReadonlySet<string> = new Set([
+  "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "WebFetch", "WebSearch",
+  "ExitPlanMode", "EnterPlanMode", "Task", "Agent",
+]);
+const MAX_ACCESS_DENIAL_GROUPS = 8;
+/** Denials inspected per run; a flood of denied calls cannot make `finish()` do unbounded work. */
+const MAX_INSPECTED_DENIALS = 256;
+const MAX_DENIAL_TARGET_CHARS = 120;
+/** A tool error that says the call was refused because of the `--restricted` file confinement. */
+const RESTRICTED_ERROR = /--restricted|confines the file tools|\bis outside\b/i;
+const GLOB_METACHARACTERS = /[*?[{]/;
+const WINDOWS_ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\\\\)/;
+
+/** Whether a tool target (a literal path, or a Glob pattern whose literal prefix is a path) resolves outside `cwd`; purely lexical. */
+function targetOutsideCwd(target: string, cwd: string, isGlob: boolean): boolean {
+  // Only Glob.pattern is a glob expression; literal paths for Read/Grep/LS may contain `[` or `{` in real filenames.
+  const literal = isGlob ? target.split(GLOB_METACHARACTERS)[0] || "." : target;
+  const expanded = literal === "~" || /^~[\\/]/.test(literal) ? posix.join(homedir(), literal.slice(2)) : literal;
+  const windowsCwd = WINDOWS_ABSOLUTE.test(cwd);
+  const windowsTarget = WINDOWS_ABSOLUTE.test(expanded);
+  const absoluteTarget = windowsTarget || expanded.startsWith("/");
+  // A path of the other syntax family can never be inside `cwd`.
+  if (absoluteTarget && windowsTarget !== windowsCwd) return true;
+  const lib = windowsCwd ? win32 : posix;
+  const remainder = lib.relative(lib.resolve(cwd), lib.resolve(cwd, expanded));
+  return remainder === ".." || remainder.startsWith(`..${lib.sep}`) || lib.isAbsolute(remainder);
+}
+
+/**
+ * The path or glob a file tool was called with; never any other tool input. `pattern` is a path only for Glob: for
+ * Grep it is a search regex (`/etc/passwd` there is text to find, not a file read).
+ */
+function fileToolTarget(tool: string, input: unknown): { target: string; isGlob: boolean } | undefined {
+  if (!isObject(input)) return undefined;
+  const keys = tool === "Glob" ? ["file_path", "path", "pattern"] : ["file_path", "path"];
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) return { target: value, isGlob: tool === "Glob" && key === "pattern" };
+  }
+  return undefined;
+}
+
+/**
+ * Groups the typed `permission_denials` of a result by (kind, tool): bounded, with at most one redacted and truncated
+ * sample target per group. Only file tools contribute a target (a path or a Glob pattern); a Bash command body or any other
+ * tool input is never copied.
+ */
+function classifyDenials(
+  denials: readonly unknown[],
+  cwd: string | undefined,
+  restrictedErrorIds: ReadonlySet<string>,
+  extraSecrets: readonly string[],
+  mode: RunMode | undefined,
+): AccessDenial[] {
+  // `--restricted` confinement and the readonly tool allowlist exist only in the readonly profile; a write run's denials
+  // come from the permission policy, so they are never blamed on confinement.
+  const readonlyProfile = mode !== "write";
+  const groups = new Map<string, AccessDenial>();
+  for (const denial of denials.slice(0, MAX_INSPECTED_DENIALS)) {
+    if (!isObject(denial)) continue;
+    const tool = redactSecrets(asString(denial.tool_name) ?? "unknown", [...extraSecrets]).slice(0, MAX_DENIAL_TOOL_CHARS);
+    const isFileTool = FILE_TOOLS.has(tool);
+    const extracted = isFileTool ? fileToolTarget(tool, denial.tool_input) : undefined;
+    const target = extracted?.target;
+    const toolUseId = asString(denial.tool_use_id);
+    let kind: AccessDenialKind = "permission_denied";
+    if (readonlyProfile && isFileTool) {
+      const outside = extracted !== undefined && cwd !== undefined && targetOutsideCwd(extracted.target, cwd, extracted.isGlob);
+      if (outside || (toolUseId !== undefined && restrictedErrorIds.has(toolUseId))) kind = "outside_cwd";
+    } else if (readonlyProfile && NON_READONLY_TOOLS.has(tool)) kind = "tool_not_allowed";
+    const key = `${kind}\u0000${tool}`;
+    let group = groups.get(key);
+    if (!group) {
+      if (groups.size >= MAX_ACCESS_DENIAL_GROUPS) continue;
+      group = { kind, tool, count: 0 };
+      groups.set(key, group);
+    }
+    group.count += 1;
+    if (group.sample_target === undefined && target !== undefined) {
+      group.sample_target = redactSecrets(target, [...extraSecrets]).slice(0, MAX_DENIAL_TARGET_CHARS);
+    }
+  }
+  return [...groups.values()];
+}
+
+function describeOutsideCwd(denials: readonly AccessDenial[]): string {
+  const count = denials.filter((denial) => denial.kind === "outside_cwd").reduce((sum, denial) => sum + denial.count, 0);
+  return `Claude --restricted confined file tools to the working directory; ${count} read(s) outside it were denied.`;
 }
 
 /** Finds the `type: "result"` object in a JSON value (object or array of messages). */
@@ -194,10 +333,13 @@ function contentBlocks(event: JsonObject): JsonObject[] {
 
 class ClaudeStreamParser implements AdapterStreamParser {
   private readonly lines = new BoundedLines();
-  private readonly rawText = new BoundedLines();
+  private readonly scrubbedLines = new BoundedLines();
+  private readonly scrubbedRawText = new BoundedLines();
   private readonly tracker: ProgressTracker;
   private result?: JsonObject;
   private streamEvents = 0;
+  private readonly denialScrubber = new DenialInputScrubber();
+  private readonly diagnosticScrubber = new DenialInputScrubber();
   private lastMessageId?: string;
   /** Text of the latest assistant message: its content blocks arrive as separate events and are joined here, bounded. */
   private readonly lastAssistantText = new BoundedText();
@@ -209,8 +351,10 @@ class ClaudeStreamParser implements AdapterStreamParser {
   private readonly openToolCalls = new Map<string, { tool: string; target?: string; variant?: string }>();
   /** The assistant message whose content blocks are still arriving. */
   private pendingTurn?: AssistantTurnEvent;
+  /** ids of tool calls whose error result explicitly blames the `--restricted` confinement; bounded, no error text kept. */
+  private readonly restrictedErrorIds = new Set<string>();
 
-  constructor(private readonly extraSecrets: string[] = []) {
+  constructor(private readonly extraSecrets: string[] = [], private readonly cwd?: string, private readonly mode?: RunMode) {
     this.tracker = new ProgressTracker(extraSecrets);
   }
 
@@ -232,6 +376,13 @@ class ClaudeStreamParser implements AdapterStreamParser {
     this.pendingTurn = undefined;
   }
 
+  /** Remembers only that a tool error mentioned the confinement; the text itself is dropped. */
+  private noteRestrictedError(id: string, block: JsonObject): void {
+    if (block.is_error !== true || !RESTRICTED_ERROR.test(toolResultText(block.content))) return;
+    if (this.restrictedErrorIds.size >= MAX_OPEN_TOOL_CALLS) this.restrictedErrorIds.delete(this.restrictedErrorIds.keys().next().value!);
+    this.restrictedErrorIds.add(id);
+  }
+
   private recordToolResult(block: JsonObject): void {
     const id = asString(block.tool_use_id);
     const call = id === undefined ? undefined : this.openToolCalls.get(id);
@@ -244,14 +395,27 @@ class ClaudeStreamParser implements AdapterStreamParser {
 
   pushLine(line: string): void {
     if (!line.trim()) {
-      if (this.rawText.length) this.rawText.push(line);
+      if (this.scrubbedRawText.length) this.scrubbedRawText.push(line);
       return;
     }
+    // Track whether this line starts inside an already-open multi-line JSON document BEFORE scrubbing advances state:
+    // a nested single-line object (e.g. a `tool_input` value on its own line) must never be parsed as a top-level event/result.
+    const insideMultiline = this.diagnosticScrubber.active;
+    // Scrub every diagnostic line in stream order BEFORE filtering or truncating so split key/colon lines never drop context.
+    const scrubbed = this.scrubWith(this.diagnosticScrubber, line);
     // Once stream-json events flow, every line is one event; keeping the raw lines would only copy tool output.
-    if (this.streamEvents === 0) this.lines.push(line);
+    if (this.streamEvents === 0) {
+      this.lines.push(line);
+      this.scrubbedLines.push(scrubbed);
+    }
+    if (insideMultiline) {
+      this.scrubbedRawText.push(scrubbed);
+      return;
+    }
     const parsed = tryParseJson(line);
-    if (parsed === undefined) {
-      this.rawText.push(line);
+    // Standalone JSON primitives (e.g. a split property name `"tool_input"` on its own line) are not events; keep the scrubbed text.
+    if (parsed === undefined || (!isObject(parsed) && !Array.isArray(parsed))) {
+      this.scrubbedRawText.push(scrubbed);
       return;
     }
     if (isObject(parsed) && typeof parsed.type === "string") this.handleEvent(parsed);
@@ -271,28 +435,39 @@ class ClaudeStreamParser implements AdapterStreamParser {
     return this.tracker.liveStats();
   }
 
-  /** Drops tool_result bodies (file contents, command output) from stdout.log; every other line is kept verbatim. */
+  /**
+   * Drops tool_result bodies, tool_use_result mirrors, assistant tool_use inputs, and permission_denials[].tool_input
+   * from stdout.log; every other line is kept verbatim. Handles single-line JSON events, buffered JSON arrays, and
+   * pretty-printed multi-line JSON (including single-line items nested inside multi-line arrays and key/colon line breaks).
+   */
   sanitizeLogLine(line: string): string {
-    if (!line.includes('"tool_result"') && !line.includes('"tool_use_result"')) return line;
-    const event = tryParseJson(line);
-    if (!isObject(event) || event.type !== "user") return line;
-    const message = isObject(event.message) ? event.message : undefined;
-    if (!message || !Array.isArray(message.content)) return line;
-    let changed = false;
-    const content = message.content.map((block: unknown) => {
-      if (!isObject(block) || block.type !== "tool_result") return block;
-      changed = true;
-      return {
-        type: "tool_result",
-        ...(block.tool_use_id !== undefined ? { tool_use_id: block.tool_use_id } : {}),
-        ...(block.is_error !== undefined ? { is_error: block.is_error } : {}),
-        content: TOOL_RESULT_OMITTED,
-      };
-    });
-    if (!changed) return line;
-    // `tool_use_result` mirrors the same body at the event top level.
-    const { tool_use_result: _omitted, ...rest } = event;
-    return JSON.stringify({ ...rest, message: { ...message, content } });
+    return this.scrubWith(this.denialScrubber, line);
+  }
+
+  private scrubWith(scrubber: DenialInputScrubber, line: string): string {
+    const trimmed = line.trim();
+    // Only take the standalone single-line JSON fast path when no outer multi-line container is open; otherwise a single-line
+    // denial object nested inside a multi-line `permission_denials: [` array would lose its outer context.
+    if (!scrubber.active && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
+      const parsed = tryParseJson(line);
+      if (parsed !== undefined) {
+        const scrubbed = scrubParsedClaudePayload(parsed, CLAUDE_SCRUB_MARKERS);
+        return scrubbed.changed ? JSON.stringify(scrubbed.value) : line;
+      }
+    }
+    if (
+      !scrubber.active
+      && !line.includes('"permission_denials"')
+      && !line.includes('"tool_result"')
+      && !line.includes('"tool_use_result"')
+      && !line.includes('"tool_use"')
+      && !line.includes('"content"')
+      && !line.includes("{")
+      && !line.includes("[")
+    ) {
+      return line;
+    }
+    return scrubber.scrub(line, CLAUDE_SCRUB_MARKERS);
   }
 
   private handleEvent(event: JsonObject): void {
@@ -309,6 +484,7 @@ class ClaudeStreamParser implements AdapterStreamParser {
         const id = block.type === "tool_result" ? asString(block.tool_use_id) : undefined;
         if (!id) continue;
         this.tracker.recordToolEnd(id, block.is_error !== true);
+        this.noteRestrictedError(id, block);
         this.recordToolResult(block);
       }
     } else if (type === "result") {
@@ -373,15 +549,17 @@ class ClaudeStreamParser implements AdapterStreamParser {
     const result = this.result;
 
     if (!result) {
+      const scrubbedRaw = this.scrubbedRawText.text().trim();
+      const scrubbedLines = this.scrubbedLines.text().trim();
       if (!exitedCleanly(input)) {
         // In stream-json mode the raw lines carry tool output (file contents), so only explicit CLI/assistant errors
         // and stderr may reach the classifier; otherwise a file that mentions "rate limit" would trigger a cooldown.
         const reported = streamMode
-          ? this.assistantErrors.join("\n").trim() || this.rawText.text().trim() || undefined
-          : this.rawText.text().trim() || this.lines.text().trim() || undefined;
+          ? this.assistantErrors.join("\n").trim() || scrubbedRaw || undefined
+          : scrubbedRaw || scrubbedLines || undefined;
         return classifiedFailure(LABEL, input, reported, "NON_ZERO_EXIT", { warnings, summary: streamMode ? this.lastAssistantText.text() : undefined });
       }
-      return degradedOrParseError(LABEL, input, streamMode ? this.lastAssistantText.text() : this.rawText.text(), "no result object", {
+      return degradedOrParseError(LABEL, input, streamMode ? this.lastAssistantText.text() : scrubbedRaw, "no result object", {
         // Typed assistant messages arrived, so the text is the model's own prose, never a CLI diagnostic.
         allowStdoutErrorClassification: !streamMode,
       });
@@ -393,7 +571,9 @@ class ClaudeStreamParser implements AdapterStreamParser {
     const text = resultText || this.lastAssistantText.text();
     const subtype = asString(result.subtype) ?? "";
     const denials = Array.isArray(result.permission_denials) ? result.permission_denials : [];
-    if (denials.length > 0) warnings.push(describeDenials(denials));
+    const accessDenials = classifyDenials(denials, this.cwd, this.restrictedErrorIds, this.extraSecrets, this.mode);
+    if (denials.length > 0) warnings.push(describeDenials(denials, this.extraSecrets));
+    if (accessDenials.some((denial) => denial.kind === "outside_cwd")) warnings.push(describeOutsideCwd(accessDenials));
     const isError = result.is_error === true || subtype.startsWith("error");
 
     if (isError || !exitedCleanly(input)) {
@@ -408,16 +588,19 @@ class ClaudeStreamParser implements AdapterStreamParser {
       // it out of the summary leaves the shared/write safe_to_reroute decision to real partial output.
       const assistantText = this.lastAssistantText.text();
       const summary = isError ? (assistantText.trim() === (message ?? "").trim() ? "" : assistantText) : text;
-      return classifiedFailure(LABEL, input, message, "NON_ZERO_EXIT", {
-        usage,
-        warnings,
-        summary,
-        details: {
-          subtype: safeDetailLabel(subtype),
-          is_error: result.is_error === true,
-          ...(denials.length > 0 ? { permission_denials: denials.length } : {}),
-        },
-      });
+      return {
+        ...classifiedFailure(LABEL, input, message, "NON_ZERO_EXIT", {
+          usage,
+          warnings,
+          summary,
+          details: {
+            subtype: safeDetailLabel(subtype),
+            is_error: result.is_error === true,
+            ...(denials.length > 0 ? { permission_denials: denials.length } : {}),
+          },
+        }),
+        ...(accessDenials.length > 0 ? { accessDenials } : {}),
+      };
     }
 
     return {
@@ -425,15 +608,64 @@ class ClaudeStreamParser implements AdapterStreamParser {
       summary: redactSecrets(text),
       ...(usage ? { usage } : {}),
       ...(warnings.length ? { warnings } : {}),
+      ...(accessDenials.length > 0 ? { accessDenials } : {}),
     };
   }
 }
 
+export interface ClaudeAdapterOptions {
+  /** The managed MCP config file (default: the platform's, see `claudeManagedMcpPath`); tests point it elsewhere. */
+  managedMcpPath?: string;
+}
+
+/**
+ * Claude Code with a managed MCP config loads only its servers and refuses `--strict-mcp-config`, so a run that must
+ * switch MCP off or select an allowlist cannot; an inheriting run may go ahead unless a managed server is the orchestrator.
+ * Returns true when the managed config decides the run's MCP servers (nothing else is passed then).
+ */
+async function assertManagedMcpPolicy(path: string, input: BuildInvocationInput): Promise<boolean> {
+  const policy = mcpRunPolicy(input).kind;
+  const managed = await readClaudeManagedMcpServers(path, policy);
+  if (managed === undefined) return false;
+  if (policy !== "inherit") {
+    throw mcpPolicyViolation(
+      `${LABEL} has a managed MCP config (${path}), which takes exclusive control of MCP servers: Claude refuses ` +
+      "--strict-mcp-config and --mcp-config while it exists, so this run cannot " +
+      (policy === "off" ? "switch its MCP servers off (readonly runs and inherit_mcp = false need that)." : "load only the mcp_allowlist servers.") +
+      " Ask the administrator to change it, or use another harness.",
+    );
+  }
+  const orchestrator = managed.filter((server) => isOrchestratorMcpServer(server.name, server.definition)).map((server) => server.name);
+  if (orchestrator.length > 0) {
+    throw mcpPolicyViolation(
+      `${LABEL}'s managed MCP config (${path}) defines the agent-router orchestrator (${orchestrator.map((name) => JSON.stringify(name)).join(", ")}), ` +
+      "and Claude cannot switch a managed server off for one run (inherit_mcp = false cannot either while that config exists); " +
+      "a worker may never load it. Ask the administrator to remove it, or use another harness.",
+      { servers: orchestrator },
+    );
+  }
+  return true;
+}
+
 export class ClaudeAdapter implements CliAdapter {
   readonly driver = "claude" as const;
+  constructor(private readonly options: ClaudeAdapterOptions = {}) {}
   readonly securityGuarantees: Record<RunMode, SecurityGuarantee> = {
     readonly: "tool_allowlist",
     write: "tool_allowlist",
+  };
+  readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope> = {
+    readonly: { read_scope: "cwd_only", shell: "none", verified: "flags" },
+    write: { read_scope: "unknown", shell: "unknown", verified: "unverified" },
+  };
+  /**
+   * Readonly: `--restricted` and `--tools Read,Glob,Grep` leave no skill or subagent tool, and `--strict-mcp-config` with
+   * `--disallowed-tools mcp__*` loads no MCP server. Write: subagent depth is clamped through `--settings`, and MCP is either
+   * off (`--strict-mcp-config`) or limited to a per-job `--mcp-config` holding only the allowlisted servers.
+   */
+  readonly ecosystemEnvelopes: Record<RunMode, EcosystemEnvelope> = {
+    readonly: { instructions: "native", skills: "readonly_disabled", native_subagents: "disabled_in_mode", mcp_isolation: "enforced" },
+    write: { instructions: "native", skills: "native", native_subagents: "enforced_clamp", mcp_isolation: "selective_allowlist" },
   };
 
   mapEffort(effort: string): string {
@@ -442,7 +674,7 @@ export class ClaudeAdapter implements CliAdapter {
 
   async probe(harnessId: string, harness: HarnessConfig, options: { timeoutMs?: number } = {}): Promise<HarnessHealth> {
     const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees };
+    const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees, executionEnvelopes: this.executionEnvelopes };
     const binary = await probeBinaryAndVersion(base, timeoutMs);
     if (binary.health) return binary.health;
 
@@ -476,8 +708,9 @@ export class ClaudeAdapter implements CliAdapter {
       readonlyForbidden: FORBIDDEN_READONLY_ARGS,
       writeForbidden: FORBIDDEN_WRITE_BYPASS_ARGS,
     });
-    assertNoWriteMcpConfig(input, userArgs);
+    await assertWriteMcpConfigArgs(input, userArgs);
     const launch = requireLaunch(input.harness.binary);
+    const managedMcp = await assertManagedMcpPolicy(this.options.managedMcpPath ?? claudeManagedMcpPath(), input);
     // stream-json lets a timed-out job keep its partial progress; extra_args may still pick another format.
     const formatChosen = userArgs.some((arg) => arg === "--output-format" || arg.startsWith("--output-format="));
     const args = [
@@ -488,8 +721,12 @@ export class ClaudeAdapter implements CliAdapter {
       ...(isExplicitEffort(nativeEffort) ? ["--effort", nativeEffort] : []),
     ];
 
-    if (input.systemContext) {
-      const systemFile = await writePrivateFile(input.jobDir, SYSTEM_PROMPT_FILE, input.systemContext);
+    // A readonly run always carries the readonly instruction, after any caller context.
+    const systemPrompt = input.mode === "readonly"
+      ? (input.systemContext ? `${input.systemContext}\n\n${CLAUDE_READONLY_INSTRUCTION}` : CLAUDE_READONLY_INSTRUCTION)
+      : input.systemContext;
+    if (systemPrompt) {
+      const systemFile = await writePrivateFile(input.jobDir, SYSTEM_PROMPT_FILE, systemPrompt);
       tempFiles.push(systemFile);
       args.push("--append-system-prompt-file", systemFile);
     }
@@ -508,7 +745,6 @@ export class ClaudeAdapter implements CliAdapter {
         "--permission-mode", input.harness.write_permission_mode ?? "acceptEdits",
         "--permission-prompts", "none",
       );
-      if (!input.inheritMcp) args.push("--strict-mcp-config");
     }
 
     let extraArgs = userArgs;
@@ -528,6 +764,34 @@ export class ClaudeAdapter implements CliAdapter {
       warnings.push(...forwarded.warnings);
       if (forwarded.names.length > 0) envOverrides = { ...forwarded.env };
       if (forwarded.secrets.length > 0) secrets = forwarded.secrets;
+    }
+    if (input.mode === "write") {
+      const policy = mcpRunPolicy(input);
+      if (policy.kind === "off") args.push("--strict-mcp-config");
+      if (policy.kind === "allowlist") {
+        // Only the allowlisted servers go into a private per-job config; `--strict-mcp-config` makes Claude ignore every other source.
+        const projectDirs = [input.cwd, ...(input.sourceCwd !== undefined ? [input.sourceCwd] : [])];
+        const allowlisted = await writeClaudeMcpAllowlistConfig(input.jobDir, input.env ?? process.env, projectDirs, policy.names);
+        tempFiles.push(allowlisted.path);
+        args.push("--strict-mcp-config", "--mcp-config", allowlisted.path);
+        warnings.push(...allowlisted.warnings);
+        if (allowlisted.secrets.length > 0) secrets = [...(secrets ?? []), ...allowlisted.secrets];
+      }
+      if (policy.kind === "inherit" && !managedMcp) {
+        // A worker never loads the orchestrator: when the config defines it, or plugins may declare servers that cannot be
+        // inspected, only the other verified servers are handed over (`--strict-mcp-config` then skips every plugin server).
+        const projectDirs = [input.cwd, ...(input.sourceCwd !== undefined ? [input.sourceCwd] : [])];
+        const env = input.env ?? process.env;
+        const inherited = await writeClaudeInheritMcpConfig(input.jobDir, env, projectDirs, {
+          pluginMcpUnverified: await mayLoadClaudePluginMcp(env, userArgs),
+        });
+        if (inherited?.path) {
+          tempFiles.push(inherited.path);
+          args.push("--strict-mcp-config", "--mcp-config", inherited.path);
+          if (inherited.secrets.length > 0) secrets = [...(secrets ?? []), ...inherited.secrets];
+        }
+        warnings.push(...inherited?.warnings ?? []);
+      }
     }
     if (clampDepth) {
       const depth = String(disablesSubagents ? 0 : control.maxDepth);
@@ -560,6 +824,6 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   createStreamParser(options?: StreamParserOptions): AdapterStreamParser {
-    return new ClaudeStreamParser(options?.extraSecrets);
+    return new ClaudeStreamParser(options?.extraSecrets, options?.cwd, options?.mode);
   }
 }

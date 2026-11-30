@@ -76,6 +76,8 @@ Only when the user explicitly asked to set up or verify the orchestrator (never 
 | Update after `git pull` | Guide P8 |
 | Full verification | Guide P9 |
 | Errors, warnings, odd behavior | Guide §5 |
+| Readonly worker cannot read host paths or run a shell: `execution_envelope`, `requires`, `CAPABILITY_MISMATCH`, `access_denials` | Guide §5 "Execution envelopes" |
+| Worker MCP servers (`mcp_allowlist`, tighten-only `inherit_mcp`), `ecosystem_envelopes`, peer deliverables (`workflow.deliverables`, `peer_route_skew`) | Guide §5 "Worker MCP policy", "Ecosystem envelopes", "Multi-deliverable workflows" |
 | Windows issues: Codex `SANDBOX_UNAVAILABLE`, Claude `readonly` auth forwarding, T3 Code `antigravity:t3:<id>` profiles | Guide §3 (isolated hosts) and §5 |
 | Valid enum values / required fields | Guide §6 |
 
@@ -85,6 +87,7 @@ Only when the user explicitly asked to set up or verify the orchestrator (never 
 - **Design Gate (when orchestrator/swarm is requested):** before changing contracts (MCP tool schemas, CLI flags, TOML schema), safety boundaries (sandbox, readonly, recursion, redaction), persistence/schemas, failover/concurrency, or choosing between competing architectures, consult cross-vendor advisors with `orch_plan_preview` using `intent: "design_consult"` (pass `host_vendor` so advisors come from other vendors), then record the decision.
 - Single sources of truth: drivers in `src/drivers.ts`, schema in `src/config/schema.ts`, roles in `src/roles/registry.ts`, built-in catalog in `defaults/catalog.toml`.
 - New TOML examples go in `docs/examples/` and need an expectation in `tests/unit/docs-examples.test.ts`.
+- Execution envelopes (`executionEnvelopes` per adapter, `src/planner/capabilities.ts`) must stay truthful: declare only what the CLI flags enforce, use `unknown` otherwise, and never route on an unverified claim.
 - Keep `README.md`, `README.ru.md`, `README.zh.md` synchronized (same sections, tables, numbers).
 - Keep this file ≤ 120 lines and English-only; put detail into `docs/AI_AGENT_GUIDE.md`.
 - CLI wait and event-driven MCP status guidance: see `docs/AI_AGENT_GUIDE.md` §2, §5, and §6. `agrmcp wait` exit codes: `0` terminal, `2` timeout, `130` cancelled.

@@ -8,22 +8,28 @@ import { StringDecoder } from "node:string_decoder";
 import type {
   AdapterStreamParser, AdapterRegistryLike, BuiltInvocation, CliAdapter, NativeSubagentsControl, ParsedAdapterResult,
 } from "../adapters/types.js";
+import { mcpPolicyViolation, resolveEffectiveMcpPolicy, type EffectiveMcpPolicy } from "../adapters/mcp-policy.js";
 import { assertCommandLineFits } from "../adapters/parsers.js";
+import { harnessEcosystemEnvelopes } from "../adapters/registry.js";
 import { discoverCliLimits, type CliLimitDiscoveryOptions } from "../config/cli-limits.js";
 import { getWorktreesDir } from "../config/paths.js";
 import { resolveModelAlias, type ConfigManager, type ConfigSnapshot } from "../config/resolver.js";
 import type { DefaultsConfig, HarnessConfig, ModelConfig } from "../config/schema.js";
 import { logger, redactSecrets, registerSecretValues } from "../logging.js";
 import { invalidInputError } from "../mcp/input.js";
+import { canonicalMcpAllowlist, canonicalMcpRequest } from "../mcp/idempotency.js";
 import {
   delegationAvailability, findScopeViolations, suggestRuntimeAlternatives, validateScopePatterns, type ArtifactInputEdge, type PlanPreviewResult,
   type PlanTournamentGroup,
 } from "../planner/preview.js";
+import {
+  buildAccessRemediation, envelopeSatisfiesRequirements, normalizeRequirements, requirementsMatchSaved, resolveExecutionEnvelope,
+} from "../planner/capabilities.js";
 import type { WorkflowKind } from "../planner/workflows.js";
 import { getRoleDefinition } from "../roles/registry.js";
 import type {
-  ContractKind, ErrorCode, FailureScope, HarnessConcurrencyInfo, HarnessHealth, IsolationMode, JobPhase, JobProgressSummary, JobRecord,
-  JobTimeoutInfo, ProgressCheckpoint, ProgressToolStep, RunMode, StallSignal, StructuredError, TimeoutKind, WorktreeInfo,
+  AccessDenial, ContractKind, ErrorCode, ExecutionEnvelope, FailureScope, HarnessConcurrencyInfo, HarnessHealth, IsolationMode, JobPhase, JobProgressSummary, JobRecord,
+  JobTimeoutInfo, ProgressCheckpoint, ProgressToolStep, RunMode, StallSignal, StructuredError, SubtaskRequirements, TimeoutKind, WorktreeInfo,
 } from "../types.js";
 import {
   allowedRootsFromEnv, buildChildEnv, checkRecursionLimit, getCurrentOrchDepth, IGNORE_SUBMODULES, isInsidePath, revalidateCwd, runFilterFreeGit,
@@ -56,6 +62,8 @@ import {
 } from "./worktree.js";
 
 const PLAN_CACHE_SIZE = 200;
+/** Longest `result.remediation` kept on a job result. */
+const MAX_REMEDIATION_BYTES = 2_048;
 const MAX_STORED_TERMINAL_JOBS = 500;
 const STREAM_DRAIN_AFTER_EXIT_MS = 1_500;
 /** After process-tree termination ends (or fails), how long the child may still take to exit before its streams are cut. */
@@ -129,6 +137,8 @@ const MAX_UPSTREAM_ARTIFACT_BYTES = 16 * 1024;
 const UPSTREAM_OPEN_TAG = '<upstream_artifacts untrusted="true">\n';
 const UPSTREAM_CLOSE_TAG = "\n</upstream_artifacts>";
 const UPSTREAM_TAG = /<(\/?)(upstream_artifacts)/gi;
+/** When upstream artifacts overflow, terminal verdicts are guaranteed at most this share of the usable bytes. */
+const UPSTREAM_VERDICT_SHARE = 0.45;
 /** Used for a blind judge whose plan stored no prompt; the anonymous candidate packet carries the real context. */
 const DEFAULT_JUDGE_PROMPT = "Judge the anonymous candidates in <upstream_artifacts> against the acceptance criteria. Use only " +
   "the candidate labels, read the patch files if needed, and return the judge contract.";
@@ -164,7 +174,8 @@ const COOLDOWNS: Partial<Record<ErrorCode, number>> = {
 
 export function defaultFailureScope(code: ErrorCode): FailureScope {
   if (code === "MODEL_UNSUPPORTED" || code === "PROMPT_TOO_LARGE") return "model";
-  if (code === "HARNESS_UNAVAILABLE" || COOLDOWNS[code]) return "harness";
+  // A capability mismatch is a property of the harness's envelope: another harness may serve the same subtask.
+  if (code === "HARNESS_UNAVAILABLE" || code === "CAPABILITY_MISMATCH" || COOLDOWNS[code]) return "harness";
   return "job";
 }
 
@@ -291,7 +302,10 @@ export interface RunJobRequest {
   mode?: RunMode;
   isolation?: IsolationMode;
   base_ref?: string;
+  /** May only tighten the configured policy: `false` switches MCP off, `true` needs `inherit_mcp` enabled in config. */
   inherit_mcp?: boolean;
+  /** Write runs only: a subset of the configured `mcp_allowlist` (or a narrowing of a configured inherit); `[]` loads none. */
+  mcp_allowlist?: string[];
   system_context?: string;
   role?: string;
   label?: string;
@@ -316,6 +330,8 @@ export interface RunJobRequest {
   scope?: string[];
   /** Acceptance criteria; informational for the worker's prompt and reviewers. */
   acceptance?: string[];
+  /** Readonly access the run needs from its harness; refused on write, and a saved plan subtask's own `requires` takes precedence. */
+  requires?: SubtaskRequirements;
 }
 
 type ResolvedRunRequest = RunJobRequest & { model: string; mode: RunMode; cwd: string; prompt: string };
@@ -344,6 +360,8 @@ export interface StoredPlanItem {
   is_judge?: boolean;
   judge_candidates?: string[];
   judge_permutation?: number;
+  /** Normalized readonly access requirements; absent in plans saved before they existed. */
+  requires?: SubtaskRequirements;
 }
 
 export interface StoredPlan {
@@ -497,6 +515,8 @@ interface Execution {
   adapter: CliAdapter;
   env: NodeJS.ProcessEnv;
   nativeSubagents: NativeSubagentsControl;
+  /** Effective MCP policy after the tighten-only resolution of the request against the harness and defaults. */
+  mcp: EffectiveMcpPolicy;
   /** Per-harness cap this job was admitted under; a later config or project may lower it but never raise it. */
   harnessCap: number;
   /** Concurrency session (repository, context or host) this job counts against. */
@@ -524,6 +544,16 @@ export interface ConcurrencySnapshot {
 
 /** Path of a held shared-write lock; `git` tells a git top level (exact match only) from a plain directory (nesting collides). */
 type SharedWriteLocks = Map<string, { git: boolean }>;
+
+export interface SavedSubtaskRef {
+  planId: string;
+  subtaskId?: string;
+  contextId?: string;
+  requires?: SubtaskRequirements;
+  cwd?: string;
+  keepPathsInsideCwd?: boolean;
+  mode?: RunMode;
+}
 
 interface JobState {
   record: JobRecord;
@@ -572,6 +602,8 @@ interface JobState {
   outputBytes: number;
   /** In-memory only: lifecycle phase for status reads; never persisted, never bumps `version` or `changeSeq`. */
   livePhase?: JobPhase;
+  /** In-memory only: the batch launch's MCP tightening (see `RunInternalOptions.planMcp`), carried to later auto_advance waves. */
+  planMcp?: LaunchReadyMcpOptions;
   /** In-memory only: the running job's stream parser, read through `liveProgress()`; cleared when the job is terminal. */
   liveParser?: AdapterStreamParser;
   /** In-memory only: what `getJobActivity` needs to sanitize the live tool step. */
@@ -589,6 +621,8 @@ interface JobState {
   /** Blind-judge label -> candidate job ID; never shown to the judge. */
   judgeLabelMap?: Record<string, string>;
   reviewedUpstream?: Record<string, ReviewedUpstream>;
+  /** Plan subtask origin preserved across bare continuation hops (even with context_id) for saved `requires` enforcement. */
+  savedSubtaskRef?: SavedSubtaskRef;
 }
 
 /** A staged integration: the staging worktree and the candidate jobs it combines. */
@@ -617,10 +651,109 @@ interface RunInternalOptions {
   /** auto_advance reroute: the plan's harness/model/effort may be replaced by a suggested alternative. */
   reroute?: boolean;
   planCancelGen?: number;
+  /**
+   * The MCP tightening of the batch launch (`launch: "ready"` or auto_advance) that started this job, readonly jobs included
+   * (they do not receive it as a request, since they always run with MCP off). Carried to every later auto_advance wave.
+   */
+  planMcp?: LaunchReadyMcpOptions;
+  /** Re-read and merge `planMcpTightening` in the synchronous admission section (auto_advance waves and reroutes). */
+  followPlanMcp?: boolean;
+}
+
+/**
+ * The run's effective MCP policy (tighten-only against `harnesses.<id>` and `[defaults]`). A non-empty allowlist also
+ * needs a harness that can load MCP servers one by one; anything else (including a wrapper binary) is refused here.
+ */
+function resolveRunMcpPolicy(input: {
+  request: Pick<ResolvedRunRequest, "inherit_mcp" | "mcp_allowlist">; mode: RunMode; harnessId: string; harness: HarnessConfig; adapter: CliAdapter;
+  defaults: DefaultsConfig;
+}): EffectiveMcpPolicy {
+  const { request, mode, harnessId, harness, adapter, defaults } = input;
+  const harnessAllowlist = harness.mcp_allowlist;
+  const policy = resolveEffectiveMcpPolicy({
+    mode, harnessId,
+    requestInheritMcp: request.inherit_mcp,
+    requestAllowlist: request.mcp_allowlist,
+    configInheritMcp: harness.inherit_mcp ?? defaults.inherit_mcp,
+    configAllowlist: harnessAllowlist ?? defaults.mcp_allowlist,
+    configAllowlistSource: harnessAllowlist !== undefined ? `harnesses.${harnessId}.mcp_allowlist` : "defaults.mcp_allowlist",
+    allowUnsandboxedWrite: defaults.allow_unsandboxed_write,
+  });
+  if (policy.mcpAllowlist?.length && harnessEcosystemEnvelopes(adapter, harness).write.mcp_isolation !== "selective_allowlist") {
+    throw mcpPolicyViolation(
+      `Harness ${JSON.stringify(harnessId)} cannot enforce a selective MCP allowlist (its write ecosystem envelope is not ` +
+      '"selective_allowlist"), so mcp_allowlist would not be honoured. Remove mcp_allowlist, pass inherit_mcp: false, ' +
+      "or use a harness that supports it.",
+      { harness: harnessId },
+    );
+  }
+  return policy;
 }
 
 function failure<Code extends ErrorCode>(code: Code, message: string, retryable = false) {
   return { code, message, retryable };
+}
+
+/** The MCP tightening a batch launch (`launch: "ready"`) applies to every node it starts. */
+export interface LaunchReadyMcpOptions {
+  inherit_mcp?: boolean;
+  mcp_allowlist?: string[];
+}
+
+/**
+ * The part of an MCP request that only narrows (`inherit_mcp: false`, an allowlist), as later auto_advance waves inherit it.
+ * `inherit_mcp: true` is left out: it never narrows, and each later node falls back to its own configured policy instead.
+ * Returns undefined when nothing narrows.
+ */
+function mcpTighteningOf(request: LaunchReadyMcpOptions | undefined): LaunchReadyMcpOptions | undefined {
+  if (!request) return undefined;
+  const tightening: LaunchReadyMcpOptions = {
+    ...(request.inherit_mcp === false ? { inherit_mcp: false } : {}),
+    ...(request.mcp_allowlist !== undefined ? { mcp_allowlist: [...request.mcp_allowlist] } : {}),
+  };
+  return tightening.inherit_mcp === undefined && tightening.mcp_allowlist === undefined ? undefined : tightening;
+}
+
+/**
+ * Tightest-wins union of two MCP tightenings: `inherit_mcp: false` beats any allowlist, and two allowlists keep only the
+ * servers both name (an empty result switches MCP off). Returns undefined when neither narrows.
+ */
+export function mergeMcpTightening(
+  first: LaunchReadyMcpOptions | undefined, second: LaunchReadyMcpOptions | undefined,
+): LaunchReadyMcpOptions | undefined {
+  const a = mcpTighteningOf(first);
+  const b = mcpTighteningOf(second);
+  if (!a || !b) return a ?? b;
+  if (a.inherit_mcp === false || b.inherit_mcp === false) return { inherit_mcp: false };
+  if (a.mcp_allowlist === undefined || b.mcp_allowlist === undefined) {
+    return { mcp_allowlist: canonicalMcpAllowlist(a.mcp_allowlist ?? b.mcp_allowlist!) };
+  }
+  const canonA = canonicalMcpAllowlist(a.mcp_allowlist);
+  const kept = new Set(canonicalMcpAllowlist(b.mcp_allowlist));
+  return { mcp_allowlist: canonA.filter((name) => kept.has(name)) };
+}
+
+/**
+ * The MCP request of an automatic reroute: the failed job's own request narrowed by the plan's merged tightening. A
+ * readonly node keeps its own request, since it always runs with MCP off and an allowlist would only make it refuse.
+ */
+function rerouteMcpRequest(
+  mode: RunMode, remembered: LaunchReadyMcpOptions, planMcp: LaunchReadyMcpOptions | undefined,
+): LaunchReadyMcpOptions {
+  const own: LaunchReadyMcpOptions = {
+    ...(remembered.inherit_mcp !== undefined ? { inherit_mcp: remembered.inherit_mcp } : {}),
+    ...(remembered.mcp_allowlist !== undefined ? { mcp_allowlist: [...remembered.mcp_allowlist] } : {}),
+  };
+  if (mode === "readonly") return own;
+  return mergeMcpTightening(own, planMcp) ?? own;
+}
+
+export type LaunchReadyOptions = { cwd?: string; client_request_id_prefix?: string } & LaunchReadyMcpOptions;
+
+/** How a batch launch was started: auto_advance waves also follow the plan's merged MCP tightening as it grows. */
+interface LaunchReadyInternal {
+  /** Re-read the plan's merged MCP tightening right before each node is admitted (auto_advance only). */
+  followPlanMcp?: boolean;
 }
 
 /**
@@ -750,10 +883,11 @@ async function requestFingerprint(request: ResolvedRunRequest): Promise<string> 
   const input = [
     cwd,
     request.prompt, request.model, request.harness, request.effort, request.mode ?? "readonly",
-    request.isolation ?? "shared", request.base_ref || "HEAD", request.inherit_mcp, request.system_context,
+    request.isolation ?? "shared", request.base_ref || "HEAD", request.inherit_mcp,
+    request.mcp_allowlist === undefined ? undefined : canonicalMcpAllowlist(request.mcp_allowlist), request.system_context,
     request.role, request.label, request.plan_id, request.subtask_id, request.timeout_sec,
     request.continue_from_job_id, request.context_id, Boolean(request.fresh), Boolean(request.strict_timeout),
-    request.output, request.scope, request.acceptance,
+    request.output, request.scope, request.acceptance, request.requires,
   ];
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
@@ -798,7 +932,7 @@ function assertPlanMatches(planId: string, item: StoredPlanItem, request: Partia
 }
 
 /** Fills omitted selection fields from the job being continued; a model switch never inherits the old harness or effort. */
-function inheritFromParent(request: RunJobRequest, parent: JobRecord | undefined): RunJobRequest {
+function inheritFromParent(request: RunJobRequest, parent: JobRecord | undefined, inheritRequires: boolean): RunJobRequest {
   if (!parent) return request;
   const switchedModel = request.model !== undefined;
   return {
@@ -808,7 +942,25 @@ function inheritFromParent(request: RunJobRequest, parent: JobRecord | undefined
     effort: request.effort ?? (switchedModel ? undefined : parent.effort),
     mode: request.mode ?? parent.mode,
     isolation: request.isolation ?? parent.isolation,
+    // A readonly continuation keeps the access its parent needed; a write continuation never carries it (requires is readonly-only).
+    // A saved plan subtask's own requires are authoritative: a parent never adds any to a subtask that declared none.
+    ...(inheritRequires && request.requires === undefined && parent.requires !== undefined && (request.mode ?? parent.mode) === "readonly"
+      ? { requires: parent.requires } : {}),
   };
+}
+
+function verdictAccessBlockWarning(outcome: string): string {
+  return `verdict_may_reflect_access_block: Worker returned ${outcome} after tool/access denials; ` +
+    "inspect result.access_denials and result.remediation before treating this as a substantive audit failure.";
+}
+
+/** Negative structured verdict across both review contracts (`findings.verdict` and `verdict.decision`). */
+function negativeStructuredOutcome(structured: unknown): string | undefined {
+  if (typeof structured !== "object" || structured === null) return undefined;
+  const record = structured as { verdict?: unknown; decision?: unknown };
+  if (record.verdict === "fail") return "verdict 'fail'";
+  if (record.decision === "request_changes" || record.decision === "block") return `decision '${record.decision}'`;
+  return undefined;
 }
 
 /** A continuation of a recent job of the same plan keeps working after the plan's own TTL ran out. */
@@ -817,8 +969,19 @@ function continuesRecentJobOfPlan(plan: StoredPlan, parent: JobRecord | undefine
   return Date.now() - Date.parse(parent.finished_at ?? parent.created_at) <= CONTEXT_TTL_MS;
 }
 
+interface SavedRequiresContext {
+  item: StoredPlanItem;
+  plan: StoredPlan;
+}
+
 function resolveRunRequest(
-  request: RunJobRequest, plan: StoredPlan | undefined, config: ConfigSnapshot, parent?: JobRecord, reroute = false,
+  request: RunJobRequest,
+  plan: StoredPlan | undefined,
+  config: ConfigSnapshot,
+  parent?: JobRecord,
+  reroute = false,
+  savedRequiresSource?: SavedRequiresContext,
+  env?: NodeJS.ProcessEnv,
 ): PreparedRunRequest {
   if (request.plan_id && !plan) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
   if (plan?.expires_at !== undefined && !(Date.parse(plan.expires_at) > Date.now()) && !continuesRecentJobOfPlan(plan, parent)) {
@@ -831,8 +994,11 @@ function resolveRunRequest(
     }
     request = { ...request, context_id: request.context_id ?? planContextId };
   }
+  // The saved subtask this call targets: named by subtask_id, or (strict plan_id deployments) the plan's only one.
+  const savedItem = request.subtask_id !== undefined ? plan?.items?.find(({ id }) => id === request.subtask_id)
+    : config.defaults.require_plan_id && plan?.items?.length === 1 ? plan.items[0] : undefined;
   if (plan && request.subtask_id !== undefined) {
-    const item = plan.items?.find(({ id }) => id === request.subtask_id);
+    const item = savedItem;
     if (!item) {
       throw failure("PLAN_REQUIRED", `Subtask ${JSON.stringify(request.subtask_id)} was not found in plan ${JSON.stringify(plan.plan_id)}.`);
     }
@@ -844,10 +1010,30 @@ function resolveRunRequest(
         effort: request.effort ?? (request.model === undefined ? item.effort : undefined) }
       : plannedSelection(item);
     if (!reroute) assertPlanMatches(plan.plan_id, item, request);
-    request = { ...request, ...selection, role: request.role ?? item.role ?? item.task_type,
-      label: request.label ?? item.title };
+    request = { ...request, ...selection, role: request.role ?? item.role ?? item.task_type, label: request.label ?? item.title };
   }
-  request = inheritFromParent(request, parent);
+  const effectiveSaved = savedItem && plan ? { item: savedItem, plan } : savedRequiresSource;
+  if (effectiveSaved) {
+    const effectiveMode = request.mode ?? parent?.mode ?? effectiveSaved.item.mode;
+    const effectiveCwd = request.cwd?.trim() || effectiveSaved.plan.cwd?.trim() || parent?.cwd?.trim();
+    const keepPathsInsideCwd = effectiveSaved.item.isolation === "worktree" || effectiveSaved.item.cwd_from !== undefined;
+    // The plan's requires drive routing and were validated at preview time: a run may neither add nor change them.
+    if (request.requires !== undefined) {
+      if (effectiveMode === "write") {
+        throw invalidInputError("requires applies to readonly runs only: a write run is confined to its worktree by its sandbox. " +
+          'Use mode "readonly", or remove requires.', ["requires"]);
+      }
+      if (!requirementsMatchSaved(request.requires, effectiveSaved.item.requires, effectiveCwd, { env, keepPathsInsideCwd })) {
+        throw invalidInputError("requires cannot be changed or added on a run of a saved plan subtask; create a new plan with orch_plan_preview " +
+          "and set requires on the subtask there.", ["requires"]);
+      }
+    }
+    const { requires: _caller, ...withoutRequires } = request;
+    request = effectiveMode === "readonly" && effectiveSaved.item.requires
+      ? { ...withoutRequires, requires: effectiveSaved.item.requires }
+      : withoutRequires;
+  }
+  request = inheritFromParent(request, parent, effectiveSaved === undefined);
   if (request.model === undefined || request.mode === undefined) {
     throw invalidInputError("Both model and mode are required unless supplied by plan_id and subtask_id, or inherited from continue_from_job_id.",
       [request.model === undefined ? "model" : "", request.mode === undefined ? "mode" : ""].filter(Boolean), RUN_EXAMPLE);
@@ -1074,6 +1260,88 @@ function fitHandoffSections(sections: readonly string[], budget: number): string
     break;
   }
   return included.join(HANDOFF_STEP_SEPARATOR);
+}
+
+/** One upstream artifact section plus the routing facts the fair-share packer needs. */
+interface UpstreamSection {
+  text: string;
+  /** The structured result of a node this subtask depends on: a final verdict that must survive packing. */
+  isVerdict: boolean;
+  /** Sections sharing a key belong to one deliverable and split that deliverable's share. */
+  group: string;
+}
+
+/**
+ * Splits `budget` across items without exceeding any item's size: the smallest items are served first, and whatever a
+ * small item does not need is shared equally among the larger ones. Returns per-item allocations in input order.
+ */
+function waterFill(sizes: readonly number[], budget: number): number[] {
+  const allocations = sizes.map(() => 0);
+  const order = sizes.map((_, index) => index).sort((left, right) => sizes[left] - sizes[right]);
+  let remaining = Math.max(0, Math.floor(budget));
+  order.forEach((index, position) => {
+    const share = Math.floor(remaining / (order.length - position));
+    allocations[index] = Math.min(sizes[index], share);
+    remaining -= allocations[index];
+  });
+  return allocations;
+}
+
+/** Cuts a section to `limit` UTF-8 bytes, keeping its `## from (part)` header first and marking the cut when it fits. */
+function truncateUpstreamSection(text: string, limit: number): string {
+  if (Buffer.byteLength(text) <= limit) return text;
+  const markerBytes = Buffer.byteLength(TRUNCATION_MARKER);
+  if (limit <= markerBytes) return truncateUtf8(text, limit).text;
+  return truncateUtf8(text, limit - markerBytes).text + TRUNCATION_MARKER;
+}
+
+/** Upstream deliverable key: the prefix of a namespaced ID (`d1.author` -> `d1`), else the ID itself. */
+function upstreamGroupKey(from: string): string {
+  const dot = from.indexOf(".");
+  return dot > 0 ? from.slice(0, dot) : from;
+}
+
+/**
+ * Packs upstream artifacts into `budget` UTF-8 bytes. When everything fits, every section is kept verbatim. Otherwise no
+ * section is dropped: terminal verdicts are water-filled first up to `UPSTREAM_VERDICT_SHARE` of the usable bytes (more
+ * when the evidence needs less), the rest is water-filled across deliverable groups and then across each group's
+ * sections, and every cut section keeps its header. Sections stay in their original order.
+ */
+function fitUpstreamArtifactSections(sections: readonly UpstreamSection[], budget: number): string {
+  const texts = sections.map((section) => section.text);
+  const separatorBytes = Buffer.byteLength(HANDOFF_STEP_SEPARATOR) * Math.max(0, sections.length - 1);
+  const sizes = texts.map((text) => Buffer.byteLength(text));
+  const total = sizes.reduce((sum, size) => sum + size, 0);
+  if (total + separatorBytes <= budget) return texts.join(HANDOFF_STEP_SEPARATOR);
+
+  const usable = Math.max(0, budget - separatorBytes);
+  const verdicts = sections.flatMap((section, index) => (section.isVerdict ? [index] : []));
+  const evidence = sections.flatMap((section, index) => (section.isVerdict ? [] : [index]));
+  const evidenceTotal = evidence.reduce((sum, index) => sum + sizes[index], 0);
+  const allocations = sizes.map(() => 0);
+
+  // Verdicts get their capped share, plus whatever the evidence cannot use; the evidence gets every byte verdicts leave.
+  const verdictBudget = Math.max(Math.floor(usable * UPSTREAM_VERDICT_SHARE), usable - evidenceTotal);
+  const verdictAllocations = waterFill(verdicts.map((index) => sizes[index]), verdictBudget);
+  verdicts.forEach((index, position) => { allocations[index] = verdictAllocations[position]; });
+  const verdictUsed = verdictAllocations.reduce((sum, bytes) => sum + bytes, 0);
+
+  const groups = new Map<string, number[]>();
+  for (const index of evidence) {
+    const key = sections[index].group;
+    groups.set(key, [...(groups.get(key) ?? []), index]);
+  }
+  const members = [...groups.values()];
+  const groupAllocations = waterFill(members.map((indexes) => indexes.reduce((sum, index) => sum + sizes[index], 0)), usable - verdictUsed);
+  members.forEach((indexes, groupPosition) => {
+    const sectionAllocations = waterFill(indexes.map((index) => sizes[index]), groupAllocations[groupPosition]);
+    indexes.forEach((index, position) => { allocations[index] = sectionAllocations[position]; });
+  });
+
+  return texts
+    .map((text, index) => truncateUpstreamSection(text, allocations[index]))
+    .filter((text) => text.length > 0)
+    .join(HANDOFF_STEP_SEPARATOR);
 }
 
 /**
@@ -1472,6 +1740,9 @@ interface PromptExcerpt {
 interface RememberedRequest {
   prompt: string;
   system_context?: string;
+  /** The caller's MCP tightening; a reroute keeps it so another harness never gets a wider MCP policy. */
+  inherit_mcp?: boolean;
+  mcp_allowlist?: string[];
   truncated: boolean;
   redacted: boolean;
 }
@@ -1480,7 +1751,17 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private readonly store: JobStore;
   private readonly plans = new Map<string, Plan>();
   private readonly jobs = new Map<string, JobState>();
-  private readonly requests = new Map<string, { jobId: string; fingerprint: string }>();
+  private readonly requests = new Map<string, {
+    jobId: string;
+    fingerprint: string;
+    planRequires?: SubtaskRequirements;
+    planKeepPathsInsideCwd?: boolean;
+    /**
+     * The original call's `inherit_mcp` / `mcp_allowlist` (see `canonicalMcpRequest`), checked when the plan is evicted;
+     * absent means the call passed neither.
+     */
+    mcpRequest?: string;
+  }>();
   private readonly degradations = new Map<string, RuntimeDegradation>();
   private readonly queue: JobState[] = [];
   private readonly sharedWrites: SharedWriteLocks = new Map();
@@ -1524,11 +1805,18 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private readonly integrationAbort = new AbortController();
   /** Plans whose auto_advance was paused by `cancelPlan` in this process (also persisted). */
   private readonly pausedPlans = new Set<string>();
+  /**
+   * In-memory only: the tightest MCP tightening (see `mergeMcpTightening`) of every launch and finished job of a plan, so
+   * a node auto_advance starts once converging prerequisites finish never loses a narrowing one of them ran under.
+   */
+  private readonly planMcpTightening = new Map<string, LaunchReadyMcpOptions>();
   /** One `launchReady` at a time per plan, so two finishing jobs cannot launch the same ready subtask twice. */
   private readonly launchChains = new Map<string, Promise<unknown>>();
   private readonly planCancelGen = new Map<string, number>();
   private readonly cancellingPlans = new Map<string, number>();
   private readonly inFlightPlanAdmissions = new Map<string, Set<Promise<unknown>>>();
+  /** Direct `run()` admissions currently validating for a plan, so `activeMcpPlans` keeps their tightening pinned. */
+  private readonly directPlanAdmissions = new Map<string, number>();
   /** Expiry last written to each plan's ledger file by `extendPlanLifetime`. */
   private readonly persistedExpiry = new Map<string, number>();
 
@@ -1682,7 +1970,16 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   async run(input: RunJobRequest): Promise<JobRecord> {
-    return this.runInternal(input, {});
+    const planId = input.plan_id;
+    if (planId === undefined) return this.runInternal(input, {});
+    this.directPlanAdmissions.set(planId, (this.directPlanAdmissions.get(planId) ?? 0) + 1);
+    try {
+      return await this.runInternal(input, {});
+    } finally {
+      const remaining = (this.directPlanAdmissions.get(planId) ?? 1) - 1;
+      if (remaining <= 0) this.directPlanAdmissions.delete(planId);
+      else this.directPlanAdmissions.set(planId, remaining);
+    }
   }
 
   private async runInternal(input: RunJobRequest, internal: RunInternalOptions): Promise<JobRecord> {
@@ -1696,9 +1993,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const contextId = normalizeContextId(input.context_id);
     assertClientRequestId(input.client_request_id);
     let normalizedInput = contextId === undefined ? input : { ...input, context_id: contextId };
-    const cachedPlan = input.plan_id ? this.getPlan(input.plan_id) : undefined;
+    const cachedPlan = normalizedInput.plan_id ? this.getPlan(normalizedInput.plan_id) : undefined;
     // A replay is answered before the plan is read back: the plan may have been evicted since the original call.
-    const replayedWithoutPlan = input.plan_id !== undefined && cachedPlan === undefined
+    const replayedWithoutPlan = normalizedInput.plan_id !== undefined && cachedPlan === undefined
       ? this.replayOfEvictedPlan(normalizedInput) : undefined;
     if (replayedWithoutPlan) {
       await replayedWithoutPlan.admission;
@@ -1706,21 +2003,25 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       return structuredClone(replayedWithoutPlan.record);
     }
     // A plan evicted from memory, or saved by an earlier server process, is read back from the plan ledger.
-    const storedPlan = cachedPlan ?? (input.plan_id && await this.getPersistedPlan(input.plan_id) ? this.getPlan(input.plan_id) : undefined);
+    const storedPlan = cachedPlan ?? (normalizedInput.plan_id && await this.getPersistedPlan(normalizedInput.plan_id) ? this.getPlan(normalizedInput.plan_id) : undefined);
     const storedItem = storedPlan?.items?.find(({ id }) => id === normalizedInput.subtask_id);
-    if (storedItem && !normalizedInput.prompt?.trim()) {
+    if (storedItem && !normalizedInput.prompt?.trim() && normalizedInput.continue_from_job_id === undefined) {
       // A planned subtask may carry its own prompt; a blind judge's real context is assembled from the candidates.
       const storedPrompt = storedItem.prompt?.trim() ? storedItem.prompt
         : storedItem.is_judge && storedItem.judge_candidates?.length ? DEFAULT_JUDGE_PROMPT : undefined;
       if (storedPrompt) normalizedInput = { ...normalizedInput, prompt: storedPrompt };
     }
-    const autoParent = await this.findTimedOutParent(normalizedInput, storedPlan, env);
+    const autoParent = await this.findTimedOutParent(normalizedInput, storedPlan);
     if (autoParent) normalizedInput = { ...normalizedInput, continue_from_job_id: autoParent.record.job_id };
     const parentState = this.lookupJob(normalizedInput.continue_from_job_id);
+    // For a bare continuation (no plan_id on the call), look up the parent's saved subtask ONLY for `requires` enforcement
+    // and hydration — preserving parent model/harness inheritance (including rerouted parents and explicit model switches).
+    const savedRequiresSource = storedPlan === undefined
+      ? await this.findParentSavedRequires(normalizedInput, parentState) : undefined;
     // cwd and prompt are hydrated before the fingerprint so explicit and omitted equivalents deduplicate identically.
     const request = this.hydrateRequest(
-      resolveRunRequest(normalizedInput, storedPlan, config, parentState?.record, internal.reroute === true), storedPlan, parentState?.record,
-      config.defaults.require_plan_id,
+      resolveRunRequest(normalizedInput, storedPlan, config, parentState?.record, internal.reroute === true, savedRequiresSource, env),
+      storedPlan, parentState?.record, config.defaults.require_plan_id,
     );
     await assertPlanCwdMatches(storedPlan, request);
     const fingerprint = request.client_request_id ? await requestFingerprint(request) : undefined;
@@ -1771,9 +2072,35 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (mode === "write" && securityGuarantee === "unsandboxed" && !config.defaults.allow_unsandboxed_write) {
       throw failure("SANDBOX_POLICY_VIOLATION", "Unsandboxed write operations are disabled.");
     }
+    // Before the working directory is inspected: a request may only tighten the configured MCP policy.
+    const mcp = resolveRunMcpPolicy({ request, mode, harnessId, harness, adapter, defaults: config.defaults });
     // The job ID exists before the first Git call so that every job-scoped Git subprocess carries ORCH_JOB_ID.
     const jobId = randomUUID();
+    const capabilityInput = { request, mode, harnessId, harness, modelId, adapter, config, env, plan: storedPlan };
+    // A harness whose envelope already fails the declared requirements is refused before the working directory is inspected
+    // (no Git subprocess, no slot, no worktree, no CLI invocation); the full path checks below still run for a compatible one.
+    // A continuation's plan or context scope is settled (in memory, at no cost) before its requirements are judged.
+    if (request.continue_from_job_id !== undefined) {
+      const parent = this.assertParentUsable(request.continue_from_job_id);
+      this.assertParentScope(request, parent);
+      // The directory is compared without Git, so the continuation's cwd error still wins over a capability refusal.
+      const requestedReal = await realpath(request.cwd).catch(() => undefined);
+      if (requestedReal !== undefined && requestedReal !== parent.record.cwd) {
+        throw invalidInputError("Cannot continue from a job in a different working directory.");
+      }
+    }
+    this.assertCapabilitiesEarly({ ...capabilityInput, readsOtherCheckout: isolation === "worktree", upstreamCwd: plannedItem?.cwd_from !== undefined });
     const cwd = await validateCwd(request.cwd, this.options.allowedCwdRoots ?? allowedRootsFromEnv(env), jobId);
+    // The parent must also have run in this directory, which is only known once the directory is validated.
+    if (request.continue_from_job_id !== undefined) this.assertContinuationScope(request, cwd);
+    // Resolved before the requirements are normalized: a cwd_from reader works in its upstream worktree, not in `cwd`.
+    const upstream = plannedItem && request.plan_id ? await this.assertDependenciesMet(request.plan_id, plannedItem) : undefined;
+    const readerWorktree = plannedItem?.cwd_from !== undefined
+      ? await this.resolveCwdFrom(plannedItem, mode, upstream?.[plannedItem.cwd_from]?.job_id) : undefined;
+    // Before any slot, worktree or CLI invocation: a run the harness cannot serve fails here with zero cost.
+    const { requires, messages: requiresMessages } = this.assertCapabilities({
+      ...capabilityInput, cwd: readerWorktree ? worktreeCwd(readerWorktree) : cwd.realCwd, keepPathsInsideCwd: isolation === "worktree" && readerWorktree === undefined,
+    });
     const cliLimits = await discoverCliLimits(harness.driver, harness, { ...this.options.cliLimits, env, cwd: cwd.realCwd });
     const concurrency = resolveHarnessConcurrency({ harnessId, harness, defaults: config.defaults, cliLimits });
     const nativeSubagents = buildNativeSubagentsControl(concurrency, cliLimits, config.defaults.native_subagents);
@@ -1786,9 +2113,6 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     // All caps follow the newest config read, so an older request that finishes its setup later cannot undo a newer cap.
     const sessionCap = this.adoptSessionCap(sessionKey, Math.floor(config.defaults.max_concurrency), configRead);
     const harnessCap = Math.min(concurrency.effective_cap, this.rememberHarnessConcurrency(sessionKey, harnessId, concurrency, configRead).effective_cap);
-    const upstream = plannedItem && request.plan_id ? await this.assertDependenciesMet(request.plan_id, plannedItem) : undefined;
-    const readerWorktree = plannedItem?.cwd_from !== undefined
-      ? await this.resolveCwdFrom(plannedItem, mode, upstream?.[plannedItem.cwd_from]?.job_id) : undefined;
 
     // Admission and reservations are synchronous after path validation.
     const concurrentReplay = this.getReplay(request.client_request_id, fingerprint);
@@ -1800,6 +2124,18 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     this.assertAccepting();
     if (request.async !== true) request.signal?.throwIfAborted();
     if (request.plan_id && internal.planCancelGen !== undefined) this.assertPlanAdmission(request.plan_id, internal.planCancelGen);
+    // Re-read and merge the plan's tightest MCP restriction synchronously at admission so an async sibling that tightened
+    // the plan during dependency/cwd validation is never missed by an auto_advance wave or reroute.
+    const latestPlanMcp = request.plan_id !== undefined && internal.followPlanMcp
+      ? mergeMcpTightening(internal.planMcp, this.planMcpTightening.get(request.plan_id))
+      : internal.planMcp;
+    const effectiveRequest: ResolvedRunRequest = latestPlanMcp && mode === "write"
+      ? { ...request, ...rerouteMcpRequest(mode, request, latestPlanMcp) }
+      : request;
+    const effectiveMcp = effectiveRequest === request
+      ? mcp
+      : resolveRunMcpPolicy({ request: effectiveRequest, mode, harnessId, harness, adapter, defaults: config.defaults });
+    const carriedPlanMcp = mergeMcpTightening(latestPlanMcp, mcpTighteningOf(effectiveRequest));
     if ([...this.deletingWorktrees].some((path) => isInsidePath(path, cwd.realCwd))) {
       throw failure("CONCURRENCY_LIMIT", "The working directory is inside a worktree being cleaned up.", true);
     }
@@ -1854,6 +2190,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       continued_from: continuation?.parent.record.job_id,
       ...(output ? { contract_kind: output } : {}),
       ...(scope?.length ? { scope: [...scope] } : {}),
+      ...(requires ? { requires } : {}),
       exclude_harnesses: storedPlan?.exclude_harnesses?.length ? [...storedPlan.exclude_harnesses] : undefined,
       exclude_models: storedPlan?.exclude_models?.length ? [...storedPlan.exclude_models] : undefined,
       explicit_harnesses: storedPlan?.explicit_harnesses?.length ? [...storedPlan.explicit_harnesses] : undefined,
@@ -1871,29 +2208,67 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           "preserve its progress; pass fresh: true to start over instead."] : []),
         ...(continuation?.warnings ?? []),
         ...poisonedWarnings,
+        // A saved plan subtask's normalization messages were already shown in its preview row.
+        ...(plannedItem === undefined ? requiresMessages : []),
       ],
     };
     let resolveDone!: () => void;
     const done = new Promise<void>((resolveCompletion) => { resolveDone = resolveCompletion; });
+    const savedSubtaskRef: SavedSubtaskRef | undefined = storedPlan && (plannedItem?.id ?? request.subtask_id)
+      ? {
+        planId: storedPlan.plan_id,
+        subtaskId: plannedItem?.id ?? request.subtask_id,
+        contextId: request.context_id,
+        ...(plannedItem?.requires ? { requires: plannedItem.requires } : {}),
+        cwd: storedPlan.cwd ?? cwd.realCwd,
+        keepPathsInsideCwd: isolation === "worktree" || plannedItem?.cwd_from !== undefined,
+        mode: plannedItem?.mode ?? mode,
+      }
+      : savedRequiresSource
+        ? {
+          planId: savedRequiresSource.plan.plan_id,
+          subtaskId: savedRequiresSource.item.id,
+          contextId: request.context_id,
+          ...(savedRequiresSource.item.requires ? { requires: savedRequiresSource.item.requires } : {}),
+          cwd: savedRequiresSource.plan.cwd ?? cwd.realCwd,
+          keepPathsInsideCwd: savedRequiresSource.item.isolation === "worktree" || savedRequiresSource.item.cwd_from !== undefined,
+          mode: savedRequiresSource.item.mode,
+        }
+        : parentState?.savedSubtaskRef && parentState.savedSubtaskRef.contextId === request.context_id
+          ? parentState.savedSubtaskRef
+          : undefined;
     const state: JobState = {
       record, execution: {
-        request, cwd, defaults: config.defaults, harness, model, adapter, env, nativeSubagents, harnessCap,
+        request: effectiveRequest, cwd, defaults: config.defaults, harness, model, adapter, env, nativeSubagents, mcp: effectiveMcp, harnessCap,
         sessionKey, plan: { item: plannedItem, output, scope, acceptance },
       },
       gitCommonDir: cwd.gitCommonDir, sharedWrite, sharedWriteKey, ready: false, admission: Promise.resolve(), done, resolveDone,
       abort: new AbortController(),
       changeSeq: ++this.seq, outputBytes: 0, livePhase: "queued", reservedWorktree: continuation?.reusedWorktree,
       readerWorktree, reviewedUpstream: upstream, rerouted: internal.reroute === true,
+      ...(savedSubtaskRef ? { savedSubtaskRef } : {}),
+      ...(carriedPlanMcp ? { planMcp: carriedPlanMcp } : {}),
     };
     this.jobs.set(jobId, state);
+    if (request.plan_id !== undefined && carriedPlanMcp) this.notePlanMcpTightening(request.plan_id, carriedPlanMcp);
     if (continuation?.reusedWorktree) this.activeWorktrees.add(continuation.reusedWorktree.path);
     if (readerWorktree) this.addReader(readerWorktree.path, jobId);
     if (record.plan_id !== undefined && record.subtask_id !== undefined) this.recordNodeQueued(record.plan_id, record.subtask_id, jobId, state.rerouted === true);
     this.rememberPrompt(jobId, request.prompt, env);
-    this.extendPlanLifetime(request.plan_id);
+    this.extendPlanLifetime(request.plan_id ?? savedSubtaskRef?.planId);
     this.queue.push(state);
     if (sharedWrite) this.sharedWrites.set(sharedWriteKey, sharedWriteLock);
-    if (request.client_request_id && fingerprint) this.requests.set(request.client_request_id, { jobId, fingerprint });
+    if (request.client_request_id && fingerprint) {
+      const effectivePlanItem = plannedItem ?? savedRequiresSource?.item;
+      const planKeepPathsInsideCwd = isolation === "worktree" || effectivePlanItem?.cwd_from !== undefined;
+      this.requests.set(request.client_request_id, {
+        jobId,
+        fingerprint,
+        ...(effectivePlanItem?.requires ? { planRequires: effectivePlanItem.requires } : {}),
+        planKeepPathsInsideCwd,
+        mcpRequest: canonicalMcpRequest(request),
+      });
+    }
     state.admission = this.initialize(state);
     this.notify();
     this.maybePruneDiskRuns();
@@ -1909,7 +2284,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       try {
         await Promise.all([state.admission, this.waitForCompletion(state, request.wait_ms, request.signal)]);
       } catch (error) {
-        if (request.signal?.aborted) await this.cancelJob(jobId);
+        if (request.signal?.aborted) await this.cancelJobNow(jobId);
         throw error;
       }
     }
@@ -2087,15 +2462,22 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
 
   // --- plan batch launch, auto_advance and cancellation -----------------------------------------------------------------
 
-  /** Launches every ready subtask of a stored plan that has a stored prompt (or is a blind judge). Serialized per plan. */
-  async launchReady(planId: string, opts: { cwd?: string; client_request_id_prefix?: string } = {}): Promise<LaunchReadyResult> {
+  /**
+   * Launches every ready subtask of a stored plan that has a stored prompt (or is a blind judge). Serialized per plan.
+   * `inherit_mcp` / `mcp_allowlist` apply to every launched write node under the same tighten-only rules as a single run,
+   * and are checked against every such node's harness before any node starts: one refusal launches nothing. Readonly nodes
+   * always run with MCP off.
+   */
+  async launchReady(planId: string, opts: LaunchReadyOptions = {}): Promise<LaunchReadyResult> {
     return this.enqueueReady(planId, this.planCancelGen.get(planId) ?? 0, opts);
   }
 
-  private async enqueueReady(planId: string, generation: number, opts: { cwd?: string; client_request_id_prefix?: string }): Promise<LaunchReadyResult> {
+  private async enqueueReady(
+    planId: string, generation: number, opts: LaunchReadyOptions, internal: LaunchReadyInternal = {},
+  ): Promise<LaunchReadyResult> {
     this.assertPlanAdmission(planId, generation);
     const previous = this.launchChains.get(planId) ?? Promise.resolve();
-    const launch = previous.catch(() => undefined).then(() => this.launchReadyNow(planId, generation, opts));
+    const launch = previous.catch(() => undefined).then(() => this.launchReadyNow(planId, generation, opts, internal));
     this.trackPlanAdmission(planId, launch);
     this.launchChains.set(planId, launch);
     try {
@@ -2105,35 +2487,82 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
   }
 
-  private async launchReadyNow(planId: string, generation: number, opts: { cwd?: string; client_request_id_prefix?: string }): Promise<LaunchReadyResult> {
+  private async launchReadyNow(
+    planId: string, generation: number, opts: LaunchReadyOptions, internal: LaunchReadyInternal = {},
+  ): Promise<LaunchReadyResult> {
     const plan = await this.getPersistedPlan(planId);
     if (!plan) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
     const progress = computePlanProgress(plan, this.liveJobsOf(planId));
     const launched: JobRecord[] = [];
     const skipped: LaunchReadyResult["skipped"] = [];
-    for (const id of progress.ready) {
+    const runnable = progress.ready.flatMap((id) => {
       const node = plan.nodes[id];
       const judge = node.is_judge === true && (node.judge_candidates?.length ?? 0) > 0;
       const prompt = node.prompt?.trim() ? node.prompt : judge ? DEFAULT_JUDGE_PROMPT : undefined;
       if (!prompt) {
         skipped.push({ subtask_id: id, reason: "The subtask has no stored prompt; start it with orch_run and a prompt." });
-        continue;
+        return [];
       }
+      return [{ id, node, prompt }];
+    });
+    const requested: LaunchReadyMcpOptions = {
+      ...(opts.inherit_mcp !== undefined ? { inherit_mcp: opts.inherit_mcp } : {}),
+      ...(opts.mcp_allowlist !== undefined ? { mcp_allowlist: [...opts.mcp_allowlist] } : {}),
+    };
+    // auto_advance: read after every await, so a prerequisite that finished (or a launch that narrowed) meanwhile counts too.
+    const currentMcp = (): LaunchReadyMcpOptions => internal.followPlanMcp
+      ? mergeMcpTightening(requested, this.planMcpTightening.get(planId)) ?? requested : requested;
+    this.assertBatchMcpPolicy(runnable.map(({ node }) => node), currentMcp());
+    for (const { id, node, prompt } of runnable) {
+      // Re-read right before this node is admitted: an earlier node's admission awaited, and the plan may have narrowed.
+      const mcp = currentMcp();
+      const planMcp = mcpTighteningOf(mcp);
       try {
         launched.push(await this.runInternal({
           plan_id: planId, subtask_id: id, prompt, async: true,
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           ...(opts.client_request_id_prefix ? { client_request_id: `${opts.client_request_id_prefix}:${id}` } : {}),
-        }, { planCancelGen: generation }));
+          // A readonly node never loads MCP, which is already tighter than any batch tightening; passing the options would
+          // only make it refuse an explicit MCP request, so a plan with readonly reviewers could never be narrowed.
+          ...(node.mode === "readonly" ? {} : mcp),
+        }, { planCancelGen: generation, ...(planMcp ? { planMcp } : {}), ...(internal.followPlanMcp ? { followPlanMcp: true } : {}) }));
       } catch (cause) {
         skipped.push({ subtask_id: id, reason: redactSecrets(failureMessage(cause), this.envSecrets()) });
       }
     }
+    if (launched.length > 0) this.notePlanMcpTightening(planId, mcpTighteningOf(requested));
     return { plan_id: planId, launched, skipped };
+  }
+
+  /**
+   * Checks a batch launch's MCP policy against every node it would start, before any of them starts: the same tighten-only
+   * resolution a single run applies (`resolveRunMcpPolicy`), so a refusal on one node launches nothing. This runs even when
+   * the call passes no override, so an unusable configured policy (for example a `mcp_allowlist` with
+   * `allow_unsandboxed_write = false`) also stops the whole batch. A readonly node is checked with no request, since
+   * launchReadyNow does not pass it the options. A node whose harness or adapter is unknown is left to its own run.
+   */
+  private assertBatchMcpPolicy(nodes: ReadonlyArray<Pick<PersistedPlanNode, "harness" | "mode">>, mcp: LaunchReadyMcpOptions): void {
+    if (nodes.length === 0) return;
+    const config = this.options.configManager.reloadIfChanged();
+    for (const node of nodes) {
+      const harness = Object.hasOwn(config.harnesses, node.harness) ? config.harnesses[node.harness] : undefined;
+      if (!harness) continue;
+      let adapter: CliAdapter;
+      try {
+        adapter = this.options.adapterRegistry.get(harness.driver);
+      } catch {
+        continue;
+      }
+      resolveRunMcpPolicy({
+        request: node.mode === "readonly" ? {} : mcp, mode: node.mode, harnessId: node.harness, harness, adapter, defaults: config.defaults,
+      });
+    }
   }
 
   /** Pauses the plan's auto_advance (persistently) and cancels its queued and running jobs. */
   async cancelPlan(planId: string, opts: { cleanup_worktree?: boolean; force_cleanup?: boolean } = {}): Promise<CancelPlanResult> {
+    // A nested orchestrator (ORCH_DEPTH at the limit) may not stop jobs or rewrite the plan ledger of its parent.
+    this.assertBelowRecursionLimit();
     this.planCancelGen.set(planId, (this.planCancelGen.get(planId) ?? 0) + 1);
     this.cancellingPlans.set(planId, (this.cancellingPlans.get(planId) ?? 0) + 1);
     this.pausedPlans.delete(planId);
@@ -2147,7 +2576,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const active = [...this.jobs.values()]
       .filter((state) => state.record.plan_id === planId && !isTerminal(state.record))
       .map((state) => state.record.job_id);
-    const cancellations = active.map((jobId) => this.cancelJob(jobId, {
+    const cancellations = active.map((jobId) => this.cancelJobNow(jobId, {
       cleanupWorktree: opts.cleanup_worktree, forceCleanup: opts.force_cleanup,
     }));
     try {
@@ -2187,23 +2616,69 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (!this.cancellingPlans.has(planId) && !this.inFlightPlanAdmissions.has(planId)) this.planCancelGen.delete(planId);
   }
 
+  /**
+   * Folds `tightening` into the plan's tightest-wins MCP narrowing. Bounded like the other per-plan maps, except that a
+   * plan that is still active (see `activeMcpPlans`) is never evicted: dropping its narrowing would let a later
+   * auto_advance wave start with a wider MCP policy. The pinned entries are bounded by the active plans themselves.
+   */
+  private notePlanMcpTightening(planId: string, tightening: LaunchReadyMcpOptions | undefined): void {
+    const merged = mergeMcpTightening(this.planMcpTightening.get(planId), tightening);
+    if (!merged) return;
+    this.planMcpTightening.delete(planId);
+    this.planMcpTightening.set(planId, merged);
+    if (this.planMcpTightening.size <= PLAN_CACHE_SIZE * 5) return;
+    const active = this.activeMcpPlans();
+    active.add(planId);
+    for (const candidate of this.planMcpTightening.keys()) {
+      if (this.planMcpTightening.size <= PLAN_CACHE_SIZE * 5) break;
+      if (!active.has(candidate)) this.planMcpTightening.delete(candidate);
+    }
+  }
+
+  /** Plans with a queued or running job, an in-flight direct/auto admission or auto_advance step, or a queued batch launch. */
+  private activeMcpPlans(): Set<string> {
+    const active = new Set<string>([
+      ...this.inFlightPlanAdmissions.keys(),
+      ...this.directPlanAdmissions.keys(),
+      ...this.launchChains.keys(),
+    ]);
+    for (const state of this.jobs.values()) {
+      if (state.record.plan_id !== undefined && !isTerminal(state.record)) active.add(state.record.plan_id);
+    }
+    return active;
+  }
+
   private isAdvancePaused(planId: string): boolean {
     return this.pausedPlans.has(planId) || this.plans.get(planId)?.auto_advance_paused === true;
   }
 
   /** Opt-in: after a plan job ends, the runner may launch newly unblocked nodes or reroute a failed one. Never integrates. */
-  private scheduleAutoAdvance(job: JobRecord, written: Promise<void>, remembered: RememberedRequest | undefined): void {
+  private scheduleAutoAdvance(
+    job: JobRecord, written: Promise<void>, remembered: RememberedRequest | undefined, carriedMcp: LaunchReadyMcpOptions | undefined,
+  ): void {
     const planId = job.plan_id;
-    if (!this.accepting || planId === undefined || job.subtask_id === undefined || this.isAdvancePaused(planId)) return;
+    if (planId === undefined) return;
+    // Converging branches: the tightening of every earlier launch or finished job of this plan applies too. Recorded even
+    // while auto_advance is paused or off, so resuming it later cannot drop a narrowing either.
+    this.notePlanMcpTightening(planId, carriedMcp);
+    if (!this.accepting || job.subtask_id === undefined || this.isAdvancePaused(planId)) return;
     const cached = this.plans.get(planId);
     if (cached && cached.auto_advance !== true) return;
     const generation = this.planCancelGen.get(planId) ?? 0;
-    const step = written.then(() => this.autoAdvance(job, generation, remembered))
+    const step = written.then(() => this.autoAdvance(job, generation, remembered, carriedMcp))
       .catch((cause: unknown) => logger.warn("auto_advance step failed.", { planId, error: asStructuredError(cause, []) }));
     this.trackPlanAdmission(planId, step);
   }
 
-  private async autoAdvance(job: JobRecord, generation: number, remembered: RememberedRequest | undefined): Promise<void> {
+  /**
+   * `carriedMcp` is the tightest-wins merge of the MCP tightening of the wave that started `job` (or of `job`'s own request)
+   * and of every earlier launch or finished job of the plan: every wave auto_advance starts from here gets it too, through
+   * readonly waves and converging prerequisites as well, so a later write wave never gets back servers an earlier call
+   * switched off.
+   */
+  private async autoAdvance(
+    job: JobRecord, generation: number, remembered: RememberedRequest | undefined, carriedMcp: LaunchReadyMcpOptions | undefined,
+  ): Promise<void> {
     const planId = job.plan_id!;
     const plan = await this.getPersistedPlan(planId);
     if (!plan || plan.auto_advance !== true || plan.auto_advance_paused || this.isAdvancePaused(planId) || !this.accepting) return;
@@ -2212,7 +2687,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (!node || node.state.latest_job_id !== job.job_id) return; // A newer attempt of this node owns the next step.
     if (job.status === "completed") {
       if (!evaluateNodePrerequisite(node, plan.nodes, this.liveJobsOf(planId), { planId }).satisfied) return;
-      await this.enqueueReady(planId, generation, {});
+      // The wave's MCP tightening carries over, so the nodes it unblocks never get a wider MCP policy than it had; the
+      // plan's merged tightening is re-read right before each of them is admitted.
+      await this.enqueueReady(planId, generation, carriedMcp ?? {}, { followPlanMcp: true });
       return;
     }
     const error = job.error;
@@ -2227,11 +2704,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const alternative = this.rerouteAlternative(job, plan);
     if (!alternative) return;
     const partial = typeof error.details?.partial_checkpoint_job_id === "string";
+    // Read right before admission: the reroute never gets a wider MCP policy than the plan's merged tightening.
+    const planMcp = mergeMcpTightening(carriedMcp, this.planMcpTightening.get(planId));
     await this.runInternal({
       plan_id: planId, subtask_id: job.subtask_id, prompt: remembered.prompt, system_context: remembered.system_context, async: true,
       harness: alternative.harness, model: alternative.model, effort: alternative.effort,
+      ...rerouteMcpRequest(node.mode, remembered, planMcp),
       ...(partial ? { continue_from_job_id: job.job_id } : {}),
-    }, { reroute: true, planCancelGen: generation });
+    }, { reroute: true, planCancelGen: generation, followPlanMcp: true, ...(planMcp ? { planMcp } : {}) });
   }
 
   /** Records on the failed job (and in the log) why auto_advance left it for the caller to rerun. */
@@ -2243,6 +2723,156 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (!live) return;
     this.update(live, { warnings: [...live.record.warnings, message] });
     await this.store.persistJobMeta(live.record);
+  }
+
+  /** The readonly envelope of a harness from the cached probe (never a fresh one), else the adapter's static table. */
+  private readonlyEnvelope(harnessId: string, harness: HarnessConfig, adapter: CliAdapter): ExecutionEnvelope | undefined {
+    const health = this.options.adapterRegistry.getCachedHealth?.(harnessId, harness) ??
+      (adapter.executionEnvelopes ? { execution_envelopes: adapter.executionEnvelopes } as HarnessHealth : undefined);
+    return resolveExecutionEnvelope(harness.driver, "readonly", { harness, health });
+  }
+
+  private assertReadonlyRequires(mode: RunMode): void {
+    if (mode === "write") {
+      throw invalidInputError("requires applies to readonly runs only: a write run is confined to its worktree by its sandbox. " +
+        'Use mode "readonly", or remove requires.', ["requires"]);
+    }
+  }
+
+  /**
+   * First half of the pre-spawn capability gate: judges the declared requirements against the harness envelope before the
+   * working directory is validated, so a mismatch costs no Git subprocess. Allowed roots and the real working directory are
+   * checked by the second half. A reader of an upstream worktree (`upstreamCwd`) only has its path-independent requirements
+   * judged here, because which paths lie inside that worktree is not yet known.
+   */
+  private assertCapabilitiesEarly(input: {
+    request: ResolvedRunRequest; mode: RunMode; harnessId: string; harness: HarnessConfig; modelId: string; adapter: CliAdapter;
+    config: ConfigSnapshot; env: NodeJS.ProcessEnv; plan?: StoredPlan; readsOtherCheckout: boolean; upstreamCwd: boolean;
+  }): void {
+    const { request, mode, harnessId, harness, adapter, config, env } = input;
+    if (request.requires === undefined) return;
+    this.assertReadonlyRequires(mode);
+    // Check allowed roots for every path resolvable without Git so a path outside ORCH_ALLOWED_ROOTS always fails with
+    // SANDBOX_POLICY_VIOLATION (never CAPABILITY_MISMATCH advising a harness switch). `cwd_from` defers to the upstream worktree.
+    const allowedRoots = input.upstreamCwd ? [] : (this.options.allowedCwdRoots ?? allowedRootsFromEnv(env));
+    const { requires } = normalizeRequirements(request.requires, request.cwd, {
+      allowedRoots, env, locale: config.defaults.locale, keepPathsInsideCwd: input.readsOtherCheckout,
+    });
+    if (requires === undefined) return;
+    // A cwd_from reader works in its upstream worktree, so which external paths are really external is not yet known; the
+    // path-independent requirements (an explicit read_scope, shell) are still judged now.
+    const judged: SubtaskRequirements = input.upstreamCwd
+      ? { ...(requires.read_scope ? { read_scope: requires.read_scope } : {}), ...(requires.shell ? { shell: requires.shell } : {}) }
+      : requires;
+    const envelope = this.readonlyEnvelope(harnessId, harness, adapter);
+    const verdict = envelope ? envelopeSatisfiesRequirements(envelope, judged) : { ok: false, missing: ["execution_envelope: unknown"] };
+    if (!verdict.ok) throw this.capabilityMismatch(input, requires, verdict.missing, envelope);
+  }
+
+  /**
+   * The pre-spawn capability gate of a readonly run with `requires`: refuses a harness whose execution envelope cannot
+   * serve it. Runs before any slot, worktree or CLI invocation, so a refusal costs nothing. Returns the normalized
+   * requirements that were checked (also recorded on the job) with their normalization warnings and notes, or nothing when
+   * the run declares none. `cwd` is the directory the worker reads (its upstream worktree for `cwd_from`);
+   * `keepPathsInsideCwd` is set when the worker runs in an isolated worktree, where `cwd` itself is external.
+   */
+  private assertCapabilities(input: {
+    request: ResolvedRunRequest; mode: RunMode; harnessId: string; harness: HarnessConfig; modelId: string; adapter: CliAdapter;
+    config: ConfigSnapshot; env: NodeJS.ProcessEnv; cwd: string; plan?: StoredPlan; keepPathsInsideCwd: boolean;
+  }): { requires?: SubtaskRequirements; messages: string[] } {
+    const { request, mode, harnessId, harness, adapter, config, env, cwd } = input;
+    if (request.requires === undefined) return { messages: [] };
+    this.assertReadonlyRequires(mode);
+    const normalized = normalizeRequirements(request.requires, cwd, {
+      allowedRoots: this.options.allowedCwdRoots ?? allowedRootsFromEnv(env), env, locale: config.defaults.locale,
+      keepPathsInsideCwd: input.keepPathsInsideCwd,
+    });
+    const { requires } = normalized;
+    const messages = [...normalized.warnings, ...normalized.notes];
+    // Nothing left to enforce (every path was inside cwd), but the caller still hears what was dropped or adjusted.
+    if (requires === undefined) return { messages };
+    const envelope = this.readonlyEnvelope(harnessId, harness, adapter);
+    const verdict = envelope ? envelopeSatisfiesRequirements(envelope, requires) : { ok: false, missing: ["execution_envelope: unknown"] };
+    if (!verdict.ok) throw this.capabilityMismatch(input, requires, verdict.missing, envelope);
+    return { requires, messages };
+  }
+
+  private capabilityMismatch(
+    input: { request: ResolvedRunRequest; mode: RunMode; harnessId: string; harness: HarnessConfig; modelId: string; config: ConfigSnapshot; plan?: StoredPlan },
+    requires: SubtaskRequirements, missing: readonly string[], envelope: ExecutionEnvelope | undefined,
+  ): StructuredError {
+    const { request, mode, harnessId, harness, modelId, config, plan } = input;
+    const described = envelope ? `read_scope ${envelope.read_scope}, shell ${envelope.shell}` : "unknown";
+    return {
+      code: "CAPABILITY_MISMATCH",
+      message: `Harness ${JSON.stringify(harnessId)} (${harness.driver}) cannot serve this subtask's requires (${missing.join(", ")}): ` +
+        `its readonly envelope is ${described}. No worker was started. Route it to a harness whose envelope fits (see suggested_alternatives), ` +
+        "or stage copies inside cwd / pass excerpts via inputs.",
+      retryable: false,
+      failure_scope: "harness",
+      safe_to_reroute: true,
+      suggested_alternatives: suggestRuntimeAlternatives({
+        config, healthByHarness: this.cachedHealth(config), failedHarness: harnessId, failedModel: modelId, role: request.role, mode,
+        failureScope: "harness", errorCode: "CAPABILITY_MISMATCH", runtimeDegradations: this.getRuntimeDegradations(),
+        excludeHarnesses: plan?.exclude_harnesses, excludeModels: plan?.exclude_models, requires,
+      }),
+      details: { missing: [...missing], driver: harness.driver, harness: harnessId, requires, ...(envelope ? { execution_envelope: envelope } : {}) },
+    };
+  }
+
+  /** Enabled harnesses with a ready probe and at least one eligible model whose readonly envelope satisfies `requires`, for remediation advice. */
+  private capableHarnessIds(
+    config: ConfigSnapshot,
+    health: Record<string, HarnessHealth>,
+    requires: SubtaskRequirements,
+    excludedHarnesses: ReadonlySet<string>,
+    excludedModels: ReadonlySet<string>,
+    coolingModels: ReadonlySet<string>,
+  ): string[] {
+    return Object.entries(config.harnesses).flatMap(([id, harness]) => {
+      const probe = health[id];
+      if (excludedHarnesses.has(id)) return [];
+      if (!harness.enabled || !probe?.installed || probe.auth_status === "unauthenticated") return [];
+      const hasEligibleModel = Object.entries(config.models).some(([modelId, model]) =>
+        model.enabled && model.harness === id && !excludedModels.has(modelId) && !coolingModels.has(`${id}\0${modelId}`));
+      if (!hasEligibleModel) return [];
+      const envelope = resolveExecutionEnvelope(harness.driver, "readonly", { harness, health: probe });
+      return envelope && envelopeSatisfiesRequirements(envelope, requires).ok ? [id] : [];
+    });
+  }
+
+  /** Puts the classified denials and the advice for them on the result; never touches the job status or error. */
+  private attachAccessDenials(
+    result: NonNullable<JobRecord["result"]>, denials: readonly AccessDenial[], job: JobRecord, extraSecrets: readonly string[],
+  ): void {
+    const harnessId = job.harness;
+    result.access_denials = denials.map((denial) => ({
+      ...denial, ...(denial.sample_target === undefined ? {} : { sample_target: redactSecrets(denial.sample_target, [...extraSecrets]) }),
+    }));
+    let capableRead: string[] = [];
+    let capableShell: string[] = [];
+    let locale: "en" | "ru" | undefined;
+    try {
+      const config = this.options.configManager.reloadIfChanged();
+      const health = this.cachedHealth(config);
+      locale = config.defaults.locale;
+      // Advice never names a harness or model the plan excluded or one that is cooling down after a failure.
+      const degradations = this.getRuntimeDegradations();
+      const excludedHarnesses = new Set([
+        ...(job.exclude_harnesses ?? []),
+        ...degradations.filter((entry) => entry.scope === "harness").map((entry) => entry.harness),
+      ]);
+      const excludedModels = new Set(job.exclude_models ?? []);
+      const coolingModels = new Set(
+        degradations.filter((entry) => entry.scope === "model" && entry.model).map((entry) => `${entry.harness}\0${entry.model!}`),
+      );
+      capableRead = this.capableHarnessIds(config, health, { read_scope: "host_readable" }, excludedHarnesses, excludedModels, coolingModels);
+      capableShell = this.capableHarnessIds(config, health, { shell: "readonly" }, excludedHarnesses, excludedModels, coolingModels);
+    } catch (cause) {
+      logger.warn("Could not list capable harnesses for the access remediation.", { error: asStructuredError(cause, [...extraSecrets]) });
+    }
+    const remediation = buildAccessRemediation(denials, { harness: harnessId, capableReadHarnesses: capableRead, capableShellHarnesses: capableShell, locale });
+    if (remediation) result.remediation = truncateUtf8(redactSecrets(remediation, [...extraSecrets]), MAX_REMEDIATION_BYTES).text;
   }
 
   /** Cached health of every configured harness; auto_advance never starts a live probe. */
@@ -2274,7 +2904,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     return suggestRuntimeAlternatives({
       config, healthByHarness, failedHarness: job.harness, failedModel: job.model, role: job.role, mode: job.mode,
       failureScope: error.failure_scope ?? defaultFailureScope(error.code), errorCode: error.code, runtimeDegradations,
-      ...exclusions, errorDetails: error.details,
+      ...exclusions, errorDetails: error.details, ...(job.requires ? { requires: job.requires } : {}),
     })[0];
   }
 
@@ -2285,6 +2915,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
    * poisoned worktree or one an active job still writes to is refused. Apply follows `defaults.allow_integrate_apply`.
    */
   async integrate(request: IntegrateRequest): Promise<IntegrateResponse> {
+    // Stage, apply and discard touch Git, worktrees and the plan ledger; check recursion before shutdown so a nested
+    // orchestrator at the depth limit always receives RECURSION_BLOCKED.
+    if (request.action !== "check") this.assertBelowRecursionLimit();
     this.assertAccepting();
     const id = request.integration_id;
     const mutating = id !== undefined && (request.action === "apply" || request.action === "discard");
@@ -2842,6 +3475,31 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   async cancelJob(jobId: string, options: { cleanupWorktree?: boolean; forceCleanup?: boolean } = {}): Promise<JobRecord | undefined> {
+    // Checked before the job is even looked up: a nested orchestrator at the depth limit changes no job or worktree.
+    this.assertBelowRecursionLimit();
+    return this.cancelJobNow(jobId, options);
+  }
+
+  /**
+   * Throws RECURSION_BLOCKED when this process already runs at `ORCH_DEPTH >= orch_max_depth`, the same gate `run` applies,
+   * so a worker that reached the orchestrator cannot cancel, stage, apply or discard anything either.
+   */
+  private assertBelowRecursionLimit(): void {
+    const blocked = this.recursionLimitError();
+    if (blocked) throw blocked;
+  }
+
+  /**
+   * RECURSION_BLOCKED when this process runs at `ORCH_DEPTH >= orch_max_depth` (with the runner's own environment), else
+   * null. Public so a tool handler can refuse a mutating call before it resolves any path, with the same gate as the runner.
+   */
+  recursionLimitError(): StructuredError | null {
+    const config = this.options.configManager.reloadIfChanged();
+    return checkRecursionLimit(config.defaults.orch_max_depth, { ...(this.options.env ?? process.env) });
+  }
+
+  /** Internal cancellation (shutdown, an aborted caller, a plan cancel that already passed the depth gate). */
+  private async cancelJobNow(jobId: string, options: { cleanupWorktree?: boolean; forceCleanup?: boolean } = {}): Promise<JobRecord | undefined> {
     const state = this.jobs.get(jobId);
     if (!state) return undefined;
     if (!isTerminal(state.record) && !state.stop && !state.finishing) {
@@ -2873,7 +3531,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     this.pruneController?.abort();
     await Promise.all([...this.jobs.values()]
       .filter((state) => !isTerminal(state.record))
-      .map((state) => this.cancelJob(state.record.job_id)));
+      .map((state) => this.cancelJobNow(state.record.job_id)));
     await this.prunePromise?.catch(() => undefined);
     // auto_advance steps refuse new work once `accepting` is false; wait for them and for every ledger write.
     await Promise.allSettled([...this.inFlightPlanAdmissions.values()].flatMap((steps) => [...steps]));
@@ -2905,6 +3563,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const activePlanIds = new Set<string>();
     for (const state of this.jobs.values()) {
       if (state.record.plan_id !== undefined) activePlanIds.add(state.record.plan_id);
+      if (state.savedSubtaskRef?.planId !== undefined) activePlanIds.add(state.savedSubtaskRef.planId);
     }
     for (const [id, plan] of this.plans) {
       if (plan.expires_at === undefined || Date.parse(plan.expires_at) > now) activePlanIds.add(id);
@@ -2959,7 +3618,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   private rememberRerouteRequest(execution: Execution): RememberedRequest {
-    const { prompt, system_context } = execution.request;
+    const { prompt, system_context, inherit_mcp, mcp_allowlist } = execution.request;
     const secrets = getSecrets(execution.env);
     const cleanPrompt = redactSecrets(prompt, secrets);
     const cleanContext = system_context === undefined ? undefined : redactSecrets(system_context, secrets);
@@ -2968,6 +3627,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const clippedContext = cleanContext === undefined ? undefined : truncateUtf8(cleanContext, Math.max(0, budget - clippedPrompt.totalBytes));
     return {
       prompt: clippedPrompt.text, system_context: clippedContext?.text,
+      ...(inherit_mcp !== undefined ? { inherit_mcp } : {}),
+      ...(mcp_allowlist !== undefined ? { mcp_allowlist: [...mcp_allowlist] } : {}),
       redacted: cleanPrompt !== prompt || cleanContext !== system_context,
       truncated: clippedPrompt.truncated || clippedContext?.truncated === true,
     };
@@ -3035,6 +3696,78 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
   }
 
+  /** Plan/subtask origin of a job (walking bare continuation hops within the same context), for saved-requires enforcement. */
+  getJobSavedSubtaskRef(jobId: string): SavedSubtaskRef | undefined {
+    return this.resolveSavedSubtaskRef(this.jobs.get(jobId));
+  }
+
+  private resolveSavedSubtaskRef(start: JobState | undefined): SavedSubtaskRef | undefined {
+    let cursor = start;
+    const seen = new Set<string>();
+    for (let hop = 0; cursor && hop < 64; hop += 1) {
+      if (seen.has(cursor.record.job_id)) break;
+      seen.add(cursor.record.job_id);
+      if (cursor.savedSubtaskRef) return cursor.savedSubtaskRef;
+      if (cursor.record.plan_id) {
+        return {
+          planId: cursor.record.plan_id,
+          subtaskId: cursor.record.subtask_id,
+          contextId: cursor.record.context_id,
+          ...(cursor.record.requires ? { requires: cursor.record.requires } : {}),
+          cwd: cursor.record.cwd,
+          keepPathsInsideCwd: cursor.record.isolation === "worktree",
+          mode: cursor.record.mode,
+        };
+      }
+      if (!cursor.record.continued_from) break;
+      const next = this.jobs.get(cursor.record.continued_from);
+      if (!next || next.record.context_id !== cursor.record.context_id) break;
+      cursor = next;
+    }
+    return undefined;
+  }
+
+  /**
+   * Resolves the saved plan subtask of the job a bare continuation (`plan_id` omitted) continues from, across any number
+   * of bare continuation hops and even when the parent carries both `plan_id` and `context_id` or the plan was evicted
+   * from memory. Rejects any mismatched `subtask_id` supplied without `plan_id` so callers cannot swap or drop `requires`.
+   */
+  private async findParentSavedRequires(
+    request: RunJobRequest, parentState: JobState | undefined,
+  ): Promise<SavedRequiresContext | undefined> {
+    if (!parentState || request.plan_id !== undefined) return undefined;
+    const parent = parentState.record;
+    if (request.context_id !== undefined && request.context_id !== parent.context_id) return undefined;
+    const ref = this.resolveSavedSubtaskRef(parentState);
+    if (!ref) return undefined;
+    if (request.subtask_id !== undefined && ref.subtaskId !== undefined && request.subtask_id !== ref.subtaskId) {
+      throw invalidInputError(
+        `subtask_id ${JSON.stringify(request.subtask_id)} does not match the continued job's subtask ${JSON.stringify(ref.subtaskId)}; ` +
+        "omit subtask_id to continue this subtask, or pass plan_id to run a different one.",
+        ["subtask_id"],
+      );
+    }
+    const plan = this.getPlan(ref.planId)
+      ?? (await this.getPersistedPlan(ref.planId) ? this.getPlan(ref.planId) : undefined);
+    const subtaskId = ref.subtaskId ?? request.subtask_id;
+    const item = subtaskId !== undefined ? plan?.items?.find(({ id }) => id === subtaskId) : undefined;
+    if (plan && item) return { plan, item };
+    // Even if an in-memory plan was evicted without a ledger file, enforce the frozen requires snapshot captured on admission.
+    if (ref.subtaskId !== undefined) {
+      const syntheticItem: StoredPlanItem = {
+        id: ref.subtaskId,
+        harness: parent.harness,
+        model: parent.model,
+        effort: parent.effort,
+        mode: ref.mode ?? parent.mode,
+        isolation: ref.keepPathsInsideCwd === undefined ? parent.isolation : ref.keepPathsInsideCwd ? "worktree" : "shared",
+        ...(ref.requires ? { requires: ref.requires } : {}),
+      };
+      return { plan: { plan_id: ref.planId, cwd: ref.cwd ?? parent.cwd, items: [syntheticItem] }, item: syntheticItem };
+    }
+    return undefined;
+  }
+
   /**
    * Fills cwd and prompt when the caller omitted them: cwd from the stored plan or the continued job, prompt with a fixed
    * continuation instruction. A bare continuation (no plan_id or context_id) joins the parent's scope.
@@ -3071,7 +3804,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
    * A retry of a plan subtask whose latest finished job timed out continues that job, so its progress is not lost.
    * Only a timeout links automatically (a failure may be an unusable result); `fresh: true` always opts out.
    */
-  private async findTimedOutParent(request: RunJobRequest, plan: StoredPlan | undefined, env: NodeJS.ProcessEnv): Promise<JobState | undefined> {
+  private async findTimedOutParent(request: RunJobRequest, plan: StoredPlan | undefined): Promise<JobState | undefined> {
     if (request.continue_from_job_id !== undefined) return undefined;
     const registered = request.client_request_id ? this.requests.get(request.client_request_id) : undefined;
     if (registered) {
@@ -3106,25 +3839,28 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (Date.now() - Date.parse(latest.record.finished_at ?? latest.record.created_at) > CONTEXT_TTL_MS) return undefined;
     const requestedCwd = request.cwd?.trim() ? request.cwd : plan.cwd?.trim() ? plan.cwd : undefined;
     if (requestedCwd) {
-      try {
-        const cwd = await validateCwd(requestedCwd, this.options.allowedCwdRoots ?? allowedRootsFromEnv(env));
-        if (cwd.realCwd !== latest.record.cwd) return undefined;
-      } catch {
-        return undefined; // The normal path reports an invalid cwd.
-      }
+      // Canonicalized without Git: this runs before the static capability gate, which must cost no subprocess.
+      // The normal path validates the directory (allowed roots, Git) and reports an invalid one.
+      if (await canonicalCwd(requestedCwd) !== latest.record.cwd) return undefined;
     }
     return latest;
+  }
+
+  /** The parent of a continuation must be usable, ran in this directory and share the request's plan or context. */
+  private assertContinuationScope(request: ResolvedRunRequest, cwd: ValidatedCwd): void {
+    const parent = this.assertParentUsable(request.continue_from_job_id ?? "");
+    if (parent.record.cwd !== cwd.realCwd) {
+      throw invalidInputError("Cannot continue from a job in a different working directory.");
+    }
+    this.assertParentScope(request, parent);
   }
 
   /** Validates an opt-in continuation synchronously and decides whether the parent's worktree can be reused. */
   private resolveContinuation(
     request: ResolvedRunRequest, cwd: ValidatedCwd, mode: RunMode, isolation: IsolationMode,
   ): { parent: JobState; reusedWorktree?: WorktreeInfo; warnings: string[] } {
+    this.assertContinuationScope(request, cwd);
     const parent = this.assertParentUsable(request.continue_from_job_id ?? "");
-    if (parent.record.cwd !== cwd.realCwd) {
-      throw invalidInputError("Cannot continue from a job in a different working directory.");
-    }
-    this.assertParentScope(request, parent);
 
     const worktree = parent.record.worktree;
     const sameRepo = parent.gitCommonDir !== undefined && parent.gitCommonDir === cwd.gitCommonDir;
@@ -3243,6 +3979,21 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const state = prior && this.jobs.get(prior.jobId);
     if (!state) return undefined;
     if (state.record.plan_id !== request.plan_id || state.record.subtask_id !== request.subtask_id) {
+      throw failure("IDEMPOTENCY_CONFLICT", "The client request ID already exists with a different payload.");
+    }
+    // The MCP tightening is part of the payload: a replay may never return a job that ran under a different MCP policy.
+    if (canonicalMcpRequest(request) !== (prior.mcpRequest ?? canonicalMcpRequest({}))) {
+      throw failure("IDEMPOTENCY_CONFLICT", "The client request ID already exists with a different payload (inherit_mcp or mcp_allowlist changed).");
+    }
+    // A saved subtask's requires are frozen at preview time, so a caller can echo either the frozen plan requires
+    // (including equivalent non-canonical path forms, preserving cwd_from normalization) or the checkout-normalized job requires.
+    const matchOpts = {
+      env: this.options.env ?? process.env,
+      keepPathsInsideCwd: prior.planKeepPathsInsideCwd ?? (state.record.isolation === "worktree"),
+    };
+    if (request.requires !== undefined
+        && !requirementsMatchSaved(request.requires, prior.planRequires, state.record.cwd, matchOpts)
+        && !requirementsMatchSaved(request.requires, state.record.requires, state.record.cwd, matchOpts)) {
       throw failure("IDEMPOTENCY_CONFLICT", "The client request ID already exists with a different payload.");
     }
     return state;
@@ -3771,7 +4522,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           cwd: effectiveCwd,
           sourceCwd: state.record.cwd,
           jobDir: state.record.log_path,
-          inheritMcp: request.inherit_mcp ?? execution.harness.inherit_mcp ?? defaults.inherit_mcp,
+          inheritMcp: execution.mcp.inheritMcp,
+          ...(execution.mcp.mcpAllowlist ? { mcpAllowlist: execution.mcp.mcpAllowlist } : {}),
           allowUnsandboxedWrite: defaults.allow_unsandboxed_write,
           isGitRepo: cwd.isGitRepo,
           nativeSubagents: execution.nativeSubagents,
@@ -3790,7 +4542,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         // Every job secret is registered before the child runs, so streaming parsers redact it before any truncation.
         registerSecretValues(extraSecrets);
         tail = new StderrTail(extraSecrets);
-        streamParser = adapter.createStreamParser({ extraSecrets });
+        streamParser = adapter.createStreamParser({ extraSecrets, cwd: effectiveCwd, mode: state.record.mode });
         state.liveParser = streamParser;
         state.liveCtx = { extraSecrets, cwd: effectiveCwd };
         state.liveActivityCache = undefined;
@@ -3885,6 +4637,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         usage: parsed.usage,
         parse_degraded: parsed.parseDegraded,
       };
+      if (parsed.accessDenials?.length) this.attachAccessDenials(result, parsed.accessDenials, state.record, extraSecrets);
       try {
         await this.store.saveResult(state.record.job_id, summary);
       } catch (cause) {
@@ -3916,6 +4669,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         }
       }
     }
+    // Denied tool calls never change the job's status or cool a provider down; they only qualify a failing verdict or review decision.
+    const negativeOutcome = result && parsed?.accessDenials?.length ? negativeStructuredOutcome(result.structured) : undefined;
+    if (negativeOutcome) warnings.push(verdictAccessBlockWarning(negativeOutcome));
     const scope = execution.plan?.scope;
     if (state.record.mode === "write" && scope?.length && !state.stop) {
       const changed = worktree ? worktree.changed_files ?? [] : await this.sharedWriteChanges(state, effectiveCwd);
@@ -4104,7 +4860,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private async buildUpstreamArtifacts(state: JobState, item: StoredPlanItem, extraSecrets: string[]): Promise<string | undefined> {
     const edges = item.inputs ?? [];
     if (edges.length === 0) return undefined;
-    const sections: string[] = [];
+    const dependencies = new Set(item.depends_on ?? []);
+    const sections: UpstreamSection[] = [];
     for (const edge of edges) {
       const jobId = state.reviewedUpstream?.[edge.from]?.job_id;
       const record = jobId ? await this.storedJob(jobId) : undefined;
@@ -4123,10 +4880,16 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         }
       }
       const text = body?.trim() ? body : `[No ${edge.part} artifact is available from ${edge.from}.]`;
-      sections.push(`## ${edge.from} (${edge.part})\n${neutralizeUpstreamTags(redactSecrets(text, extraSecrets))}`);
+      sections.push({
+        text: `## ${edge.from} (${edge.part})\n${neutralizeUpstreamTags(redactSecrets(text, extraSecrets))}`,
+        // A structured result of a dependency, unless its record says it is evidence (a patch_report or plan), not a verdict.
+        isVerdict: edge.part === "structured" && dependencies.has(edge.from) &&
+          (record?.contract_kind === undefined || record.contract_kind === "verdict" || record.contract_kind === "judge"),
+        group: upstreamGroupKey(edge.from),
+      });
     }
     const budget = MAX_UPSTREAM_ARTIFACT_BYTES - Buffer.byteLength(UPSTREAM_OPEN_TAG + UPSTREAM_CLOSE_TAG);
-    return UPSTREAM_OPEN_TAG + fitHandoffSections(sections, budget) + UPSTREAM_CLOSE_TAG;
+    return UPSTREAM_OPEN_TAG + fitUpstreamArtifactSections(sections, budget) + UPSTREAM_CLOSE_TAG;
   }
 
   /**
@@ -4539,7 +5302,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       const written = this.recordNodeFinished(terminal);
       const remembered = execution && terminal.plan_id && terminal.error?.safe_to_reroute === true
         ? this.rememberRerouteRequest(execution) : undefined;
-      this.scheduleAutoAdvance(terminal, written, remembered);
+      const carriedMcp = state.planMcp ?? mcpTighteningOf(execution?.request);
+      this.scheduleAutoAdvance(terminal, written, remembered, carriedMcp);
       this.pruneTerminalJobs();
     } finally {
       state.resolveDone();
