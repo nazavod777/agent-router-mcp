@@ -1,4 +1,5 @@
 import { parseArgs } from "node:util";
+import { ConfigManager } from "../config/resolver.js";
 import { redactSecrets } from "../logging.js";
 import {
   collectPlans, collectRuns, collectStats, collectWorktrees,
@@ -42,6 +43,8 @@ export interface RunsCommandDeps {
   locksDir?: string;
   /** Clock override (epoch milliseconds). */
   now?: number;
+  /** Source of `defaults.run_retention_days` for `worktrees clean`; the user's configuration by default. */
+  configManager?: ConfigManager;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
 }
@@ -282,7 +285,11 @@ export async function runWorktreesCommand(args: string[], deps: RunsCommandDeps 
       else io.out(formatWorktrees(worktrees));
       return 0;
     }
-    const result = await cleanWorktrees({ ...paths, force: values.force, dryRun: values["dry-run"] });
+    // M9: the expiry of snapshot and undo refs is the configured `defaults.run_retention_days` (0 disables it), not a built-in 7.
+    // An unusable user config file means the real setting is unknown: nothing is expired then.
+    const config = (deps.configManager ?? new ConfigManager()).reloadIfChanged();
+    const retentionDays = config.cold_start_fallback ? 0 : config.defaults.run_retention_days;
+    const result = await cleanWorktrees({ ...paths, force: values.force, dryRun: values["dry-run"], retentionDays });
     if (values.json) {
       printJson(io, result);
     } else {

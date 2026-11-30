@@ -16,6 +16,7 @@ import type {
   ExecutionEnvelope,
   FailureScope,
   HarnessHealth,
+  RefusalKind,
   RunMode,
   SecurityGuarantee,
   StructuredError,
@@ -648,6 +649,7 @@ export async function probeBinaryAndVersion(
   if (!versionRun.ok) {
     const reason = versionRun.timedOut ? "timed out" : `failed (exit ${versionRun.exitCode ?? "n/a"})`;
     return {
+      binaryPath,
       health: healthNow(base, {
         installed: true,
         binary_path: binaryPath,
@@ -955,6 +957,37 @@ export function looksLikeModelUnsupported(text: string): boolean {
   return MODEL_PATTERNS.some((pattern) => pattern.test(text));
 }
 
+/**
+ * Explicit provider refusal diagnostics only. A bare "policy" or "refused" never matches: a connection refused or a policy
+ * file named in an ordinary error must not read as a content refusal.
+ */
+const CONTENT_REFUSAL_PATTERNS: readonly RegExp[] = [
+  /flagged\s+for\s+possible\s+cybersecurity\s+risk/i,
+  // Nothing word-like or hyphenated may follow "refusal": `stop_reason=refusal_pending` and `refusal-pending` are statuses.
+  /"stop_reason"\s*:\s*"refusal"|\bstop_reason=refusal(?![\w-])/i,
+  /\b(?:request|content)\s+(?:was\s+)?(?:blocked|flagged|refused)\s+by\s+(?:our\s+)?(?:safety|content|usage)\s+(?:policy|classifier|filter)/i,
+  // `access_programs.cyber` alone never matches: account-tier advice also shows up in HTTP 401 errors. It counts only
+  // together with the "flagged for possible cybersecurity risk" wording above.
+];
+const CYBERSECURITY_REFUSAL_PATTERNS: readonly RegExp[] = [/\bcybersecurity\b/i, /\baccess_programs\.cyber\b/i];
+
+/** True when the diagnostics show the provider declined the content itself, which a retry of the same request repeats. */
+export function looksLikeContentRefusal(text: string): boolean {
+  return CONTENT_REFUSAL_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/** Which provider policy a refusal came from: the cyber classifier, or any other content policy. */
+export function contentRefusalKind(text: string): RefusalKind {
+  return CYBERSECURITY_REFUSAL_PATTERNS.some((pattern) => pattern.test(text)) ? "cybersecurity" : "content_policy";
+}
+
+const CYBERSECURITY_REFUSAL_HINT =
+  "The provider flagged the request as a cybersecurity risk. Do not retry the identical request or rephrase it. " +
+  "Check the account's cyber access tier (access_programs.cyber) with the provider, or reroute once to an independent vendor if safe_to_reroute is true.";
+const CONTENT_POLICY_REFUSAL_HINT =
+  "The provider refused the content under its safety policy. Do not retry the identical request or rephrase it. " +
+  "Reroute once to an independent vendor if safe_to_reroute is true, or stop.";
+
 const STATUS_429 = `${STATUS_CONTEXT}429\\b`;
 const STATUS_OVERLOADED = `${STATUS_CONTEXT}(?:500|502|503|504|529)\\b`;
 /** Transient throttle wording, next to RESOURCE_EXHAUSTED it marks a rate limit rather than a spent quota. */
@@ -1051,6 +1084,9 @@ const SANDBOX_UNAVAILABLE_HINTS: readonly string[] = [
 const FAILURE_CLASSES: ReadonlyArray<{
   matches: (text: string, platform?: NodeJS.Platform) => boolean; code: ErrorCode; scope: FailureScope; retryable: boolean;
 }> = [
+  // First, ahead of every model and auth class: a refusal wrapper such as "failed to load model context" would
+  // otherwise read as a model error, and a rerouted retry of the same refused content cannot succeed.
+  { matches: looksLikeContentRefusal, code: "CONTENT_REFUSAL", scope: "job", retryable: false },
   { matches: looksLikeStrongAuthFailure, code: "AUTH_REQUIRED", scope: "harness", retryable: false },
   // A 403 that names a model is a model permission error, not a login problem.
   { matches: looksLikeModelForbidden, code: "MODEL_UNSUPPORTED", scope: "model", retryable: false },
@@ -1108,11 +1144,23 @@ export function classifiedFailure(
   const description = code === "AUTH_REQUIRED" ? "is not authenticated"
     : code === "MODEL_UNSUPPORTED" ? "rejected the model"
       : code === "SANDBOX_UNAVAILABLE" ? "could not start its OS sandbox"
-        : "failed";
-  const details = code === "SANDBOX_UNAVAILABLE" ? { ...extra.details, hints: [...SANDBOX_UNAVAILABLE_HINTS] } : extra.details;
+        : code === "CONTENT_REFUSAL" ? "refused the content"
+          : "failed";
+  const refusalKind = code === "CONTENT_REFUSAL" ? contentRefusalKind(evidence) : undefined;
+  const details = code === "SANDBOX_UNAVAILABLE" ? { ...extra.details, hints: [...SANDBOX_UNAVAILABLE_HINTS] }
+    : refusalKind ? {
+      ...extra.details,
+      refusal_kind: refusalKind,
+      hint: refusalKind === "cybersecurity" ? CYBERSECURITY_REFUSAL_HINT : CONTENT_POLICY_REFUSAL_HINT,
+    }
+      : extra.details;
   const error = adapterError(code, `${label} ${description} (${exitPart}): ${reported || tail(redact(stderr), 500) || "no error output"}`,
     match?.retryable ?? looksRetryable(evidence), { details, stderrTail: input.stderrTail, extraSecrets: input.extraSecrets });
   error.failure_scope = match?.scope ?? (fallbackCode === "AUTH_REQUIRED" ? "harness" : "job");
+  if (code === "CONTENT_REFUSAL") {
+    error.retry_same_model = false;
+    error.remediation = "reroute_independent_once";
+  }
   if (evidence) error.raw_error = redact(evidence).slice(0, MESSAGE_LIMIT_CHARS);
   return {
     ok: false,

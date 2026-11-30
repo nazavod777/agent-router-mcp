@@ -1,6 +1,6 @@
 import type { TimeoutKind } from "../types.js";
 import {
-  CPU_PRESAMPLE_LEAD_MS, evaluateDeadline, maxExtensions, type DeadlinePolicy, type DeadlineState, type OutputMode,
+  CPU_PRESAMPLE_LEAD_MS, effectiveMaxExtensions, evaluateDeadline, extensionsUsed, maxExtensions, type DeadlinePolicy, type DeadlineState, type OutputMode,
 } from "./deadline.js";
 import { sampleProcessGroupCpuMs } from "./process-tree.js";
 
@@ -15,6 +15,8 @@ const EARLY_WAKE_SLACK_MS = 5;
 const MIN_CPU_SAMPLE_GAP_MS = 250;
 /** A CPU sample that has not answered after this long is abandoned for this wake; it can never hold back a deadline. */
 const MAX_CPU_SAMPLE_WAIT_MS = 1_000;
+/** A progress probe (a few Git calls) that has not answered after this long is abandoned for this wake, like a CPU sample. */
+const MAX_PROGRESS_PROBE_WAIT_MS = 3_000;
 
 /** What the runner needs to describe a timeout to the caller. All durations are seconds unless the name says ms. */
 export interface TimeoutProgress {
@@ -36,6 +38,11 @@ export interface DeadlineTimerOptions {
   sampleCpu?: (pgid: number) => Promise<number | undefined>;
   /** Recent tool steps of the job; read only when a soft deadline is reached on a streaming job. */
   toolTrail?: () => DeadlineState["toolTrail"];
+  /**
+   * Buffered write jobs only: verifies, from the checkout itself, whether the job edited anything since the previous call and
+   * records that as productive progress. Called once at spawn (the baseline) and before every deadline evaluation.
+   */
+  probeProgress?: () => Promise<void>;
   onExtend: (progress: TimeoutProgress) => void;
   onKill: (kind: TimeoutKind, progress: TimeoutProgress) => void;
 }
@@ -84,7 +91,14 @@ export class DeadlineTimer {
     this.pgid = info.pgid;
     this.state.spawnedAt = now;
     this.state.progressCounterAvailable = info.progressCounterAvailable;
+    // A deadline that needs no activity check and has already passed is enforced right away: no CPU or file probe starts first.
+    if (this.elapsedUnconditionalDeadline(now) !== undefined) {
+      this.arm(now);
+      return;
+    }
     void this.refreshCpuBaseline();
+    // The baseline probe only exists to justify a later extension: none runs where the deadline can never extend.
+    if (this.needsProgressProbe() && this.canStillExtend(now)) void this.probeProgressWithin(MAX_PROGRESS_PROBE_WAIT_MS);
     this.arm(now);
   }
 
@@ -146,12 +160,25 @@ export class DeadlineTimer {
     this.timer = undefined;
   }
 
+  /**
+   * Whether the soft deadline can never move again: strict, no auto-extension, soft not before hard, or (a write job) every
+   * extension the gate allows already spent. Reaching such a soft deadline is a plain wall-clock kill.
+   */
+  private softCannotExtend(): boolean {
+    if (this.policy.strict || !this.policy.autoExtend || this.state.softDeadline >= this.state.hardDeadline) return true;
+    return this.policy.extensionGate !== undefined && extensionsUsed(this.policy, this.state) >= effectiveMaxExtensions(this.policy);
+  }
+
   /** The kind of a deadline that has passed and whose kill does not depend on CPU or output activity. */
   private elapsedUnconditionalDeadline(now: number): TimeoutKind | undefined {
     if (now >= this.state.hardDeadline) return "hard";
-    // A strict limit, or a soft limit that nothing may extend, is a plain wall-clock limit whatever the CPU or output did.
-    const softIsUnconditional = this.policy.strict || !this.policy.autoExtend;
-    return softIsUnconditional && now >= this.state.softDeadline ? "soft" : undefined;
+    // A soft limit that nothing may extend is a plain wall-clock limit whatever the CPU or output did.
+    return this.softCannotExtend() && now >= this.state.softDeadline ? "soft" : undefined;
+  }
+
+  /** The nearest moment at which a kill needs no CPU or output evidence: the hard cap, or a soft limit nothing may extend. */
+  private unconditionalDeadlineAt(): number {
+    return this.softCannotExtend() ? Math.min(this.state.softDeadline, this.state.hardDeadline) : this.state.hardDeadline;
   }
 
   private arm(now: number, wakeAt?: number): void {
@@ -203,10 +230,10 @@ export class DeadlineTimer {
     return this.wakeTarget !== undefined && this.wakeTarget - rawNow <= EARLY_WAKE_SLACK_MS ? Math.max(rawNow, this.wakeTarget) : rawNow;
   }
 
-  /** How long this wake may wait for a CPU sample: none for a strict job or past the hard cap, and never beyond the hard cap. */
+  /** How long this wake may wait for a CPU sample: none for a strict job, and never beyond the nearest unconditional deadline. */
   private cpuSampleBudgetMs(now: number): number {
     if (this.policy.strict) return 0;
-    return Math.max(0, Math.min(MAX_CPU_SAMPLE_WAIT_MS, this.state.hardDeadline - now));
+    return Math.max(0, Math.min(MAX_CPU_SAMPLE_WAIT_MS, this.unconditionalDeadlineAt() - now));
   }
 
   /** The CPU delta, or undefined when sampling failed or did not answer within `budgetMs`. */
@@ -221,11 +248,45 @@ export class DeadlineTimer {
     }
   }
 
+  private needsProgressProbe(): boolean {
+    return this.options.probeProgress !== undefined && this.policy.extensionGate !== undefined && this.policy.outputMode === "buffered" &&
+      !this.policy.strict && this.policy.autoExtend;
+  }
+
+  /**
+   * Whether the soft deadline could still move at `now`. A probe only exists to justify an extension, so none runs (and none can
+   * delay a kill) at a deadline that cannot extend: strict, no auto-extend, every extension spent, or the hard deadline reached.
+   */
+  private canStillExtend(now: number): boolean {
+    if (this.policy.strict || !this.policy.autoExtend) return false;
+    if (now >= this.state.hardDeadline || this.state.softDeadline >= this.state.hardDeadline) return false;
+    return extensionsUsed(this.policy, this.state) < effectiveMaxExtensions(this.policy);
+  }
+
+  /** Runs the progress probe, never waiting longer than `budgetMs` for it and never letting it throw. */
+  private async probeProgressWithin(budgetMs: number): Promise<void> {
+    if (!this.needsProgressProbe() || budgetMs <= 0) return;
+    let giveUp: ReturnType<typeof setTimeout> | undefined;
+    const unanswered = new Promise<void>((resolve) => { giveUp = setTimeout(resolve, budgetMs); });
+    try {
+      await Promise.race([this.options.probeProgress!().catch(() => undefined), unanswered]);
+    } finally {
+      clearTimeout(giveUp);
+    }
+  }
+
   private async tick(): Promise<void> {
     if (this.stopped || this.ticking) return;
     this.ticking = true;
     try {
+      // A deadline that needs no activity check is enforced before ANY CPU or file probe starts, so a slow probe cannot delay it.
+      if (this.killIfUnconditional(this.wakeTime())) return;
       const cpuDeltaMs = await this.takeCpuDeltaWithin(this.cpuSampleBudgetMs(this.wakeTime()));
+      if (this.stopped) return;
+      if (this.killIfUnconditional(this.wakeTime())) return;
+      if (this.canStillExtend(this.wakeTime())) {
+        await this.probeProgressWithin(Math.min(MAX_PROGRESS_PROBE_WAIT_MS, Math.max(0, this.unconditionalDeadlineAt() - this.wakeTime())));
+      }
       if (this.stopped) return;
       const now = this.wakeTime();
       for (;;) {
@@ -252,6 +313,16 @@ export class DeadlineTimer {
     } finally {
       this.ticking = false;
     }
+  }
+
+  /** Stops the job when a deadline that needs no activity check has passed; true when it did. */
+  private killIfUnconditional(now: number): boolean {
+    const kind = this.elapsedUnconditionalDeadline(now);
+    if (kind === undefined) return false;
+    const progress = this.progress();
+    this.stop();
+    this.options.onKill(kind, progress);
+    return true;
   }
 
   /** The parser's checkpoint is best-effort evidence; a parser that throws just means "no loop detected". */

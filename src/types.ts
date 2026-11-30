@@ -79,7 +79,29 @@ export type ErrorCode =
   | "INTEGRATION_CONFLICT"
   | "TARGET_DIRTY"
   | "CANCELLED"
+  /** The provider declined the content itself (for example a cybersecurity classifier); an identical retry is refused again. */
+  | "CONTENT_REFUSAL"
+  /** A multi-round review ran out of rounds before it approved. */
+  | "REVIEW_EXHAUSTED"
   | "INTERNAL_ERROR";
+
+/** What to do after a CONTENT_REFUSAL: reroute to one independent model once, or stop and tell the user. */
+export type ContentRefusalRemediation = "reroute_independent_once" | "stop";
+/** Which provider policy declined the content. */
+export type RefusalKind = "cybersecurity" | "content_policy";
+
+/** How the reviewers of a workflow run: one after another, side by side, or merged into one unified pass. */
+export type ReviewMode = "sequential" | "parallel" | "unified";
+/** How much ceremony a workflow gets. */
+export type WorkflowTier = "fast" | "standard" | "high_stakes";
+/** How hard a subtask is, which steers the effort tier it is routed to. */
+export type SubtaskComplexity = "fast" | "standard" | "deep";
+/** Why a route was picked for a subtask. */
+export type SelectionSource = "override" | "preset" | "catalog_match" | "fallback";
+/** What an `orch_status` hold waits for; `quorum` wakes once enough of the selected jobs are terminal. */
+export type StatusWaitUntil = "any_change" | "any_terminal" | "all_terminal" | "quorum";
+/** Severity of one reviewer finding. */
+export type FindingSeverity = "critical" | "high" | "medium" | "low" | "advisory";
 
 export type FailureScope = "model" | "harness" | "job";
 
@@ -138,8 +160,10 @@ export interface StructuredError {
   suggested_alternatives?: SuggestedAlternative[];
   /** Whether any enabled delegation model is still usable; "exhausted" means stop main work and notify the user. */
   delegation_state?: "available" | "exhausted" | "unknown";
-  /** True when the failure is best recovered by retrying the SAME harness/model (for example a TIMEOUT). */
+  /** True when the failure is best recovered by retrying the SAME harness/model (for example a TIMEOUT). Always false for CONTENT_REFUSAL. */
   retry_same_model?: boolean;
+  /** Set on CONTENT_REFUSAL: the recommended next step. */
+  remediation?: ContentRefusalRemediation;
   /** Set on TIMEOUT: "soft" = limit reached, "idle" = the CLI stalled, "hard" = the absolute cap was reached. */
   timeout_kind?: TimeoutKind;
   /** Larger `timeout_sec` to retry the same harness/model with. */
@@ -206,6 +230,49 @@ export interface UsageStats {
   incomplete?: boolean;
 }
 
+/** The commit that froze a dirty source checkout so a worktree can start from the working state instead of HEAD. */
+export interface WorktreeSnapshotInfo {
+  commit: string;
+  tree: string;
+  /** HEAD of the source checkout when the snapshot was taken. */
+  head: string;
+  /** ISO-8601 timestamp. */
+  created_at: string;
+  /** Ref that keeps the snapshot commit reachable. */
+  ref?: string;
+  /** Ref that restores the source checkout's previous state. */
+  undo_ref?: string;
+}
+
+/** Where a job's wall time went; every field is optional because a phase may not have run. */
+export interface PhaseTimings {
+  queue_ms?: number;
+  exec_ms?: number;
+  capture_ms?: number;
+  /** Per command name: how often it ran and how long it took in total and at most. */
+  command_durations_ms?: Record<string, { count: number; total_ms: number; max_ms: number }>;
+}
+
+/** A warning that a running job is close to one of its budgets. */
+export interface BudgetPressure {
+  level: "warn";
+  reason: string;
+  /** Used share of the budget; 1 means fully spent. */
+  ratio: number;
+  metric: "extensions" | "turns" | "tool_calls" | "wall_time";
+}
+
+/** Progress of a multi-round review loop. */
+export interface ReviewRoundState {
+  round: number;
+  max_rounds: number;
+  mode: ReviewMode;
+  /** Decision of the latest round, when one has finished. */
+  last_decision?: "approve" | "request_changes" | "block";
+  /** Findings from earlier rounds that are still open. */
+  open_blocking?: number;
+}
+
 export interface WorktreeInfo {
   path: string;
   branch: string;
@@ -225,6 +292,8 @@ export interface WorktreeInfo {
   untracked_files?: string[];
   /** True once `result_commit` has been integrated into its target checkout. */
   integrated?: boolean;
+  /** Present when the worktree was seeded from a snapshot of a dirty source checkout. */
+  snapshot?: WorktreeSnapshotInfo;
 }
 
 export interface JobResult {
@@ -321,6 +390,12 @@ export interface JobRecord {
   scope?: string[];
   /** Access the subtask required from its harness (validated against the execution envelope). */
   requires?: SubtaskRequirements;
+  /** Where the job's wall time went. */
+  phase_timings?: PhaseTimings;
+  /** Why this harness/model was chosen for the subtask. */
+  selection_source?: SelectionSource;
+  /** Set while the job is close to one of its budgets. */
+  budget_pressure?: BudgetPressure;
 }
 
 export type NativeSubagentsState = "enabled" | "disabled_by_config" | "disabled_by_invocation" | "disabled_by_policy" | "unknown";

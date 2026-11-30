@@ -2,7 +2,8 @@ import { lstat, opendir, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createSecretRedactor } from "../logging.js";
 import type {
-  ContractKind, ContractStatus, IsolationMode, JobRecord, JobStatus, RunMode, StallSignal, UsageStats, VerificationEvidence,
+  ContractKind, ContractStatus, IsolationMode, JobRecord, JobStatus, PhaseTimings, RunMode, SelectionSource, StallSignal, UsageStats,
+  VerificationEvidence,
 } from "../types.js";
 import { isInsidePath } from "./guard.js";
 import { JobStore, openRegularFile, type LogChunk, type StoredJob, type WorktreeRef } from "./job-store.js";
@@ -65,6 +66,10 @@ export interface TelemetryRunItem {
   stall_signal?: StallSignal;
   semantic_visibility?: "streaming" | "unavailable";
   verification?: VerificationEvidence;
+  /** Where the run's wall time went; command keys are redacted prefixes, never full command lines. */
+  phase_timings?: PhaseTimings;
+  /** Why the route of the run's plan subtask was chosen. */
+  selection_source?: SelectionSource;
   worktree?: {
     path: string;
     branch: string;
@@ -94,6 +99,7 @@ export interface TelemetryPlanNode {
   depends_on?: string[];
   scope?: string[];
   output?: ContractKind;
+  selection_source?: SelectionSource;
   state: PlanNodeState;
 }
 
@@ -295,6 +301,139 @@ function sanitizeRunWorktree(worktree: unknown, redact: Redactor): TelemetryRunI
   };
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Phase and per-command timings (v0.4.0). Only numbers and short redacted command prefixes are ever kept.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** Most distinct command prefixes one job records; later ones fold into `OTHER_COMMAND_KEY`. */
+export const MAX_COMMAND_TIMING_KEYS = 32;
+/** Real command prefixes one job records; the one remaining slot of the cap holds the overflow entry, so a sanitizer with the same cap keeps all of them. */
+const MAX_COMMAND_NAMED_KEYS = MAX_COMMAND_TIMING_KEYS - 1;
+const MAX_COMMAND_KEY_CHARS = 48;
+export const OTHER_COMMAND_KEY = "(other)";
+/** Tools whose `target` is a command line; every other tool is recorded under its own name. */
+const SHELL_TOOLS = /^(?:bash|shell|sh|exec|exec_command|run_command|run_shell_command|command_execution|terminal|powershell)$/i;
+const COMMAND_WORD = /^[A-Za-z][A-Za-z0-9_.:-]{0,23}$/;
+/**
+ * The only second words a command key keeps, per executable. Anything else after the executable (a script path, a file, a
+ * package, a target, a URL or a value) is a positional argument and never reaches the key: `node build.js` and
+ * `python tool.py` stay bare `node` and `python`, and an executable without an entry is always bare.
+ */
+const SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  git: new Set(["add", "apply", "bisect", "blame", "branch", "checkout", "cherry-pick", "clean", "clone", "commit", "config", "describe", "diff",
+    "fetch", "grep", "init", "log", "ls-files", "merge", "mv", "pull", "push", "rebase", "remote", "reset", "restore", "rev-parse", "rm", "show",
+    "stash", "status", "switch", "tag", "worktree"]),
+  npm: new Set(["audit", "build", "ci", "exec", "install", "lint", "pack", "publish", "remove", "run", "start", "test", "update"]),
+  pnpm: new Set(["add", "audit", "build", "exec", "install", "lint", "remove", "run", "start", "test", "update"]),
+  yarn: new Set(["add", "audit", "build", "install", "lint", "remove", "run", "start", "test", "upgrade"]),
+  bun: new Set(["add", "build", "install", "remove", "run", "test", "update"]),
+  deno: new Set(["check", "fmt", "lint", "run", "task", "test"]),
+  cargo: new Set(["add", "bench", "build", "check", "clean", "clippy", "doc", "fmt", "install", "run", "test", "update"]),
+  go: new Set(["build", "fmt", "generate", "get", "install", "mod", "run", "test", "vet"]),
+  docker: new Set(["build", "compose", "exec", "images", "logs", "ps", "pull", "push", "run"]),
+  kubectl: new Set(["apply", "delete", "describe", "exec", "get", "logs"]),
+  pip: new Set(["freeze", "install", "list", "show", "uninstall"]),
+  pip3: new Set(["freeze", "install", "list", "show", "uninstall"]),
+  uv: new Set(["add", "lock", "pip", "run", "sync"]),
+  poetry: new Set(["add", "build", "install", "run"]),
+  dotnet: new Set(["build", "publish", "restore", "run", "test"]),
+  gradle: new Set(["build", "check", "clean", "test"]),
+  mvn: new Set(["clean", "compile", "install", "package", "test", "verify"]),
+  gh: new Set(["api", "issue", "pr", "repo", "run", "workflow"]),
+  terraform: new Set(["apply", "destroy", "fmt", "init", "plan", "validate"]),
+};
+const SELECTION_SOURCES: ReadonlySet<string> = new Set<SelectionSource>(["override", "preset", "catalog_match", "fallback"]);
+
+function executableName(token: string): string {
+  const base = token.slice(token.search(/[^\\/]*$/));
+  return base.replace(/\.(?:exe|cmd|bat)$/i, "");
+}
+
+/**
+ * The aggregation key of one tool event: the executable plus at most one plain subcommand word for a shell command
+ * (`npm test`, `git diff`), or the tool name otherwise. Arguments, paths, environment assignments and URLs never reach it.
+ */
+export function commandTimingKey(tool: string, target: string | undefined, redact: Redactor): string {
+  let key = tool.trim() || "tool";
+  if (SHELL_TOOLS.test(tool) && target !== undefined) {
+    const words = target.trim().split(/\s+/).filter((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
+    const executable = words[0] === undefined ? undefined : executableName(words[0]);
+    if (executable && COMMAND_WORD.test(executable)) {
+      const allowed = Object.hasOwn(SUBCOMMANDS, executable.toLowerCase()) ? SUBCOMMANDS[executable.toLowerCase()] : undefined;
+      key = words[1] !== undefined && allowed?.has(words[1]) ? `${executable} ${words[1]}` : executable;
+    }
+  }
+  return clip(redact(key), MAX_COMMAND_KEY_CHARS);
+}
+
+/**
+ * Attributes wall time to the tool events a streaming CLI reports. An event is reported when its call finishes, so the
+ * time since the previous event is an upper bound of that call's duration (it includes the model's thinking time).
+ */
+export class CommandTimingCollector {
+  private readonly totals = new Map<string, { count: number; total_ms: number; max_ms: number }>();
+  private lastAt: number;
+  private named = 0;
+
+  constructor(startedAt: number, private readonly redact: Redactor = createSecretRedactor()) {
+    this.lastAt = startedAt;
+  }
+
+  record(tool: string, target: string | undefined, at: number): void {
+    const duration = Math.max(0, Math.round(at - this.lastAt));
+    this.lastAt = at;
+    let key = commandTimingKey(tool, target, this.redact);
+    if (!this.totals.has(key) && key !== OTHER_COMMAND_KEY && this.named >= MAX_COMMAND_NAMED_KEYS) key = OTHER_COMMAND_KEY;
+    if (!this.totals.has(key) && key !== OTHER_COMMAND_KEY) this.named += 1;
+    const entry = this.totals.get(key) ?? { count: 0, total_ms: 0, max_ms: 0 };
+    entry.count += 1;
+    entry.total_ms += duration;
+    entry.max_ms = Math.max(entry.max_ms, duration);
+    this.totals.set(key, entry);
+  }
+
+  snapshot(): PhaseTimings["command_durations_ms"] | undefined {
+    return this.totals.size === 0 ? undefined : Object.fromEntries(this.totals);
+  }
+}
+
+/** Validates and redacts stored phase timings: stored JSON is untrusted. */
+export function sanitizePhaseTimings(value: unknown, redact: Redactor): PhaseTimings | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const source = value as Record<string, unknown>;
+  const result: PhaseTimings = {};
+  for (const key of ["queue_ms", "exec_ms", "capture_ms"] as const) {
+    const ms = count(source[key]);
+    if (ms !== undefined) result[key] = Math.round(ms);
+  }
+  const commands = source.command_durations_ms;
+  if (typeof commands === "object" && commands !== null && !Array.isArray(commands)) {
+    const clean: NonNullable<PhaseTimings["command_durations_ms"]> = {};
+    // The overflow entry is always kept: it is the only evidence that more commands ran than the cap allows.
+    const entries = Object.entries(commands);
+    const overflow = entries.filter(([name]) => name === OTHER_COMMAND_KEY);
+    const ordered = [...entries.filter(([name]) => name !== OTHER_COMMAND_KEY).slice(0, MAX_COMMAND_TIMING_KEYS - overflow.length), ...overflow];
+    for (const [name, entry] of ordered) {
+      if (typeof entry !== "object" || entry === null || name === "__proto__") continue;
+      const { count: runs, total_ms, max_ms } = entry as Record<string, unknown>;
+      const safeRuns = count(runs);
+      const total = count(total_ms);
+      const max = count(max_ms);
+      if (safeRuns === undefined || total === undefined || max === undefined) continue;
+      Object.defineProperty(clean, clip(redact(name), MAX_COMMAND_KEY_CHARS), {
+        value: { count: Math.round(safeRuns), total_ms: Math.round(total), max_ms: Math.round(max) },
+        enumerable: true, writable: true, configurable: true,
+      });
+    }
+    if (Object.keys(clean).length > 0) result.command_durations_ms = clean;
+  }
+  return only(result);
+}
+
+function sanitizeSelectionSource(value: unknown): SelectionSource | undefined {
+  return typeof value === "string" && SELECTION_SOURCES.has(value) ? value as SelectionSource : undefined;
+}
+
 function durationOf(meta: Partial<JobRecord>): number | undefined {
   const recorded = count(meta.result?.duration_ms);
   if (recorded !== undefined) return recorded;
@@ -324,6 +463,8 @@ function toRunItem(stored: StoredJob, redact: Redactor): TelemetryRunItem | unde
     stall_signal: sanitizeStall(meta.stall_signal, redact),
     semantic_visibility: meta.semantic_visibility,
     verification: sanitizeVerification(meta.verification, redact),
+    phase_timings: sanitizePhaseTimings(meta.phase_timings, redact),
+    selection_source: sanitizeSelectionSource(meta.selection_source),
     worktree: sanitizeRunWorktree(meta.worktree, redact),
     error_code: text(meta.error?.code, redact, MAX_LABEL_CHARS),
     error_message: text(meta.error?.message, redact, MAX_ERROR_CHARS),
@@ -456,6 +597,7 @@ function planNode(node: PersistedPlanNode, job: JobRecord | undefined, redact: R
     ...(node.depends_on ? { depends_on: [...node.depends_on] } : {}),
     ...(node.scope ? { scope: node.scope.map((entry) => clip(redact(entry), MAX_PATH_CHARS)) } : {}),
     ...(node.output ? { output: node.output } : {}),
+    ...(sanitizeSelectionSource(node.selection_source) ? { selection_source: node.selection_source } : {}),
     state,
   };
 }

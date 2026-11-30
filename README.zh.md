@@ -32,7 +32,7 @@
 | ⚡ **基于已校验计划的自主执行** | `orch_plan_preview` 构建并校验计划（跨厂商评审、worktree 隔离、沙箱检查）；随后智能体立即并行调用 `orch_run`，全程无需确认提示 |
 | 🔒 **严格按需启用** | 编排器绝不会自行启动 —— 只有当你明确要求编排（编排器、多模型路由、swarm、`/orchestrate`）时才会调用 `orch_*` 工具；一旦提出要求，便自主运行，不再弹出启动确认 |
 | 🏎️ **高效的 MCP 交互** | 内置 MCP 服务器 `instructions`、默认精简的 `orch_catalog`（默认 `detail: "brief"`）、根据 `plan_id` + `subtask_id` 自动补全 `orch_run` 参数，以及支持游标续读和进度通知的事件驱动 `orch_status` 等待 |
-| 🔁 **原样错误与智能故障转移** | 失败任务保留经脱敏的原始提供方错误（`raw_error`）、分类 `code`（`QUOTA_EXCEEDED`、`RATE_LIMITED`、`PROVIDER_OVERLOADED`、`AUTH_REQUIRED`、`MODEL_UNSUPPORTED`、`PROMPT_TOO_LARGE` 等）、`failure_scope`、经校验的 `safe_to_reroute` 标志以及按角色匹配的 `suggested_alternatives`；智能体自主改道并在汇报中说明 |
+| 🔁 **原样错误与智能故障转移** | 失败任务保留经脱敏的原始提供方错误（`raw_error`）、分类 `code`（`QUOTA_EXCEEDED`、`RATE_LIMITED`、`PROVIDER_OVERLOADED`、`AUTH_REQUIRED`、`MODEL_UNSUPPORTED`、`CONTENT_REFUSAL`、`REVIEW_EXHAUSTED`、`PROMPT_TOO_LARGE` 等）、`failure_scope`、经校验的 `safe_to_reroute` 标志以及按角色匹配的 `suggested_alternatives`；智能体自主改道并在汇报中说明；`CONTENT_REFUSAL` 不触发冷却，且最多改道 1 次到独立厂商 |
 | 🛰️ **执行信封与能力路由** | 每个 harness 如实声明只读信封（`read_scope`、`shell`）：`claude`/`antigravity` 只能读取 `cwd` 内部且没有 shell，`codex`/`dsh` 可读取主机路径并拥有受操作系统沙箱保护的只读 shell；`subtasks[].requires`（`read_scope`、`external_read_paths`、`shell`）只会路由到满足条件的 harness，无法满足的运行会在任何进程启动之前以 `CAPABILITY_MISMATCH` 拒绝（而不是 `DELEGATION_UNAVAILABLE`），运行结果会给出带 `remediation` 的类型化 `access_denials` |
 | 🧷 **仅可收紧的执行者 MCP 与生态信封** | 在强制 MCP 隔离的驱动上，除非配置启用（`inherit_mcp`），执行者不加载任何 MCP 服务器，`readonly` 不加载 MCP，agent-router 服务器本身始终被排除（没有 CLI 级强制隔离的驱动与包装程序报告 `mcp_isolation: "unverified"`）；`mcp_allowlist`（位于 `[defaults]` 或单个 harness）在 `codex`、`claude`、`opencode`、`dsh`、`gemini` 的 `write` 运行中把范围收窄到指定服务器（其他驱动一律拒绝）；单次运行的 `inherit_mcp` / `mcp_allowlist` 只能收紧配置（否则返回 `SANDBOX_POLICY_VIOLATION`）；`orch_catalog` 与 `agrmcp doctor` 中的 `ecosystem_envelopes` 按驱动和模式展示执行者是否保留 `instructions`、`skills`、`native_subagents` 与 `mcp_isolation` |
 | 🔗 **显式续接任务与自动清理运行记录** | 执行者默认无状态。显式传入 `continue_from_job_id` 以及可选的 `context_id` 可在全部 17 个 CLI 之间传递最多约 12 KB 的上下文，跨厂商故障转移时也适用，除常规的单任务运行目录外不保留任何持久状态。`runs/` 中较旧的已结束运行记录会按保留规则自动清理。 |
@@ -41,9 +41,10 @@
 | 🕸️ **计划 DAG 与输出契约** | `depends_on`、`scope`、`acceptance` 将计划变成多个批次（wave），`orch_run({ plan_id, launch: "ready" })` 一次调用即可启动所有就绪节点；预览会对 `scope_overlap` 发出告警，已完成的写入者会报告 `scope_violations`；5 种内置输出契约（`findings`、`verdict`、`patch_report`、`plan`、`judge`）由服务器校验（Codex 另有原生 `--output-schema`），上游产物通过 `inputs` 作为不可信数据传递，且 `patch_report` 始终为 `self_reported` |
 | 📒 **持久化计划账本与看门狗** | 每个计划都保存在磁盘上；`orch_status({ plan_id })` 在读取时计算 `plan_progress`（`waves`、`ready`、`blocked`、`unintegrated`、`unverified`、`stalled_jobs`）与现成的 `next_actions`，因此重启后的服务器或新会话都能从真实状态继续；可选的 `auto_advance`（最多 16 个子任务）绝不会越过 `orch_integrate` |
 | 🧬 **声明式工作流与 Best-of-N 锦标赛** | 6 个模板 —— `design_consult`、`ultraplan`、`two_stage_review`（先审规格符合度，再审代码质量）、`spec_driven`、`tournament`、`research_review` —— 会展开为普通且可检查的节点；`workflow.deliverables` 让 2..6 个同类交付物各自走一条统一的流水线（`layout: "per_deliverable"`）或共用一条流水线（`"unified"`），并以跨交付物的 `coherence` 审查收尾，而不是按模型逐个分发（预览会告警 `peer_route_skew` / `peer_single_pass`）；`candidates: 2..4` 在各自独立的 worktree 中运行相互竞争的写入尝试，盲评裁判比较匿名化的 `A`/`B`/`C`/`D` 补丁（可以回答 `none`） |
-| 🏭 **Worktree Refinery（`orch_integrate`）** | `check → stage → apply \| discard` 基于覆盖二进制与未跟踪文件的 `result_commit` 合入已完成的 worktree 任务：先在暂存树中验证，仅以未提交改动的形式应用到干净的目标路径，绝不提交或 stash（`defaults.allow_integrate_apply` 可禁止 `apply`） |
+| 🎚️ **审查模式、风险等级与法定数等待** | `workflow.review_mode`（`sequential`、`parallel`、`unified`）与 `workflow.tier`（`fast`、`standard`、`high_stakes`），服务器会为关键路径计算最低等级；`subtasks[].complexity`（`fast`、`standard`、`deep`）默认只调整推理强度，配置了 `effort_tiers` 时还可能切换模型，且绝不作用于 `review`、`spec_review`、`security`、`judge` 角色；`defaults.max_review_rounds = 3` 限制每个产物的审查轮数，超出时以 `REVIEW_EXHAUSTED` 停止（上报用户，绝不自动批准）；范围较宽的审查会在规划阶段得到 `suggested_slicing`；`until: "quorum"`（`orch_status`、`agrmcp wait --until quorum`）在足够多的独立 readonly 顾问完成后唤醒，且绝不取消落后者 |
+| 🏭 **Worktree Refinery（`orch_integrate`）** | `check → stage → apply \| discard` 基于覆盖二进制与未跟踪文件的 `result_commit` 合入已完成的 worktree 任务：先在暂存树中验证，仅以未提交改动的形式应用到干净的目标路径，绝不提交或 stash（`defaults.allow_integrate_apply` 可禁止 `apply`）；可选的 `defaults.dirty_worktree_snapshot` 让 worktree 从脏检出的快照启动（集成时重新校验，撤销点保存为 `refs/orch/undo/<id>`），可选的 `defaults.worktree_seed` 为 worktree 预置被 git 忽略的依赖目录（如 `node_modules`；使用 reflink 或 readonly 符号链接，绝不使用 hardlinks） |
 | 🌀 **语义级卡死循环检测** | `defaults.stuck_detection`（默认 `warn`，另有 `terminate`、`off`）可识别重复动作、重复错误、A/B 往复循环以及无进展的自言自语；`warn` 附加 `stall_signal`，`terminate` 将任务以 `TIMEOUT` 与 `timeout_kind: "loop"` 结束并附带现成的 `error.resume`；可重试的运行中失败会带有 `has_partial_progress` 与 `partial_checkpoint_job_id`，使改派保留已完成的工作 |
-| 📣 **可见进度与实时活动** | 技能（§4a）与服务器 `Progress:` 指令要求智能体在每次启动或等待之前，在可见的聊天通道（而不是仅在隐藏的思考中）说明将要启动或等待的内容，并在每次唤醒时汇报各个阶段；`orch_status` 中的每个任务带有各自的实时 `activity`（`phase`、`turns`、`tool_calls`、`last_tool`、`last_output_ms_ago`）和扁平的 `last_output_ms_ago`，响应还可能附带可选的顶层 `progress_summary`（受预算限制，最先被丢弃），长时间等待会提前发送 `notifications/progress` 心跳 |
+| 📣 **可见进度与实时活动** | 技能（§4a）与服务器 `Progress:` 指令要求智能体在每次启动或等待之前，在可见的聊天通道（而不是仅在隐藏的思考中）说明将要启动或等待的内容，并在每次唤醒时汇报各个阶段；`orch_status` 中的每个任务带有各自的实时 `activity`（`phase`、`turns`、`tool_calls`、`last_tool`、`last_output_ms_ago`）和扁平的 `last_output_ms_ago`，响应还可能附带可选的顶层 `progress_summary`（受预算限制，最先被丢弃），长时间等待会提前发送 `notifications/progress` 心跳；任务还会报告 `phase_timings`、`selection_source` 以及仅告警的 `budget_pressure` |
 | 📊 **运行可观测性** | `agrmcp runs`、`agrmcp stats` 与 `agrmcp worktrees [list\|clean]` 可查看运行记录、计划摘要、token 与成本汇总以及遗留的 worktree；设置界面的 **Runs & Plans** 标签页展示计划 DAG、带日志与 diff 抽屉的运行时间线、成本与 token 分析以及 worktree |
 | 🧾 **宽松的 MCP 入参校验** | 全部 7 个工具都接受可选字段为 `null`、字符串形式的数字/布尔值、单值或逗号分隔的列表以及别名；未知参数会连同最接近的键名提示一起在 `ignored_arguments` 中返回；缺少必填参数时返回结构化的 `INVALID_INPUT`，附带 `details.missing` 与 `details.example` |
 | 🌐 **默认英文，可选俄文** | 目录、规划器、技能与设置界面默认使用英文；通过 `locale: "ru"`（或 `[defaults] locale = "ru"`）以及设置界面中可持久保存的 **EN / RU** 切换器启用俄文 |
@@ -51,7 +52,7 @@
 | 🧠 **反炒作默认目录** | 12 家实验室 43 款模型、25 个角色、8 套预设，写明真实短板、跨厂商评审机制、未安装 CLI 自动回退并避开 `max` 陷阱 |
 | 🎛️ **Technical Ledger 本地设置界面** | 零依赖本地 Web 编辑器（`agrmcp settings`），提供运维表格、实时 harness 健康状态与委派就绪情况、主从详情预设矩阵、完整 `[defaults]` 编辑器、模型发现审查抽屉、感知驱动的 harness 与模型字段、自定义主题下拉菜单、带状态的常驻保存栏、保存规则提示、favicon 图标、`/` 搜索、只读的 **Runs & Plans** 标签页及严格的离线 nonce CSP |
 | 🛡️ **受控安全执行** | 纯 argv 启动（无 shell）、`ORCH_DEPTH` 防递归、二进制身份校验（`fx`/`agent`）、严格 `readonly` 校验、进程组与孙进程回收、密钥脱敏以及输出上限保护 |
-| 🧪 **全离线测试套件** | 80 个测试文件共 4,156 项测试，覆盖全部 17 个驱动、Windows 进程树 / 沙箱 / 环境变量大小写 / T3 Code 配置档案、模拟 CLI 集成、计划 DAG / 工作流模板 / 输出契约 / Best-of-N / 死循环检测 / Worktree Refinery、`agrmcp setup` / `agrmcp mcp` 配置编辑器、按会话并发与基于活动的超时、Web UI 安全与运行面板、目录字节预算、文档 TOML 示例、`agrmcp wait` / `runs` / `stats` / `worktrees`、CLI 限制发现、模型发现、配置隔离、检查点、宽松的 MCP 入参校验与真实 `stdio` MCP 冒烟检查 |
+| 🧪 **全离线测试套件** | 85 个测试文件共 4,651 项测试，覆盖全部 17 个驱动、Windows 进程树 / 沙箱 / 环境变量大小写 / T3 Code 配置档案、模拟 CLI 集成、计划 DAG / 工作流模板 / 输出契约 / Best-of-N / 死循环检测 / Worktree Refinery、`agrmcp setup` / `agrmcp mcp` 配置编辑器、按会话并发与基于活动的超时、Web UI 安全与运行面板、目录字节预算、文档 TOML 示例、`agrmcp wait` / `runs` / `stats` / `worktrees`、CLI 限制发现、模型发现、配置隔离、检查点、宽松的 MCP 入参校验、`CONTENT_REFUSAL` 改道、审查模式与等级、脏工作树快照、法定数等待与真实 `stdio` MCP 冒烟检查 |
 
 ## 🎯 解决什么问题
 
@@ -240,23 +241,23 @@ flowchart LR
 
 | 字段 | 含义 |
 |---|---|
-| `code` | 分类后的原因：`QUOTA_EXCEEDED`、`RATE_LIMITED`、`PROVIDER_OVERLOADED`、`AUTH_REQUIRED`、`MODEL_UNSUPPORTED`、`CLI_NOT_FOUND`、`HARNESS_UNAVAILABLE`、`PROMPT_TOO_LARGE`、`TIMEOUT`、`NON_ZERO_EXIT`、`PARSE_ERROR`、`CAPABILITY_MISMATCH`、`DEPENDENCY_PENDING`、`ARTIFACT_COLLECTION_FAILED`、`INTEGRATION_CONFLICT`、`TARGET_DIRTY` 等 |
+| `code` | 分类后的原因：`QUOTA_EXCEEDED`、`RATE_LIMITED`、`PROVIDER_OVERLOADED`、`AUTH_REQUIRED`、`MODEL_UNSUPPORTED`、`CONTENT_REFUSAL`、`CLI_NOT_FOUND`、`HARNESS_UNAVAILABLE`、`PROMPT_TOO_LARGE`、`TIMEOUT`、`NON_ZERO_EXIT`、`PARSE_ERROR`、`CAPABILITY_MISMATCH`、`DEPENDENCY_PENDING`、`ARTIFACT_COLLECTION_FAILED`、`INTEGRATION_CONFLICT`、`TARGET_DIRTY`、`REVIEW_EXHAUSTED` 等 |
 | `raw_error` / `stderr_tail` | CLI 或提供方的原样错误，已脱敏，但在 `orch_status` 中绝不会被省略；`orch_status` 会把 `raw_error` 截断到 1,500 字节（完整的已保存输出请用 `orch_logs`） |
 | `failure_scope` | `harness`（整个账号或 CLI：配额、登录、速率限制、过载）、`model`（仅该模型）或 `job`（仅本次运行） |
 | `safe_to_reroute` | 重跑不会覆盖部分改动、且没有进程可能仍在运行时为 `true`：`readonly` 与 `worktree` 通常为 `true`，但进程树终止失败时在这里也会返回 `false`；`shared` 写入通过对比任务前后的 git 工作树状态来校验 |
 | `suggested_alternatives` | 在健康 harness 上按角色匹配并排序的替代方案（`TIMEOUT` 不提供）；harness 级错误会排除失败的 harness，同时保持沙箱规则与跨厂商评审 |
 
-**会话冷却：** harness 因 `QUOTA_EXCEEDED`、`AUTH_REQUIRED` 或 `CLI_NOT_FOUND` 失败时冷却 10 分钟；因 `RATE_LIMITED` 或 `PROVIDER_OVERLOADED` 失败时冷却 2 分钟；模型因 `MODEL_UNSUPPORTED` 失败时冷却 10 分钟。冷却期间 `orch_plan_preview` 会带告警地避开降级的 harness 或模型；下次成功或传入 `refresh_health: true` 时解除。也可以通过 `exclude_harnesses` 与 `exclude_models` 显式排除：
+**会话冷却：** harness 因 `QUOTA_EXCEEDED`、`AUTH_REQUIRED` 或 `CLI_NOT_FOUND` 失败时冷却 10 分钟；因 `RATE_LIMITED` 或 `PROVIDER_OVERLOADED` 失败时冷却 2 分钟；模型因 `MODEL_UNSUPPORTED` 失败时冷却 10 分钟；`CONTENT_REFUSAL`（提供方内容分类器拒绝了提示词）不触发冷却。冷却期间 `orch_plan_preview` 会带告警地避开降级的 harness 或模型；下次成功或传入 `refresh_health: true` 时解除。也可以通过 `exclude_harnesses` 与 `exclude_models` 显式排除：
 
 ```js
 orch_plan_preview({ cwd, subtasks, exclude_harnesses: ["codex"] })  // codex 出现 QUOTA_EXCEEDED 之后
 ```
 
-配套技能依据这些字段自主恢复（每个子任务最多改道 2 次）。改道前总会先确认 `safe_to_reroute: true`，即使在 `readonly` 与 `worktree` 中也是如此，因为进程树终止失败时在这里也会返回 `safe_to_reroute: false`。当 `safe_to_reroute: false` 时，会停止该子任务并向用户汇报：绝不改道到其他 harness，也绝不在同一检出中启动第二个并发写入者，因为进程树终止未得到确认时旧进程可能仍在写入；最终汇报会列出每条故障转移链及原始 `raw_error`。
+配套技能依据这些字段自主恢复（每个子任务最多改道 2 次；`CONTENT_REFUSAL` 最多 1 次，且只改道到既不是拒绝方厂商、也不是作者厂商的厂商，绝不在同一模型上重试相同提示词，也绝不被动分片）。改道前总会先确认 `safe_to_reroute: true`，即使在 `readonly` 与 `worktree` 中也是如此，因为进程树终止失败时在这里也会返回 `safe_to_reroute: false`。当 `safe_to_reroute: false` 时，会停止该子任务并向用户汇报：绝不改道到其他 harness，也绝不在同一检出中启动第二个并发写入者，因为进程树终止未得到确认时旧进程可能仍在写入；最终汇报会列出每条故障转移链及原始 `raw_error`。
 
 **必须停止的情况与超时规则：** 返回 `DELEGATION_UNAVAILABLE`、计划报告 `launchable: false` 且 `blocked_reason: "DELEGATION_UNAVAILABLE"` 或 `delegation_status: "exhausted"`，或 `delegation_state` 为 `exhausted` 时，立即停止并告知用户；不要自行执行受阻子任务，也不要暗中更换委派方。仅限计划内的 `launchable: false` 且 `blocked_reason: "CAPABILITY_MISMATCH"`（`delegation_status: "available"`）不是必须停止的情况：请修正 `requires`、`override` 或数据准备后重新 preview。遇到 `TIMEOUT`，先检查进程终止告警：若进程终止失败（`safe_to_reroute: false` 且没有 `error.resume`），不要盲目续跑进已被污染的检出目录；否则原样发送 `orch_run(error.resume.args)`（其中含 `plan_id` 与 `subtask_id`，供 `require_plan_id = true` 的部署使用），在同一模型上续跑，并按 `error.timeout_kind` 处理：`soft` 允许增大 `timeout_sec`；`idle`（CLI 卡住）需先检查 `error.stderr_tail`、认证与配额，且续跑时不要增大 `timeout_sec`；`hard`（已达上限）则在同一模型上拆分工作；`loop`（卡死循环检测中止了重复执行的任务）则用点明该循环的更窄提示在同一模型上续跑。模型间传递的内容必须使用英文；回复用户时使用用户的语言。
 
-任务超时默认为 900 秒，`high`、`xhigh` 和 `max` 推理强度下默认为 1800 秒；请省略 `timeout_sec`，由服务器自行选择。**基于活动的防超时：**`auto_extend_timeout = true`（默认）时，若流式任务在最近 `activity_window_sec = 180` 秒内有输出、stderr 或 CPU 活动，其软截止时间会被顺延 `timeout_extension_sec = 600` 秒，可反复顺延，直至 `max_timeout_sec` 的 3600 秒上限；流式任务若持续 `idle_timeout_sec = 900` 秒无活动，则因空闲被提前终止（`0` 表示关闭空闲检测）；`strict_timeout: true` 会关闭延长，用于严格的墙钟时限。
+任务超时默认为 900 秒，`high`、`xhigh` 和 `max` 推理强度下默认为 1800 秒；请省略 `timeout_sec`，由服务器自行选择。**基于活动的防超时：**`auto_extend_timeout = true`（默认）时，若流式任务在最近 `activity_window_sec = 180` 秒内有输出、stderr 或 CPU 活动，其软截止时间会被顺延 `timeout_extension_sec = 600` 秒，可反复顺延，直至 `max_timeout_sec` 的 3600 秒上限（`write` 任务最多顺延 `max_extensions = 2` 次，且仅在其持续修改 `scope` 内文件时顺延）；流式任务若持续 `idle_timeout_sec = 900` 秒无活动，则因空闲被提前终止（`0` 表示关闭空闲检测）；`strict_timeout: true` 会关闭延长，用于严格的墙钟时限。
 
 ### 🛰️ 执行信封与 `requires`
 
@@ -300,6 +301,7 @@ orch_plan_preview({ cwd, subtasks, exclude_harnesses: ["codex"] })  // codex 出
 - **5 种输出契约：** `output` 取 `findings`、`verdict`、`patch_report`、`plan` 或 `judge`。执行者以一个带围栏的 `orch_result` JSON 代码块结束回答，服务器会对其脱敏并校验（`result.contract` 为 `valid`、`invalid` 或 `missing`；解析后的对象为 `result.structured`）；契约无效不会让任务失败，而是返回现成的 `contract_repair` 调用。Codex 通过 `--output-schema` 原生接收该 schema。`patch_report.verification_source` **始终**为 `self_reported`：执行者声称的“测试通过”只是自述，不算验证。
 - **产物输入：** `inputs: [{ from, part }]`（`structured`、`summary` 或 `diff`）把上游结果放进 `<upstream_artifacts untrusted="true">` 交给后续节点，`cwd_from` 则让 `readonly` 评审者在作者已完成的 worktree 中运行。这样全新的跨厂商评审看不到作者的自述，只看工作成果 —— 这与不适合独立评审的 `continue_from_job_id` 不同。
 - **持久化计划账本与看门狗：** 每个计划都会保存到磁盘。`orch_status({ plan_id })` 在读取时计算 `plan_progress`（`waves`、`ready`、`blocked`、`failed_blocking`、`unintegrated`、`unverified`、`stalled_jobs`）与现成的 `next_actions`，因此重启后的服务器或新会话都能从真实状态继续。可选的 `auto_advance: true`（展开后最多 16 个子任务，每个节点需存有 `prompt`）会自行启动下一批次，仅当 `verdict` 节点为 `approve` 才会继续，限制改派次数，并且**绝不会越过 `orch_integrate`**；`orch_cancel({ plan_id })` 可将其暂停。
+- **审查模式、等级与复杂度：** `workflow.review_mode` 让 `spec_review` 与 `code_review` 依次运行（`sequential`）、在同一产物上并行运行（`parallel`），或合并为一个审查者（`unified`）；`workflow.tier` 决定默认模式（`fast` → `unified`、`standard` → `parallel`、`high_stakes` → `sequential`），服务器还会为 `src/mcp/**`、`src/types.ts`、`src/config/schema.ts`、`src/runtime/runner.ts` 等关键路径把等级提升到最低要求。显式指定的 `workflow.tier` 若低于服务器计算出的该最低要求，会被以 `INVALID_INPUT` 拒绝。`subtasks[].complexity`（`fast`、`standard`、`deep`）会降低或提高推理强度；配置了 `effort_tiers` 时，还可能同时改变模型与推理强度；它绝不作用于评审类角色。每个产物最多进行 `defaults.max_review_rounds = 3` 轮审查；之后服务器返回 `REVIEW_EXHAUSTED` 并拒绝集成，而不是自动批准。对于范围较宽的审查，预览会在运行前给出 `suggested_slicing`（最多 3 个互不重叠的切片，外加一个 `<id>.invariants` 节点）。
 
 | 工作流 `kind` | 展开为 |
 |---|---|
@@ -326,7 +328,7 @@ orch_integrate({ action: "apply",   integration_id, cleanup: true })  // 落地�
 orch_integrate({ action: "discard", job_ids: ["<loser>"] })           // 丢弃不再落地的 worktree（锦标赛落败者）
 ```
 
-`apply` 在你的检出目录于相关路径上有本地改动时返回 `TARGET_DIRTY`，`INTEGRATION_CONFLICT` 会指出相互冲突的候选；`defaults.allow_integrate_apply = false` 时 `apply` 会以 `SANDBOX_POLICY_VIOLATION` 失败，而 `check`、`stage`、`discard` 仍可使用。技能要求先验证再宣告完成：主机或沙箱任务运行的检查算数，执行者自己报告的 `checks_passed` 不算数；检查失败时最多进行 1–2 轮有界修复迭代，一旦 `artifact_digest` 不变且错误相同就立即停止。
+`apply` 在你的检出目录于相关路径上有本地改动时返回 `TARGET_DIRTY`，`INTEGRATION_CONFLICT` 会指出相互冲突的候选；`defaults.allow_integrate_apply = false` 时 `apply` 会以 `SANDBOX_POLICY_VIOLATION` 失败，而 `check`、`stage`、`discard` 仍可使用。启用可选的 `defaults.dirty_worktree_snapshot = true` 后，脏检出中的 worktree 任务会从工作状态的快照（而不是 `HEAD`）启动；`orch_integrate` 会在仓库锁下重新生成快照、按内容比较脏路径，并保留撤销引用 `refs/orch/undo/<id>`。可选的 `defaults.worktree_seed`（默认 `[]`）会把列出的被 git 忽略的依赖目录预置到新 worktree 中。技能要求先验证再宣告完成：主机或沙箱任务运行的检查算数，执行者自己报告的 `checks_passed` 不算数；检查失败时最多进行 1–2 轮有界修复迭代，一旦 `artifact_digest` 不变且错误相同就立即停止。
 
 ### 🌀 卡死循环检测与保留进度的故障转移
 
@@ -470,7 +472,7 @@ agrmcp models discover --apply --all-new --revision <rev>   # 所有新模型，
 | `orch_catalog` | 默认返回精简目录（`detail: "brief"`）：harness、筛选与分页的模型卡片（`offset`/`next_offset`）、角色与预设；`detail: "full"` 额外返回完整模型卡片与各 harness 的 `concurrency`；完整的预设角色映射需要 `preset: "<id>"` 或 `include_preset_roles: true`。精简行带有紧凑的 `eco` 代码（由 `eco_legend` 解释），`detail: "full"` 额外返回按模式划分的 `ecosystem_envelopes`。每个 harness 还会报告其有效并行上限与原生子代理深度。 |
 | `orch_plan_preview` | 生成经过校验的路由计划（`plan_id`），包含 effort、隔离模式、成本估算、沙箱保障、缺失 CLI 自动回退、告警与 `markdown_table`；`locale: "ru"` 输出俄文表格；`exclude_harnesses` / `exclude_models` 可避开失败或不需要的 harness 与模型（会话冷却自动生效）；`intent: "design_consult"` 配合可选的 `host_vendor`，在顾问并非来自其他厂商时发出告警 —— 即修改契约、安全、结构或故障转移前的多模型 **Design Gate**。可选的 `context_id` 将任务续接限定在同一次用户请求内，计划中的运行会自动继承该值。 `subtasks[].shards`（`1` 等同于省略；`2..8` 将子任务拆成同模型分片），`plan.concurrency` 报告全局与各 harness 的上限。 子任务可声明 `depends_on`、`scope`、`acceptance`、`output`、`inputs`、`cwd_from` 与 `prompt`，从而构成经过校验的 DAG（批次与 `scope_overlap` 告警）；`workflow: { kind }` 可展开 `design_consult`、`ultraplan`、`two_stage_review`、`spec_driven`、`tournament` 或 `research_review`，`workflow.deliverables`（配合 `layout` 与 `coherence`）可展开同类交付物（若按模型分发，`peer_route_skew` / `peer_single_pass` 会告警）；`candidates: 2..4` 规划带盲评裁判的 Best-of-N 锦标赛；`auto_advance: true` 选择启用有上限的服务端批次推进（最多 16 个子任务）。 |
 | `orch_run` | 执行计划中的子任务（`sync` 或 `async`），支持幂等 `client_request_id`；根据 `plan_id` + `subtask_id` 自动补全 harness、模型、effort、模式与隔离方式。可选的 `continue_from_job_id` 可在同一上下文范围内续接先前的任务：先前任务须已结束、位于同一 `cwd`、在最近 2 小时内结束，且共享 `context_id`（若未设置则为 `plan_id`）。此调用也接受 `context_id`。 `fresh: true` 会丢弃此前超时尝试保存的进度。`cwd` 会根据 `plan_id` 或 `continue_from_job_id` 自动补全，续接时有确定的默认提示。`inherit_mcp` 与 `mcp_allowlist` 只能收紧已配置的 MCP 策略。 `launch: "ready"` 可一次批量启动计划中的所有就绪节点（`launched` / `skipped`）；依赖尚未完成的节点会返回可重试的 `DEPENDENCY_PENDING`。 |
-| `orch_status` | 事件驱动等待（最多 600 秒）或按 ID、`plan_id` 获取任务快照；支持 `until: "any_terminal"`、`"all_terminal"`、`"any_change"`；当 `pending_count > 0 \|\| unseen_count > 0` 时通过 `next.args` 中的不透明 `cursor` 继续读取；客户端提供 `_meta.progressToken`，主机支持时接收 `notifications/progress`；失败任务包含 `raw_error`、`code`、`failure_scope`、`safe_to_reroute` 与 `suggested_alternatives`；传入 `plan_id` 时还会返回 `plan_progress`（`waves`、`ready`、`blocked`、`unintegrated`、`unverified`、`stalled_jobs`）与现成的 `next_actions`，任务则携带 `stall_signal`、结构化契约结果、`judge_label_map`、各任务的实时 `activity`，其旁边是扁平的单任务 `last_output_ms_ago`，以及可选的顶层 `progress_summary`（预算紧张时最先被丢弃） |
+| `orch_status` | 事件驱动等待（最多 600 秒）或按 ID、`plan_id` 获取任务快照；支持 `until: "any_terminal"`、`"all_terminal"`、`"any_change"`、`"quorum"`（readonly 顾问：`min_completed`、`straggler_grace_sec`、`required_vendors`、`host_vendor`）；当 `pending_count > 0 \|\| unseen_count > 0` 时通过 `next.args` 中的不透明 `cursor` 继续读取；客户端提供 `_meta.progressToken`，主机支持时接收 `notifications/progress`；失败任务包含 `raw_error`、`code`、`failure_scope`、`safe_to_reroute` 与 `suggested_alternatives`；传入 `plan_id` 时还会返回 `plan_progress`（`waves`、`ready`、`blocked`、`unintegrated`、`unverified`、`stalled_jobs`）与现成的 `next_actions`，任务则携带 `stall_signal`、结构化契约结果、`judge_label_map`、各任务的实时 `activity`，其旁边是扁平的单任务 `last_output_ms_ago`，以及可选的顶层 `progress_summary`（预算紧张时最先被丢弃） |
 | `orch_logs` | 读取任务的有界输出：`part` 可为 `summary`、`stdout`、`stderr`、`diff`、`files` 或 `checkpoint`（任务中断后的部分输出、工具轨迹与变更文件） |
 | `orch_cancel` | 终止运行中的任务、整个进程组以及脱离的孙进程；传入 `plan_id` 时会取消该计划的所有活动任务并暂停其 `auto_advance` |
 | `orch_integrate` | Worktree Refinery：`action: "check"`（只读：是否就绪、冲突、目标脏路径）、`"stage"`（在一次性树中合成候选 → `integration_id`）、`"apply"`（将暂存结果以未提交改动落地，仅限干净的目标路径，绝不提交或 stash；需要 `integration_id`；`defaults.allow_integrate_apply = false` 时被拒绝）或 `"discard"`（丢弃不再落地的 worktree）；通过 `plan_id`、`job_ids` 或 `integration_id` 选择；`cleanup: true` 清理已集成的 worktree。错误：`INTEGRATION_CONFLICT`、`TARGET_DIRTY` |
@@ -487,7 +489,7 @@ agrmcp models discover --apply --all-new --revision <rev>   # 所有新模型，
 | `agrmcp settings [--no-open] [--port N]` | 在浏览器打开本地可视化设置界面 |
 | `agrmcp doctor [--json]` | 探测全部 17 个 harness（最多 4 并发），输出版本、登录态、契约、沙箱等级、从各 CLI 自身配置发现的并行/深度限制与配置健康度（感知驱动的 `config_diagnostics`、自定义包装器警告，以及未配置模型的离线 `discovery_hints` 计数）；还会输出 `MCP client registrations` 表（`--json` 中为 `mcp_clients[]`），并在出现不一致时告警，例如某 CLI 已安装技能但其 MCP 条目缺失、被禁用或已过期 |
 | `agrmcp models discover [--harness <id>] [--offline] [--all] [--json]` | 预览 CLI 报告的或保存在其自身配置中的模型（不写入任何内容）；添加 `--apply --select <key>[,<key>...]` 或 `--apply --all-new`（每次调用最多 50 个）以及 `--revision <rev>` 即可导入 |
-| `agrmcp wait --job <id> [--job <id> ...] [--until any\|all] [--timeout <sec>] [--settle-ms <ms>] [--state-dir <path>]` | 使用内核 `fs.watch` 事件等待，并每 5 秒安全检查一次；支持位置参数 ID 或逗号分隔的 `--job`；默认使用 `any`，超时为 1800 秒（上限 7200 秒），合并窗口为 1500 毫秒；退出码 `0` 表示已到终态（`any` 或 `all`），`2` 表示超时，`130` 表示被取消（SIGINT/SIGTERM） |
+| `agrmcp wait --job <id> [--job <id> ...] [--until any\|all\|quorum] [--timeout <sec>] [--settle-ms <ms>] [--state-dir <path>]` | 使用内核 `fs.watch` 事件等待，并每 5 秒安全检查一次；支持位置参数 ID 或逗号分隔的 `--job`；`quorum`（仅限 readonly 任务；`--min-completed`、`--straggler-grace-sec`、`--vendor`、`--host-vendor`）会继续等待仍在运行的任务，直到落后者宽限期结束，并在以最新读取确认法定数后以退出码 `0` 退出，且绝不取消落后者；默认使用 `any`，超时为 1800 秒（上限 7200 秒），合并窗口为 1500 毫秒；退出码 `0` 表示已到终态（`any`、`all` 或已确认的 `quorum`），`2` 表示超时，`130` 表示被取消（SIGINT/SIGTERM） |
 | `agrmcp config path\|show\|get\|set\|reset` | 在终端查看、修改或重置稀疏用户配置；点分路径可用引号包裹 ID（`models."<id>".tier`），或使用 `--section <defaults\|harnesses\|models\|presets\|aliases> --id <id> [--field <field>]`；`reset` 支持 `aliases`、`aliases.<id>`、`models.<id>.<field>` 与 `harnesses.<id>.<field>` |
 | `agrmcp skill print\|path\|install [--target <cli>\|all] [--dir <路径>]` | 打印或将 `skills/orchestrate/SKILL.md` 安装到受支持的 CLI 技能目录 |
 | `agrmcp runs [--plan <id>] [--active] [--plans] [--limit <N>] [--json]` | 列出近期运行（最新在前，默认 20 条）；加 `--plans` 则列出计划 DAG 摘要（批次、进度、未合入工作、成本） |
@@ -523,7 +525,7 @@ agrmcp models discover --apply --all-new --revision <rev>   # 所有新模型，
 | `ORCH_MCP_MAX_WAIT_MS` | 来自 `[defaults].mcp_max_wait_sec` | `orch_status` 的最大等待时长（毫秒）；`defaults.mcp_max_wait_sec` 默认为 `0`（自动），上限为 600 秒 |
 | `ORCH_ALLOWED_ROOTS` | *(不限)* | 允许的工作区目录白名单，以平台路径分隔符分隔（POSIX 为 `:`，Windows 为 `;`） |
 
-在 `[defaults]` 中，`run_retention_days` 设置保留期限（默认 7 天），`max_runs_total_mb` 设置总容量上限（默认 512 MiB）。将任一值设为 `0` 可关闭对应的清理规则。`runs/` 自动清理会保留正在运行的任务，以及 worktree 仍存在的所有运行记录。`stuck_detection`（默认 `warn`，可选 `terminate`、`off`）控制语义级循环检测，`allow_integrate_apply`（默认 `true`）决定 `orch_integrate` 的 `apply` 能否把已验证的补丁落到工作区；设为 `false` 则仅保留 check、stage 与 discard。
+在 `[defaults]` 中，`run_retention_days` 设置保留期限（默认 7 天），`max_runs_total_mb` 设置总容量上限（默认 512 MiB）。将任一值设为 `0` 可关闭对应的清理规则。`runs/` 自动清理会保留正在运行的任务，以及 worktree 仍存在的所有运行记录。`stuck_detection`（默认 `warn`，可选 `terminate`、`off`）控制语义级循环检测，`allow_integrate_apply`（默认 `true`）决定 `orch_integrate` 的 `apply` 能否把已验证的补丁落到工作区；设为 `false` 则仅保留 check、stage 与 discard。v0.4.0 新增 `max_review_rounds`（默认 `3`）、`max_extensions`（默认 `2`）、`dirty_worktree_snapshot`（默认 `false`）与 `worktree_seed`（默认 `[]`）。
 
 ## ⚠️ 限制
 
@@ -531,7 +533,7 @@ agrmcp models discover --apply --all-new --revision <rev>   # 所有新模型，
 - 🔒 **无沙箱写入与只读限制：** 仅 `codex` 与 `dsh` 提供 `os_sandbox` 写入；`claude` 使用 `tool_allowlist`；其余 CLI 写入为 `unsandboxed`（请配合 `isolation: "worktree"` 或 `allow_unsandboxed_write = false`）。`fx` 在获得经验证的只读配置前会拒绝 `readonly`。
 - 📏 **argv 提示词长度限制：** 仅支持通过 argv 传入提示词的 CLI（`antigravity`、`cursor`、`grok`、`kiro`、`fx`、`copilot`、`kimi`、`vibe`）强制执行 100 KiB 上限（`PROMPT_TOO_LARGE`），以避免触发 Linux `MAX_ARG_STRLEN`；超长提示词请选用 stdin/文件驱动（`claude`、`codex`、`dsh`、`pi`、`opencode`、`gemini`、`qwen`、`muse`、`droid`）。
 - 🔁 **故障转移的边界：** 冷却只在当前 MCP 服务器会话内有效；无法分类的失败以 `NON_ZERO_EXIT` / `PARSE_ERROR` 返回并附原样 `raw_error`，由智能体判断。若所有 harness 都失败，则适用 HARD STOP 规则：停止全部主要工作，保留未提交的改动与 worktree，并向用户通报每个被阻塞的 harness、原样错误与恢复选项。
-- <img src="assets/c-git.svg" height="20" align="absmiddle" alt="Git"> 隔离 worktree 从 `HEAD` 检出 —— 父工作区中尚未提交的改动不会复制到子 worktree。
+- <img src="assets/c-git.svg" height="20" align="absmiddle" alt="Git"> 隔离 worktree 默认从 `HEAD` 检出 —— 除非启用 `defaults.dirty_worktree_snapshot = true`，父工作区中尚未提交的改动不会复制到子 worktree。
 - <img src="assets/c-macos.svg" height="20" align="absmiddle" alt="macOS"> <img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"> 基于 `/proc` + `ORCH_JOB_CHAIN` 的脱离孙进程回收仅支持 Linux；macOS 依赖 POSIX 进程组，Windows 使用 `taskkill /T`（随后 `/T /F`，并回退到 `process.kill(pid)`）加退出后后代进程校验，而不是进程组。Claude `readonly`（`--restricted`）仅从用户级 `settings.json` 转发严格白名单内的认证/端点变量（绝不读取项目文件，也不转发代理/CA/自定义请求头变量），且 `--restricted` 绝不被放宽。
 
 ## ✅ 测试状态
@@ -549,7 +551,7 @@ npm run build && npm run typecheck && npm test
 | 🔒 **设置界面安全** | `Host` 防重绑定、一次性令牌换 cookie、`Origin`/CSRF/`Content-Type`/体积限制、409 冲突、动态 `supported_drivers`、重置备份、模型发现预览与导入（含 409 冲突和 410 过期的恢复） |
 | 📡 **MCP stdio 冒烟** | 真实启动 JSON-RPC `stdio` 服务器、`tools/list`、17 harness 目录在 24 KB 预算内完整分页、`orch_plan_preview`、`orch_run` → `orch_status` |
 
-离线套件包含 **80 个文件中的 4,156 项测试**，涵盖 Windows 进程树、沙箱、环境变量大小写与 T3 Code 配置档案。
+离线套件包含 **85 个文件中的 4,651 项测试**，涵盖 Windows 进程树、沙箱、环境变量大小写与 T3 Code 配置档案。
 
 ## 🗂️ 目录结构
 
@@ -566,7 +568,7 @@ npm run build && npm run typecheck && npm test
 | <img src="assets/c-mcp.svg" height="20" align="absmiddle" alt="MCP"> | `src/mcp/` 与 `src/cli/` | `stdio` MCP 服务器、7 个工具处理器与 统一的 `agrmcp` CLI、`agrmcp setup` / `agrmcp mcp` 安装器、`agrmcp models discover`、`agrmcp runs` / `stats` / `worktrees`、宽松入参校验 |
 | 🎛️ | `src/settings-ui/` | 加固本地 HTTP 服务器与零依赖 HTML/JS 可视化编辑器，含只读的 Runs & Plans 标签页 |
 | 🎨 | [`DESIGN.md`](DESIGN.md) | 设置界面的视觉设计规范、布局与交互约定 |
-| 🧪 | `tests/` | 80 个文件 4,156 项离线测试（单元测试、DAG/模板/契约/Refinery/死循环检测、`agrmcp wait`/`runs`/`stats`/`worktrees`、TOML 示例、多驱动适配、模型发现、UI 安全与运行面板、MCP 冒烟） |
+| 🧪 | `tests/` | 85 个文件 4,651 项离线测试（单元测试、DAG/模板/契约/Refinery/死循环检测、`agrmcp wait`/`runs`/`stats`/`worktrees`、TOML 示例、多驱动适配、模型发现、UI 安全与运行面板、MCP 冒烟） |
 | 🎨 | `assets/` | README 用的 SVG |
 | 🤖 | `AGENTS.md` | 面向 AI 编程智能体的简明说明：任务分支、硬性约束与快速操作手册 |
 | 🤖 | `CLAUDE.md` | 引导 Claude Code 读取 `AGENTS.md` |

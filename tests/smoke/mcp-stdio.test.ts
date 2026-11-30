@@ -1441,11 +1441,14 @@ else { console.log(${JSON.stringify(raw)}); process.exitCode = 1; }
     const { markdown_table: _table, ...noTable } = full;
     const { warnings: _warnings, ...noWarnings } = noTable;
     const bareItems = full.items.map(({ alternatives: _alternatives, ...item }: Record<string, unknown>) => item);
+    const { wave_floor_p50: _waveFloors, ...noLatency } = noWarnings;
+    expect(full.wave_floor_p50).toBeDefined();
     const steps = [
       { name: "full", payload: full },
       { name: "no markdown_table", payload: noTable },
       { name: "no warnings", payload: noWarnings },
       { name: "no alternatives", payload: { ...noWarnings, items: bareItems } },
+      { name: "no wave_floor_p50", payload: { ...noLatency, items: bareItems } },
     ];
     expect(steps.map((step) => bytes(step.payload))).toEqual([...steps.map((step) => bytes(step.payload))].sort((a, b) => b - a));
     expect(new Set(steps.map((step) => bytes(step.payload))).size).toBe(steps.length);
@@ -1460,6 +1463,7 @@ else { console.log(${JSON.stringify(raw)}); process.exitCode = 1; }
       expect(Object.hasOwn(data, "markdown_table"), step.name).toBe(index === 0);
       expect(Object.hasOwn(data, "warnings"), step.name).toBe(index <= 1);
       expect(data.items.some((item: Record<string, unknown>) => Object.hasOwn(item, "alternatives")), step.name).toBe(index <= 2);
+      expect(Object.hasOwn(data, "wave_floor_p50"), step.name).toBe(index < steps.length - 1);
       expect(data.items, step.name).toHaveLength(subtasks.length);
       // A degraded plan is still saved, so its plan_id can be launched.
       const launched = await call<JobRecord>("orch_run", { plan_id: data.plan_id, subtask_id: "t0", cwd: directory, prompt: "complete" });
@@ -1471,7 +1475,7 @@ else { console.log(${JSON.stringify(raw)}); process.exitCode = 1; }
     expect(savedPlans.size).toBe(steps.length);
 
     // Below the smallest step the generic error is returned and the plan is not saved.
-    const tooSmall = await preview(bytes(steps[3].payload) - 1);
+    const tooSmall = await preview(bytes(steps.at(-1)!.payload) - 1);
     expect(tooSmall).toMatchObject({ isError: true, data: { error: { code: "INTERNAL_ERROR", message: expect.stringContaining("max_mcp_output_bytes") } } });
     // An oversized reply must not leave behind a plan_id the host never received.
     expect(tooSmall.saved).toEqual([]);

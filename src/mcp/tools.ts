@@ -15,12 +15,13 @@ import type { HarnessConfig } from "../config/schema.js";
 import { resolveModelAlias, type ConfigManager, type ConfigSnapshot, type ResolvedModel } from "../config/resolver.js";
 import { createSecretRedactor, logger, redactSecrets } from "../logging.js";
 import {
-  ARTIFACT_INPUT_PARTS, buildPlanPreview, delegationAvailability, MAX_CANDIDATES, MAX_SHARDS, PlanPreviewError,
+  ARTIFACT_INPUT_PARTS, buildPlanPreview, COMPLEXITY_LEVELS, delegationAvailability, MAX_CANDIDATES, MAX_SHARDS, PlanPreviewError,
   suggestRuntimeAlternatives, TOURNAMENT_DIVERSITIES, type DelegationAvailability,
   type PlanLiveConcurrency, type PlanPreviewResult, type PlanSubtaskInput,
 } from "../planner/preview.js";
 import {
-  DELIVERABLE_ROUTING_KEYS, MAX_DELIVERABLES, MIN_DELIVERABLES, WORKFLOW_KINDS, WORKFLOW_LAYOUTS, type WorkflowDeliverable, type WorkflowSpec,
+  DELIVERABLE_ROUTING_KEYS, MAX_DELIVERABLES, MIN_DELIVERABLES, REVIEW_MODES, WORKFLOW_KINDS, WORKFLOW_LAYOUTS, WORKFLOW_TIERS,
+  type WorkflowDeliverable, type WorkflowSpec,
 } from "../planner/workflows.js";
 import { ROLES, UNKNOWN_VENDOR, getRoleDefinition, inferVendorFamily, keywordsForRole, resolveRoleId } from "../roles/registry.js";
 import { resolveHarnessConcurrency } from "../runtime/concurrency.js";
@@ -183,7 +184,7 @@ const MODES = ["readonly", "write"] as const;
 const ISOLATIONS = ["shared", "worktree"] as const;
 const MODE_ALIASES = { read_only: "readonly", read_write: "write" } as const;
 const ISOLATION_ALIASES = { git_worktree: "worktree" } as const;
-const UNTIL_VALUES = ["any_change", "any_terminal", "all_terminal"] as const;
+const UNTIL_VALUES = ["any_change", "any_terminal", "all_terminal", "quorum"] as const;
 const UNTIL_ALIASES = {
   any: "any_terminal", terminal: "any_terminal", all: "all_terminal", change: "any_change", changes: "any_change",
 } as const;
@@ -261,6 +262,8 @@ function toRequires(raw: z.infer<typeof REQUIRES_FIELD>): SubtaskRequirements | 
   return Object.keys(requires).length > 0 ? requires : undefined;
 }
 
+const NATIVE_SUBAGENT_OVERRIDES = ["off", "cli_limit"] as const;
+
 const SUBTASK_SHAPE = {
   id: optStr({ blank: "keep" }).describe("Unique subtask ID."),
   title: optStr().describe("Subtask title in English for model-to-model orchestration. Defaults to id."),
@@ -278,6 +281,10 @@ const SUBTASK_SHAPE = {
   cwd_from: optStr(),
   prompt: optStr().describe("Stored English prompt for single runs, batch launch, or auto-advance."),
   requires: REQUIRES_FIELD,
+  complexity: looseEnum(COMPLEXITY_LEVELS)
+    .describe('How hard the subtask is (default "standard"). "fast"/"deep" pick the preset\'s lighter/heavier route; review, security and judge roles ignore it.'),
+  native_subagents: looseEnum(NATIVE_SUBAGENT_OVERRIDES)
+    .describe('Per-subtask override of defaults.native_subagents. It can only tighten: "off" keeps the CLI from spawning native subagents for this subtask; "cli_limit" keeps the configured policy.'),
   ...TOURNAMENT_SHAPE,
 };
 
@@ -316,6 +323,8 @@ const WORKFLOW_SHAPE = {
   coherence: optBool().describe("With deliverables: cross-vendor coherence review of all deliverables after the pipeline(s) (default true for per_deliverable, false for unified)."),
   visual_review: optBool().describe("two_stage_review / spec_driven: add a readonly ui_review stage (default on for ui, ui_design, frontend authors)."),
   explorer_roles: optStrList().describe("ultraplan: 2..3 readonly explorer roles replacing research/architecture/codebase_qa."),
+  review_mode: looseEnum(REVIEW_MODES).describe('two_stage_review / spec_driven: "sequential" (default), "parallel" (spec and code review on the same artifact at once) or "unified" (one combined reviewer, fast tier only).'),
+  tier: looseEnum(WORKFLOW_TIERS).describe("two_stage_review / spec_driven: review ceremony (fast | standard | high_stakes). The server refuses a tier below the floor it computes from scope, subject and author role."),
 };
 const WORKFLOW_KEYS = Object.keys(WORKFLOW_SHAPE);
 const WORKFLOW_KEY_HINTS = REQUIRES_KEY_HINTS;
@@ -386,7 +395,14 @@ const STATUS_SHAPE = {
   plan_id: optStr(),
   since_version: optInt({ min: 0 }),
   wait_ms: optInt({ min: 0 }).describe(`Hold up to this many ms (values above ${MAX_WAIT_MS} are lowered to ${MAX_WAIT_MS}).`),
-  until: looseEnum(UNTIL_VALUES, UNTIL_ALIASES, "any_change"),
+  until: looseEnum(UNTIL_VALUES, UNTIL_ALIASES, "any_change")
+    .describe('"quorum" (readonly jobs only; write jobs are refused): wake once min_completed jobs completed AND they cover the required ' +
+      "independent vendor families (or two distinct known ones), then give still-running jobs straggler_grace_sec to finish. " +
+      "Stragglers are flagged straggler:true and are never cancelled; failures alone never satisfy a quorum."),
+  min_completed: optInt({ min: 1 }).describe("until=quorum: completed jobs needed (default 2)."),
+  straggler_grace_sec: optInt({ min: 0 }).describe("until=quorum: seconds to keep holding after the quorum is met (default 180)."),
+  required_vendors: optStrList().describe("until=quorum: vendor families the completed jobs must cover (the host's own family is ignored)."),
+  host_vendor: optStr().describe("until=quorum: vendor family of the host agent; it never counts as independent coverage."),
   cursor: optStr({ blank: "keep" }).describe("Opaque cursor returned by the previous orch_status call."),
 };
 
@@ -749,7 +765,7 @@ function checkpointDetails(error: StructuredError) {
 function errorSummary(error?: StructuredError): StructuredError | undefined {
   if (!error) return undefined;
   const { code, message, retryable, failure_scope, safe_to_reroute, suggested_alternatives, delegation_state, retry_same_model,
-    suggested_timeout_sec, has_partial_progress, timeout_kind } = error;
+    suggested_timeout_sec, has_partial_progress, timeout_kind, remediation } = error;
   const raw = error.raw_error && redactSecrets(error.raw_error);
   const stderr = error.stderr_tail && redactSecrets(error.stderr_tail);
   return {
@@ -758,10 +774,11 @@ function errorSummary(error?: StructuredError): StructuredError | undefined {
     stderr_tail: stderr?.trim() && stderr !== raw ? truncateUtf8(stderr, 1000).text : undefined,
     suggested_alternatives, delegation_state, retry_same_model, suggested_timeout_sec,
     ...(timeout_kind === undefined ? {} : { timeout_kind }),
+    ...(remediation === undefined ? {} : { remediation }),
     ...(has_partial_progress === undefined ? {} : { has_partial_progress }),
     ...resumeHint(error),
     details: (error.code === "TIMEOUT" || error.code === "DEPENDENCY_PENDING" || error.code === "TARGET_DIRTY" || error.code === "INTEGRATION_CONFLICT" ||
-      error.code === "CAPABILITY_MISMATCH")
+      error.code === "CAPABILITY_MISMATCH" || error.code === "CONTENT_REFUSAL" || error.code === "REVIEW_EXHAUSTED")
       ? error.details
       : invalidInputDetails(error, MAX_INVALID_INPUT_EXAMPLE_CHARS)?.details ?? checkpointDetails(error),
   };
@@ -771,11 +788,12 @@ function errorSummary(error?: StructuredError): StructuredError | undefined {
 function errorCore(error?: StructuredError): StructuredError | undefined {
   if (!error) return undefined;
   const { code, retryable, failure_scope, safe_to_reroute, delegation_state, retry_same_model, suggested_timeout_sec,
-    has_partial_progress, timeout_kind } = error;
+    has_partial_progress, timeout_kind, remediation } = error;
   return {
     code, message: truncateUtf8(redactSecrets(error.message), 200).text, retryable, failure_scope, safe_to_reroute,
     delegation_state, retry_same_model, suggested_timeout_sec,
     ...(timeout_kind === undefined ? {} : { timeout_kind }),
+    ...(remediation === undefined ? {} : { remediation }),
     ...(has_partial_progress === undefined ? {} : { has_partial_progress }),
     ...resumeHint(error),
     details: invalidInputDetails(error, TIGHT_INVALID_INPUT_EXAMPLE_CHARS)?.details ?? checkpointDetails(error),
@@ -872,11 +890,30 @@ function statusResult(result: JobRecord["result"], summaryBytes: number, structu
   };
 }
 
+/** Most exhausted artifact IDs a compacted progress keeps; the rest are counted. */
+const MAX_COMPACT_EXHAUSTED = 8;
+
+/** The exhaustion signal that survives every compaction: an out-of-rounds artifact is an escalation, never dropped for bytes. */
+function exhaustionSignal(progress: PlanProgressSummary, keep = MAX_COMPACT_EXHAUSTED) {
+  const exhausted = progress.review_exhausted ?? [];
+  if (exhausted.length === 0) return {};
+  return {
+    ...(keep > 0 ? { review_exhausted: exhausted.slice(0, keep) } : {}),
+    ...(exhausted.length > keep ? { review_exhausted_count: exhausted.length } : {}),
+  };
+}
+
 function compactPlanProgress(progress: PlanProgressSummary, actionCount: number, includeStaleReviews = true) {
   const { plan_id, total_nodes, completed_nodes, running_nodes, queued_nodes, failed_nodes, pending_nodes, next_actions, stale_reviews } = progress;
   return { plan_id, total_nodes, completed_nodes, running_nodes, queued_nodes, failed_nodes, pending_nodes,
     ...(includeStaleReviews ? { stale_reviews } : { stale_review_count: stale_reviews?.length }),
+    ...exhaustionSignal(progress),
     next_actions: next_actions.slice(0, actionCount), truncated: true };
+}
+
+/** The last-resort progress: only the plan ID and its exhaustion signal, for a page too small for any counts. */
+function minimalPlanProgress(progress: PlanProgressSummary, keep = MAX_COMPACT_EXHAUSTED, withPlanId = true) {
+  return { ...(withPlanId ? { plan_id: progress.plan_id } : {}), ...exhaustionSignal(progress, keep), truncated: true };
 }
 
 function compactIntegration(result: IntegrateResponse) {
@@ -935,9 +972,11 @@ function liveActivitySummary(job: JobRecord, activity: Record<string, JobActivit
   if (isTerminalJob(job)) return undefined;
   const act = activity[job.job_id];
   if (!act) return undefined;
-  const { phase, turns, tool_calls, last_tool, last_output_ms_ago } = act;
+  const { phase, turns, tool_calls, last_tool, last_output_ms_ago, straggler, budget_pressure } = act;
   const summary = {
     ...(phase === undefined ? {} : { phase }),
+    ...(straggler ? { straggler: true } : {}),
+    ...(budget_pressure === undefined ? {} : { budget_pressure }),
     ...(turns === undefined ? {} : { turns }),
     ...(tool_calls === undefined ? {} : { tool_calls }),
     ...(last_tool === undefined ? {} : { last_tool }),
@@ -1308,6 +1347,14 @@ function withAlternatives(error: StructuredError, selection: FailedSelection, co
     const { suggested_alternatives: _dropped, ...withoutAlternatives } = error;
     return { ...withoutAlternatives, failure_scope: scope, delegation_state };
   }
+  // Option B: the runner already decided (reroute once to an independent vendor, or stop). A refusal that carries no decision
+  // (an old record) stops: this layer never invents a same-vendor or unvetted alternative, and a refusal never cools a provider.
+  if (error.code === "CONTENT_REFUSAL") {
+    return {
+      ...error, failure_scope: "job", delegation_state, retryable: false, retry_same_model: false,
+      remediation: error.remediation ?? "stop", suggested_alternatives: error.remediation === undefined ? [] : error.suggested_alternatives ?? [],
+    };
+  }
   const plan = selection.plan_id ? runner.getPlan(selection.plan_id) : undefined;
   const item = plan?.items.find((entry) => entry.id === selection.subtask_id) ??
     (plan?.items.length === 1 && !selection.subtask_id ? plan.items[0] : undefined);
@@ -1482,6 +1529,8 @@ function toWorkflow(workflow: z.infer<z.ZodObject<typeof WORKFLOW_SHAPE>> | unde
     ...(coherence === undefined ? {} : { coherence }),
     ...(visual_review === undefined ? {} : { visual_review }),
     ...(explorer_roles === undefined ? {} : { explorer_roles }),
+    ...(workflow.review_mode === undefined ? {} : { review_mode: workflow.review_mode }),
+    ...(workflow.tier === undefined ? {} : { tier: workflow.tier }),
     ...tournamentOptions(workflow, "workflow"),
   };
 }
@@ -1517,6 +1566,7 @@ function toPlanSubtasks(subtasks: Array<z.infer<typeof SUBTASK_INPUT>> = [], wor
     return {
       id: id!, title: title?.trim() ? title : id!, task_type: task_type!,
       mode, isolation, shards, depends_on, scope, acceptance, output, inputs, cwd_from, prompt,
+      ...(subtask.complexity === undefined ? {} : { complexity: subtask.complexity }),
       ...(requires ? { requires } : {}),
       ...tournamentOptions(subtask, `subtasks[${index}]`),
       ...(Object.values(overrideFields).some((value) => value !== undefined) ? { override: overrideFields } : {}),
@@ -1942,7 +1992,19 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         excludeHarnesses: args.exclude_harnesses, excludeModels: args.exclude_models, runtimeDegradations,
         host_vendor: args.host_vendor, intent: args.intent, concurrencyByHarness,
         ...(liveConcurrency ? { liveConcurrency } : {}) });
+      // `native_subagents` is a runtime control the planner does not know: it is attached to the saved items by subtask ID
+      // (a sharded subtask's `<id>#n` shards inherit it) and read back by the runner when each job is admitted.
+      const nativeOverrides = new Map((args.subtasks ?? []).flatMap((subtask) =>
+        subtask.id !== undefined && subtask.native_subagents !== undefined ? [[subtask.id, subtask.native_subagents] as const] : []));
+      // A Best-of-N tournament expands one requested subtask into candidates and judges that carry its ID as `tournament_group`:
+      // they inherit the requested subtask's override too, so a bare continuation of a saved candidate keeps it.
+      const withNativeSubagents = <T extends { id: string; tournament_group?: string }>(item: T): T & { native_subagents?: (typeof NATIVE_SUBAGENT_OVERRIDES)[number] } => {
+        const override = nativeOverrides.get(item.id) ?? nativeOverrides.get(item.id.replace(/#\d+$/, "")) ??
+          (item.tournament_group === undefined ? undefined : nativeOverrides.get(item.tournament_group));
+        return override === undefined ? item : { ...item, native_subagents: override };
+      };
       const plan = { ...preview, locale, cwd: cwd?.realCwd ?? null, git_dirty: cwd?.isDirty ?? null,
+        ...(nativeOverrides.size > 0 ? { items: preview.items.map(withNativeSubagents) } : {}),
         ...(contextId === undefined ? {} : { context_id: contextId }),
         expires_at: new Date(Date.parse(preview.created_at) + PLAN_TTL_MS).toISOString() };
       // Effective readiness: use the planner's model-adjusted health (e.g. Pi provider overrides), plus exclusions and active cooldowns.
@@ -1957,13 +2019,17 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       };
       const items = plan.items.map((item) => {
         const { id, title, task_type: role, mode, isolation, harness, harness_installed, model, effort, tier,
-          cost_tier, selection_source, warnings, alternatives, wave, depends_on, scope, acceptance, output, inputs,
+          cost_tier, selection_source, warnings, alternatives, wave, depends_on, scope, acceptance, output, inputs, evidence_only_inputs,
           cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation,
-          execution_envelope, requires, launchable, blocked_reason, missing_capabilities } = item;
+          execution_envelope, requires, launchable, blocked_reason, missing_capabilities, suggested_slicing } = item;
+        const { native_subagents } = item as { native_subagents?: string };
         return { id, title, role, wave, depends_on, scope, acceptance, output, inputs, cwd_from, prompt,
+          ...(evidence_only_inputs === undefined ? {} : { evidence_only_inputs }),
           tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation,
           mode, isolation, harness, harness_installed, harness_ready: rowReady(item),
           model, effort, tier, cost_tier, selection_source, execution_envelope, requires, launchable, blocked_reason, missing_capabilities,
+          ...(suggested_slicing === undefined ? {} : { suggested_slicing }),
+          ...(native_subagents === undefined ? {} : { native_subagents }),
           reason: item.pros, warnings, ...(warnings.length ? { alternatives } : {}) };
       });
       const peerWarnings = plan.warnings.filter((warning) => PEER_WARNING.test(warning));
@@ -2013,13 +2079,17 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       const { warnings: _warnings, ...rest } = withoutTable;
       const withoutWarnings = peerWarnings.length > 0 ? { ...rest, warnings: peerWarnings } : rest;
       const bareItems = items.map(({ alternatives: _alternatives, ...item }) => item);
-      const shortItems = bareItems.map(({ prompt, ...item }) => ({ ...item, ...(prompt === undefined ? {} : { prompt_stored: true }) }));
+      const shortItems = bareItems.map(({ prompt, suggested_slicing: _slicing, ...item }) => ({ ...item, ...(prompt === undefined ? {} : { prompt_stored: true }) }));
+      // The built-in latency estimate (`wave_floor_p50`) is advisory: the last compact step sheds it so it can never be what makes a
+      // launchable preview not fit (full responses keep it).
+      const { wave_floor_p50: _waveFloors, ...withoutLatency } = withoutWarnings;
       const result = budget.firstFitting([
         { ...plan, ...ignored, items },
         { ...withoutTable, ...ignored, items },
         { ...withoutWarnings, ...ignored, items },
         { ...withoutWarnings, ...ignored, items: bareItems },
         { ...withoutWarnings, ...ignored, items: shortItems },
+        { ...withoutLatency, ...ignored, items: shortItems },
       ]);
       if (!result.isError) {
         if (runner.savePlanDurable) await runner.savePlanDurable(plan);
@@ -2196,6 +2266,19 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     if (jobIds?.length && unknownJobIds.length === jobIds.length) throw unknownJobIdsError(unknownJobIds);
     const planId = args.plan_id;
     const requestedWaitMs = args.wait_ms === undefined ? undefined : Math.min(args.wait_ms, MAX_WAIT_MS);
+    // `until: "quorum"` knobs, forwarded to every wait of this call (and echoed in `next.args` so a continuation keeps them).
+    const quorumArgs = args.until !== "quorum" ? {} : {
+      ...(args.min_completed === undefined ? {} : { min_completed: args.min_completed }),
+      ...(args.straggler_grace_sec === undefined ? {} : { straggler_grace_sec: args.straggler_grace_sec }),
+      ...(args.required_vendors === undefined ? {} : { required_vendors: args.required_vendors }),
+      ...(args.host_vendor === undefined ? {} : { host_vendor: args.host_vendor }),
+    };
+    const quorumOptions = {
+      ...(quorumArgs.min_completed === undefined ? {} : { minCompleted: quorumArgs.min_completed }),
+      ...(quorumArgs.straggler_grace_sec === undefined ? {} : { stragglerGraceSec: quorumArgs.straggler_grace_sec }),
+      ...(quorumArgs.required_vendors === undefined ? {} : { requiredVendors: quorumArgs.required_vendors }),
+      ...(quorumArgs.host_vendor === undefined ? {} : { hostVendor: quorumArgs.host_vendor }),
+    };
     const notice = {
       ...ignored,
       ...(unknownJobIds.length > 0 ? { unknown_job_ids: boundedIds(unknownJobIds) } : {}),
@@ -2212,7 +2295,8 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       return jobs.filter((job) => (!ids || ids.has(job.job_id)) && (planId === undefined || job.plan_id === planId));
     }
     async function summarize(
-      jobs: JobRecord[], metadata: object | ((omitted: JobRecord[]) => object), render: (job: JobRecord) => object = (job) => jobSummary(job, queueInfo.get(job.job_id)),
+      jobs: JobRecord[], metadata: object | ((omitted: JobRecord[], shedOptional?: boolean) => object),
+      render: (job: JobRecord) => object = (job) => jobSummary(job, queueInfo.get(job.job_id)),
       liveActivity?: Record<string, JobActivity>,
     ): Promise<CallToolResult> {
       const scope: DelegationScope = planId !== undefined ? { kind: "plan", planId }
@@ -2221,11 +2305,13 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         enrichJobs(jobs, config, scope),
         planId === undefined ? undefined : runner.getPlanProgress?.(planId),
       ]);
-      const describeMetadata = (omitted: JobRecord[]) => typeof metadata === "function" ? metadata(omitted) : metadata;
+      // Last resort of a tiny budget: optional metadata (verbose quorum details, notes) is shed so the exhaustion signal still fits.
+      let shedOptional = false;
+      const describeMetadata = (omitted: JobRecord[]) => typeof metadata === "function" ? metadata(omitted, shedOptional) : metadata;
       // A huge `blocked_by_harness` must never push the hard-stop signal out of the response.
       const fullDelegation = delegation && budget.fits(json({ ...describeMetadata(jobs), delegation, jobs: [] }))
         ? delegation : delegation && { ...delegation, blocked_by_harness: undefined };
-      let planProgress: PlanProgressSummary | ReturnType<typeof compactPlanProgress> | undefined;
+      let planProgress: PlanProgressSummary | ReturnType<typeof compactPlanProgress> | ReturnType<typeof minimalPlanProgress> | undefined;
       const payload = (items: object[]) => ({
         ...notice,
         ...describeMetadata(jobs.slice(items.length)),
@@ -2305,14 +2391,33 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       };
       if (progress) {
         // Let job paging drive the cursor. Even a huge plan must leave room for the first visible job.
-        const progressOptions = [progress, compactPlanProgress(progress, 1), compactPlanProgress(progress, 0)];
+        const progressOptions: Array<NonNullable<typeof planProgress>> = [progress, compactPlanProgress(progress, 1), compactPlanProgress(progress, 0)];
         if (progress.stale_reviews?.length) progressOptions.push(compactPlanProgress(progress, 0, false));
+        // Even 12 long artifact IDs under a tiny budget keep the signal: a shorter list, then the bare count, never nothing.
+        if (progress.review_exhausted?.length) {
+          progressOptions.push(minimalPlanProgress(progress), minimalPlanProgress(progress, 2), minimalPlanProgress(progress, 0),
+            minimalPlanProgress(progress, 0, false));
+        }
         for (const getItems of itemFormats) {
           const items = getItems();
           for (const candidate of progressOptions) {
             planProgress = candidate;
             if (fitsStatusPage(items)) return deliver(items);
           }
+        }
+        // Nothing fit with the full metadata: an out-of-rounds artifact is an escalation, so the optional quorum metadata goes first.
+        if (progress.review_exhausted?.length) {
+          shedOptional = true;
+          const exhaustionOptions = [minimalPlanProgress(progress), minimalPlanProgress(progress, 2), minimalPlanProgress(progress, 0),
+            minimalPlanProgress(progress, 0, false)];
+          for (const getItems of itemFormats) {
+            const items = getItems();
+            for (const candidate of exhaustionOptions) {
+              planProgress = candidate;
+              if (fitsStatusPage(items)) return deliver(items);
+            }
+          }
+          shedOptional = false;
         }
       }
       planProgress = undefined;
@@ -2366,24 +2471,38 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         if (hasCursor && !changed.has(job.job_id)) return runningStub(job, result.activity, queueInfo.get(job.job_id));
         return liveRender(result.activity)(job);
       };
-      return summarize(ordered, (omitted) => {
+      return summarize(ordered, (omitted, shedOptional = false) => {
         const cursor = safeCursor(result, omitted);
         const unseenCount = unseenSeqs(result, omitted)?.length ?? omitted.length;
         return {
           ...(cursor ? { cursor } : {}),
           wake_reason: result.wakeReason,
           held_ms: result.heldMs,
+          ...(result.quorum && shedOptional ? {
+            quorum: {
+              satisfied: result.quorum.satisfied, completed_count: result.quorum.completed_count, min_completed: result.quorum.min_completed,
+              straggler_count: result.quorum.stragglers.length,
+            },
+          } : {}),
+          ...(result.quorum && !shedOptional ? { quorum: result.quorum, ...(result.quorum.stragglers.length > 0 ? {
+            quorum_note: "Quorum reached. Stragglers keep running (flagged straggler:true) and are NOT cancelled: keep waiting for them " +
+              "with until=all_terminal, or read their results with orch_status / orch_logs once they finish.",
+          } : {}) } : {}),
           pending_count: pending,
           // Jobs the byte budget cut off stay reachable: the cursor is held below them, so `next` pages through every one.
           // Omitted jobs at or before the caller's own cursor were already shown to it and must not keep the loop alive.
           ...(unseenCount > 0 ? { unseen_count: unseenCount } : {}),
-          ...(pending > 0 || unseenCount > 0 ? {
+          // After a met quorum whose straggler grace ended a `next` quorum wait would return at once, so the caller decides about the
+          // stragglers itself. A deadline wake while a straggler is still pending means the grace is still running (even with the vendor
+          // coverage already met): the caller keeps waiting.
+          ...(unseenCount > 0 || (pending > 0 && (!result.quorum?.satisfied || result.wakeReason === "deadline")) ? {
             next: {
               tool: "orch_status",
               args: {
                 ...(planId === undefined ? {} : { plan_id: planId }),
                 ...(jobIds === undefined ? {} : { job_ids: jobIds }),
                 until: args.until,
+                ...quorumArgs,
                 ...(cursor ? { cursor } : {}),
                 // Keep the caller's wait budget; each continuation applies the current session cap.
                 ...(requestedWaitMs ? { wait_ms: requestedWaitMs } : {}),
@@ -2417,7 +2536,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         let result: WaitForStatusResult | undefined;
         try {
           result = await waitDetailed({
-            jobIds, planId, sinceVersion: args.since_version, waitMs, until: args.until, cursor: args.cursor, settleMs,
+            jobIds, planId, sinceVersion: args.since_version, waitMs, until: args.until, cursor: args.cursor, settleMs, ...quorumOptions,
             // Only emit a state-change progress frame while jobs remain active; a terminal "N/N done" frame written in
             // the same stdout chunk as the tool reply races the SDK's microtask notification handler after response cleanup.
             onStateChange: heartbeat && (() => {
@@ -2457,7 +2576,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     }
     if (holdsUntilTerminal) {
       const result = await waitDetailed({
-        jobIds, planId, sinceVersion: args.since_version, waitMs: 0, until: args.until, cursor: args.cursor, settleMs,
+        jobIds, planId, sinceVersion: args.since_version, waitMs: 0, until: args.until, cursor: args.cursor, settleMs, ...quorumOptions,
       });
       return summarizeWait(result);
     }
@@ -2465,7 +2584,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     const jobs = snapshot(allJobs);
     // An instant any_change snapshot still hands back a cursor so the caller can continue from it.
     const cursorResult = args.cursor === undefined ? undefined : await waitDetailed({
-      jobIds, planId, sinceVersion: args.since_version, waitMs: 0, until: args.until, cursor: args.cursor, settleMs,
+      jobIds, planId, sinceVersion: args.since_version, waitMs: 0, until: args.until, cursor: args.cursor, settleMs, ...quorumOptions,
     });
     const instantActivity = readActivity(jobs);
     return summarize(jobs, (omitted) => {

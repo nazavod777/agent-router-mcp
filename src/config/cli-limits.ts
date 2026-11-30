@@ -70,6 +70,8 @@ export interface CliLimits {
   fallback_used: boolean;
   /** Dotted config keys that held a valid value; invocation clamping only emits keys the user already has. */
   discovered_keys: string[];
+  /** Dotted config keys found that the CLI has deprecated (Codex `features.multi_agent`); absent when there are none. */
+  deprecated_keys?: string[];
   config_files: string[];
   warnings: string[];
 }
@@ -79,6 +81,8 @@ interface Candidate { path: string; format: ConfigFormat }
 interface KeySpec { path: readonly string[]; allowString?: boolean }
 interface Findings {
   maxConcurrent?: number; maxDepth?: number; enabled?: boolean; keys: Set<string>; toolSubagentEnabled?: boolean;
+  /** Deprecated dotted keys the user's config still holds. */
+  deprecatedKeys?: Set<string>;
   /** Last value per DSH plugin id; a later patch entry for the same id replaces an earlier one. */
   pluginDepths: Record<string, number>;
 }
@@ -431,14 +435,27 @@ function extractCodex(root: unknown, profile: string | undefined, findings: Find
     findings.enabled = multiAgent;
     findings.keys.add("features.multi_agent");
   }
+  if (multiAgent !== undefined) (findings.deprecatedKeys ??= new Set()).add("features.multi_agent");
+  // `[agents].enabled` replaces the deprecated `[features].multi_agent`, so it wins when both are present.
   const v2 = valueAt(config, ["features", "multi_agent_v2"]);
   const v2Active = v2 === true || (isPlainObject(v2) && v2.enabled !== false);
+  const v2ExplicitlyOn = v2 === true || (isPlainObject(v2) && v2.enabled === true);
+  const agentsEnabled = valueAt(config, ["agents", "enabled"]);
+  if (typeof agentsEnabled === "boolean") {
+    // An explicitly enabled multi_agent_v2 is a separate subagent system that `[agents].enabled = false` does not switch off,
+    // so it keeps precedence: the harness is not reported as disabled and its depth is not clamped to 0.
+    findings.enabled = agentsEnabled || v2ExplicitlyOn;
+    findings.keys.add("agents.enabled");
+  }
   if (isPlainObject(v2) && typeof v2.enabled === "boolean") findings.keys.add("features.multi_agent_v2.enabled");
   const v2Threads = boundedInt(valueAt(v2, ["max_concurrent_threads_per_session"]),
     "features.multi_agent_v2.max_concurrent_threads_per_session", warnings);
   const newThreads = boundedInt(valueAt(config, ["agents", "max_concurrent_threads_per_session"]),
     "agents.max_concurrent_threads_per_session", warnings);
-  const legacyThreads = newThreads === undefined ? boundedInt(valueAt(config, ["agents", "max_threads"]), "agents.max_threads", warnings) : undefined;
+  // With `[agents].enabled = false` next to an enabled v2, the legacy `agents.max_threads` sizes only the switched-off v1 pool.
+  const legacyPoolOff = agentsEnabled === false && v2ExplicitlyOn;
+  const legacyThreads = newThreads === undefined && !legacyPoolOff
+    ? boundedInt(valueAt(config, ["agents", "max_threads"]), "agents.max_threads", warnings) : undefined;
   const agentsThreads = newThreads ?? legacyThreads;
 
   if (v2Active && v2Threads !== undefined) {
@@ -571,6 +588,7 @@ function buildLimits(driver: DriverKind, findings: Findings, files: string[], wa
     source: fromConfig ? "cli_config" : "fallback",
     fallback_used: !fromConfig,
     discovered_keys: [...findings.keys].sort(),
+    ...(findings.deprecatedKeys?.size ? { deprecated_keys: [...findings.deprecatedKeys].sort() } : {}),
     config_files: files,
     warnings: warnings.length > MAX_WARNINGS
       ? [...warnings.slice(0, MAX_WARNINGS), `${warnings.length - MAX_WARNINGS} more warnings omitted.`] : warnings,

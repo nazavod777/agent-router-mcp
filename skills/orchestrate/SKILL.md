@@ -62,6 +62,7 @@ communicate with the user in the user's conversation language.
   2. Announce the advisors visibly (§4a), then launch every advisor with `orch_run({ plan_id,
      subtask_id, prompt, cwd, async: true, client_request_id })`.
   3. Post the visible pre-wait update (§4a), then wait using §5 (background `agrmcp wait --job ... --until all` or `orch_status({ plan_id, until: "any_terminal", wait_ms: 600000 })` following `next` until all finish).
+     A 3-advisor wave may proceed on soft quorum (§5 "Advisor quorum"), but never cancel the straggler.
   4. Synthesize (below) before writing any code.
 - **Synthesize**: compare the advisors and your own view against actual code evidence, never
   by model prestige. Record the chosen option, the decisive fact, and the open risk in the
@@ -162,6 +163,8 @@ Independent, one-shot subtasks need none of it.
   - `cwd_from: "<write_subtask_id>"`: run a `readonly` node inside the finished worktree of an
     upstream write node, so a reviewer inspects the real tree.
   - `prompt`: a stored English prompt, needed for batch launch, auto-advance, and `next_actions`.
+  - `complexity`: `fast` | `standard` | `deep`, a routing hint for the effort tier. The `review`,
+    `spec_review`, `security`, and `judge` roles are strictly exempt from down-tiering.
 - **Workflow templates:** `orch_plan_preview({ cwd, workflow: { kind, subject?, scope?, acceptance?,
   author_prompt?, author_task_type?, explorers?, explorer_roles?, visual_review?, candidates?, diversity?,
   judge_permutations?, requires?, deliverables?, layout?, coherence? }, subtasks? })` expands a template
@@ -210,13 +213,39 @@ by hand it is:
    requirement and add NOTHING unrequested?". Give it `cwd_from: <author>`, `inputs: [{ from: <author>,
    part: "diff" }]` and the `acceptance` list, WITHOUT the author's prose or self-assessment, so it
    cannot be persuaded. It returns `must_fix[]`, `spec_gaps`, and `extra_scope` (scope creep).
-3. **Stage 2, `review`** (`readonly`, `output: "verdict"`, a different vendor than the author): code
-   quality, defects, regressions, and missing validation, with `cwd_from` + the diff, and optionally
-   the stage-1 `structured` verdict. Run stage 2 only after stage 1 returns `approve`.
+3. **Stage 2, `code_review`** (`review` role, `readonly`, `output: "verdict"`, a different vendor than
+   the author): code quality, defects, regressions, and missing validation, with `cwd_from` + the diff.
+   With `review_mode: "sequential"` it runs only after stage 1 returns `approve` and may read the
+   stage-1 `structured` verdict; with `review_mode: "parallel"` it runs beside `spec_review` (below).
 4. On `request_changes` or `block`, fix through the bounded repair loop in §7 (feed `must_fix` into a
-   fresh prompt), then rerun every stale review in dependency order, once: `spec_review` first, then
-   `review` (code quality). An earlier `spec_review` approval refers to the OLD author attempt and is
-   stale after the repair, so never repeat only the stage that failed. Do not loop on style nits.
+   fresh prompt), then rerun every stale review once: an earlier approval refers to the OLD author
+   attempt and is stale after the repair, so never repeat only the stage that failed. Do not loop on
+   style nits.
+
+**Risk tiers and `review_mode` (anti-ping-pong).** Pick the tier by risk (`workflow.tier`):
+- `fast` (a local reversible change): 1 author + 1 fresh cross-vendor reviewer that checks spec and
+  code together (`review_mode: "unified"`), max 1 repair.
+- `standard` (a bounded multi-file change): author -> `spec_review` and `code_review` in parallel
+  (`review_mode: "parallel"`) on the same immutable artifact, so code defects surface in the first
+  review wave instead of many rounds later.
+- `high_stakes` (public contracts, safety/sandbox/auth, persistence, concurrency, irreversible
+  changes): design consult (§1a) + separate `spec_review` and `code_review`, sequential
+  (`review_mode: "sequential"`) where the code review depends on the spec decision.
+
+**Review rounds (HARD RULES).**
+- Round 1 review must be exhaustive: report every blocking finding at once, never one per round.
+- Consolidate all blocking `must_fix` findings of a round into ONE repair.
+- Later rounds are a delta re-review scoped to the repair diff and the open `must_fix` ledger, while
+  every stale required review still runs against the current artifact.
+- Hard budget: 3 review rounds per artifact (`defaults.max_review_rounds = 3`). The server then refuses
+  further rounds with `REVIEW_EXHAUSTED`: escalate to the user with the open blockers and never
+  auto-approve.
+
+**Prospective slicing.** For a large readonly review (`>=3` scope paths across `>=2` subsystems, or
+`>8` paths) the preview may return a content-agnostic `suggested_slicing` advisory: up to 3 disjoint
+slices plus a mandatory `<id>.invariants` node that gives the cross-slice verdict. It is triggered ONLY
+by scope geometry, never by security keywords or refusal history. Adopt it before launch, never as a
+reaction to a refusal (§6).
 
 ## 2c. Best-of-N tournament rubric
 Reserve tournaments for high-uncertainty or high-stakes work (an ambiguous design, a hard bug with
@@ -340,6 +369,12 @@ is refused with `INVALID_INPUT`: peers share one role routing. Choose ONE layout
   and proceed without asking; note it in the summary.
 - `dirty git tree` + `worktree`: never commit or stash for the user. If edits depend on
   uncommitted changes, run the `write` subtasks sequentially in `shared` mode.
+  `defaults.dirty_worktree_snapshot` is opt-in (default `false`); only when the user enabled
+  `dirty_worktree_snapshot: true` may parallel snapshot worktrees start from the dirty tree (each keeps
+  a retained undo ref). Otherwise worktrees branch from `HEAD` (the default). `defaults.worktree_seed`
+  (`string[]`, default `[]`) lists gitignored dependency directories such as `node_modules` to seed
+  into worktrees via CoW reflink (or a readonly symlink only; never hardlinks; never captured in commits).
+- `suggested_slicing` on a large readonly review: adopt the slices and the `<id>.invariants` node (§2b).
 - `scope_overlap`: split the scopes or make the nodes depend on each other.
 - `peer_route_skew` (concurrent same-role peers sent to different models by explicit overrides):
   drop the per-peer `override`s and re-preview once with the peers as `workflow.deliverables` (§2e).
@@ -379,6 +414,12 @@ is refused with `INVALID_INPUT`: peers share one role routing. Choose ONE layout
   end the prompt with "Reply in English."). Note: git worktrees omit gitignored `node_modules`, so
   for large multi-file write tasks run the full test suite in the staged tree or after integrating
   (§7).
+- **Worker verification contract (single-owner verification).** Tell every `write` worker to run
+  only targeted checks for the touched files, once; never the full multi-browser or full-repo
+  regression matrix, and never repeatedly; and never spawn internal review subagents (external review
+  belongs to the orchestrator; `native_subagents: "off"` clamps it on enforcing drivers (`claude`,
+  `codex`, `opencode`, `dsh`); unknown drivers report a warning). The host (or a
+  sandboxed `testing` job) owns full integrated verification at `stage.path` and after `apply` (§7).
 - Timeouts: **omit `timeout_sec`.** The server then picks a soft timeout by effort: 900 s
   (`default_timeout_sec`), or 1800 s (`high_effort_timeout_sec`) at effort `high`, `xhigh`, or
   `max`. With `auto_extend_timeout` (default on) a streaming job that keeps producing real
@@ -471,8 +512,11 @@ Antigravity, generic MCP clients): the user must always see what is running and 
   workers and wait, never after completion); never end silently.
   When the host reports the wait command finished, call
   `orch_status({ job_ids: [...] })` (or `{ plan_id }` for a DAG) to snapshot the jobs and inspect
-  results or failures. Call `orch_logs` for full outputs or diffs when needed. Reroute failed jobs
-  immediately, then wait on the remaining job IDs.
+  results or failures. Call `orch_logs` for full outputs or diffs when needed. For each failed job,
+  reroute only if `error.safe_to_reroute` is `true` and only as the §6 recovery rules allow
+  (`CONTENT_REFUSAL` keeps its separate limit: at most 1 independent-vendor reroute, no identical
+  retry, no reactive sharding); with `safe_to_reroute: false` stop and report instead. Then wait on
+  the remaining job IDs.
 - **Option B — MCP-only clients:** call
   `orch_status({ plan_id, until: "any_terminal", wait_ms: 600000 })`. Post the visible pre-wait
   update (§4a) BEFORE calling the blocking hold, and use `activity` and `progress_summary` on
@@ -483,6 +527,10 @@ Antigravity, generic MCP clients): the user must always see what is running and 
   the byte budget cut off finished jobs. Event delivery wakes the call; closely spaced completions may
   be coalesced for about 1.5 seconds. Use `until: "all_terminal"` only when no work can
   proceed earlier.
+- **Advisor quorum (non-blocking).** For a 3-advisor readonly wave you may proceed on soft quorum:
+  `orch_status({ plan_id, until: "quorum", ... })`, or once `min_completed` advisors from the required
+  independent non-host vendor families completed. Never cancel the straggler: keep it running and
+  read the straggler findings before integrating or finalizing.
 - With `plan_id`, every response also carries `plan_progress` and `next_actions` (§2a): act on them.
   `stalled_jobs` and per-job `stall_signal` (§6) tell you a worker is looping before it times out.
 - `agrmcp wait` uses filesystem notifications with a safety fallback. It returns immediately
@@ -515,7 +563,8 @@ Antigravity, generic MCP clients): the user must always see what is running and 
 - NEVER give up on a subtask just because a model or provider failed (quota, rate limit,
   overload, expired auth, unsupported model). Recover autonomously: max 2 automatic
   reroutes per subtask, zero approval prompts. Except `TIMEOUT`: stay on the same model, never
-  reroute; recover by `error.timeout_kind` (below).
+  reroute; recover by `error.timeout_kind` (below). And except `CONTENT_REFUSAL`: at most 1 reroute
+  (below). Every reroute, including `CONTENT_REFUSAL`, requires `safe_to_reroute: true`.
 - Read the failure verbatim from `orch_status` / `orch_run`: `error.raw_error` (and
   `error.stderr_tail`), plus `error.code`, `error.failure_scope`, `error.safe_to_reroute`,
   and `error.suggested_alternatives` (role-matched, healthy, sandbox- and review-aware).
@@ -581,7 +630,17 @@ Antigravity, generic MCP clients): the user must always see what is running and 
     start over. Inspect partial work with `orch_logs({ job_id, part: "checkpoint" })`. Split the subtask into smaller
     focused pieces when `timeout_kind` is `"hard"` (the job already ran at `max_timeout_sec`). Failover to another
     harness/model is ONLY for non-timeout failures; a timeout never triggers a cooldown.
-  - `NON_ZERO_EXIT` / `PARSE_ERROR`: read `raw_error`. Provider, network, or CLI-flag
+  - `CONTENT_REFUSAL` (`failure_scope: "job"`, `retryable: false`, zero cooldown,
+    `retry_same_model: false`): the provider's safety classifier refused the content (Option B).
+    Never retry the identical prompt on the same model, never rephrase to work around the classifier,
+    and never reactively auto-shard on a refusal (reactive sharding only with explicit user
+    authorization). Follow `error.remediation`: only if `safe_to_reroute: true`, at most 1 reroute to an
+    independent vendor (neither the refusing vendor nor any author vendor, from
+    `suggested_alternatives[0]`), overriding the general "max 2 reroutes" rule; then stop and report
+    the verbatim `raw_error` and the `access_programs.cyber` hint to the user. With
+    `safe_to_reroute: false` do not reroute at all: handle it as in the `safe_to_reroute: false` item
+    below.
+  - `NON_ZERO_EXIT` / `PARSE_ERROR` (never `CONTENT_REFUSAL`, above): read `raw_error`. Provider, network, or CLI-flag
     failure with `safe_to_reroute: true` -> reroute via `exclude_harnesses`. Prompt or `cwd`
     problem -> fix the input first.
   - `DEPENDENCY_PENDING` (retryable): an upstream node is unfinished, has an invalid contract, or
@@ -632,6 +691,10 @@ Antigravity, generic MCP clients): the user must always see what is running and 
   on a routine reviewed write with clean §5 triage signals, and against the `files` listing (bounded `diff` pages or independent review only if the list leaves the trigger unresolved)
   whenever a §5 trigger holds or the write is an unreviewed solo write; confirm `scope_violations` is
   empty or justified. The mandatory mechanical verification above never depends on this choice.
+- **Single-owner verification.** Workers ran only targeted checks once (§4); the host owns the full
+  integrated gates at `stage.path` and after `apply`. Do not ask a worker to rerun the full matrix.
+- **Post-verdict host edit rule.** Any host edit made after a review approval invalidates that
+  approval: run a delta re-review of the edit before finishing or landing.
 - **Bounded repair loop:** on a reproducible failure, start at most 1-2 fresh repair iterations on
   the same artifact via `orch_run({ plan_id, subtask_id, continue_from_job_id: <author_job_id>, prompt })`
   (`plan_id` and `subtask_id` keep the repair attached to the plan and satisfy `require_plan_id`), where the prompt

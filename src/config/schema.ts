@@ -20,6 +20,10 @@ export const McpAllowlistSchema = z.array(z.string().trim().min(1).max(MAX_MCP_A
   .max(MAX_MCP_ALLOWLIST_ENTRIES)
   .transform(dedupePreservingOrder);
 
+/** How a CLI's native subagents behave for one job: "cli_limit" keeps the CLI's own limits, "off" disables them. */
+export const NativeSubagentPolicySchema = z.enum(["cli_limit", "off"]);
+export type NativeSubagentPolicy = z.output<typeof NativeSubagentPolicySchema>;
+
 export const DefaultsSchema = z.strictObject({
   locale: z.enum(["en", "ru"]).default("en"),
   stale_after_days: z.number().int().positive().default(90),
@@ -46,7 +50,7 @@ export const DefaultsSchema = z.strictObject({
   /** Parallel jobs per harness when neither the harness nor the CLI's own config states a limit. Schema-only default. */
   default_harness_concurrency: z.number().int().min(1).max(64).default(5),
   /** "cli_limit" lets a CLI's native subagents run within its own configured limits; "off" disables them per job. */
-  native_subagents: z.enum(["cli_limit", "off"]).default("cli_limit"),
+  native_subagents: NativeSubagentPolicySchema.default("cli_limit"),
   /** Deepest native subagent nesting a job may use; the CLI's own lower limit still wins. */
   native_subagent_depth: z.number().int().min(0).max(3).default(2),
   /** What `max_concurrency` is counted per: "repo" = one repository (worktrees fold into their main repo), "context" = one context_id, "global" = the whole host. */
@@ -68,6 +72,14 @@ export const DefaultsSchema = z.strictObject({
    * stage and discard still work, but apply is refused with SANDBOX_POLICY_VIOLATION.
    */
   allow_integrate_apply: z.boolean().default(true),
+  /** A worktree job whose source checkout is dirty starts from a snapshot commit of the working state instead of HEAD. */
+  dirty_worktree_snapshot: z.boolean().default(false),
+  /** Most review rounds a multi-round review loop runs before it stops with REVIEW_EXHAUSTED. */
+  max_review_rounds: z.number().int().min(1).max(10).default(3),
+  /** Most activity-based timeout extensions one job may receive. */
+  max_extensions: z.number().int().min(0).max(10).default(2),
+  /** Untracked or ignored paths (relative to the source checkout) copied into every new job worktree. */
+  worktree_seed: z.array(z.string().min(1)).default([]),
 });
 
 const entityMetadata = {
@@ -186,10 +198,33 @@ export const PresetRoleSchema = z.strictObject({
   effort: z.string(),
 });
 
+/** Partial route replacing a preset role's route for one effort tier; omitted fields keep the role's own value. */
+export const PresetRoleOverrideSchema = z.strictObject({
+  harness: z.string().optional(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+});
+
+/** Per role: the route to use for fast and for deep subtasks instead of the role's standard route. */
+export const EffortTiersSchema = z.strictObject({
+  fast: PresetRoleOverrideSchema.optional(),
+  deep: PresetRoleOverrideSchema.optional(),
+});
+
 export const PresetSchema = z.strictObject({
   description: z.string(),
   roles: z.record(z.string(), PresetRoleSchema),
+  /** Optional per-role routes for fast and deep subtasks; a preset without it routes every subtask through `roles`. */
+  effort_tiers: z.record(z.string(), EffortTiersSchema).optional(),
   ...entityMetadata,
+});
+
+/** Measured typical run times of one model in seconds; a planning hint, never a limit. */
+export const ModelLatencySchema = z.strictObject({
+  readonly_p50_sec: z.number().positive().optional(),
+  readonly_p90_sec: z.number().positive().optional(),
+  write_p50_sec: z.number().positive().optional(),
+  write_p90_sec: z.number().positive().optional(),
 });
 
 export const CatalogSchema = z.strictObject({
@@ -199,15 +234,23 @@ export const CatalogSchema = z.strictObject({
   harnesses: z.record(z.string(), HarnessSchema).default({}),
   models: z.record(z.string(), ModelSchema).default({}),
   presets: z.record(z.string(), PresetSchema).default({}),
+  /** Optional latency hints by model id. */
+  latency: z.record(z.string(), ModelLatencySchema).optional(),
 });
 
-export type DefaultsConfig = z.output<typeof DefaultsSchema>;
+/** The v0.4.0 defaults keys: always present in parsed output, optional for callers that build a legacy `DefaultsConfig` by hand. */
+type V040DefaultsKeys = "dirty_worktree_snapshot" | "max_review_rounds" | "max_extensions" | "worktree_seed";
+export type DefaultsConfig = Omit<z.output<typeof DefaultsSchema>, V040DefaultsKeys> & Partial<Pick<z.output<typeof DefaultsSchema>, V040DefaultsKeys>>;
 export type HarnessConfig = z.output<typeof HarnessSchema>;
 export type ModelConfig = z.output<typeof ModelSchema> & { cli_model: string };
 export type PresetRole = z.output<typeof PresetRoleSchema>;
+export type PresetRoleOverride = z.output<typeof PresetRoleOverrideSchema>;
+export type ModelLatency = z.output<typeof ModelLatencySchema>;
 export type PresetConfig = z.output<typeof PresetSchema>;
-export type Catalog = Omit<z.output<typeof CatalogSchema>, "models"> & {
+/** `defaults` stays source-compatible with legacy callers that omit the v0.4.0 keys; parsing through `CatalogSchema` always fills them. */
+export type Catalog = Omit<z.output<typeof CatalogSchema>, "models" | "defaults"> & {
   models: Record<string, ModelConfig>;
+  defaults: DefaultsConfig;
 };
 
 export type DefaultsPatch = Partial<DefaultsConfig>;
@@ -229,6 +272,8 @@ export const OverridesSchema = z.strictObject({
   harnesses: entityOverrides.optional(),
   models: entityOverrides.optional(),
   presets: entityOverrides.optional(),
+  /** Optional latency hints by model id; entries are validated per model when the config is resolved. */
+  latency: z.record(z.string(), z.unknown()).optional(),
 });
 
 export type ConfigOverrides = z.output<typeof OverridesSchema>;

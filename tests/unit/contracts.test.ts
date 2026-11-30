@@ -485,8 +485,8 @@ describe("Codex-style strict JSON answers", () => {
       summary: null,
     },
     verdict: {
-      decision: "approve", reasons: ["ok"],
-      must_fix: [{ id: null, requirement_id: null, file: null, line: null, description: "none" }],
+      decision: "request_changes", reasons: ["ok"],
+      must_fix: [{ id: null, requirement_id: null, file: null, line: null, description: "none", severity: null, blocking: null }],
       spec_gaps: null, extra_scope: null,
     },
     patch_report: {
@@ -519,7 +519,7 @@ describe("Codex-style strict JSON answers", () => {
     const findings = extractAndValidateContract("findings", JSON.stringify(STRICT_NULLS.findings));
     expect(findings.structured).toEqual({ items: [{ severity: "low", claim: "Typo", evidence: "README line" }], verdict: "concerns" });
     const verdict = extractAndValidateContract("verdict", JSON.stringify(STRICT_NULLS.verdict));
-    expect(verdict.structured).toEqual({ decision: "approve", reasons: ["ok"], must_fix: [{ description: "none" }] });
+    expect(verdict.structured).toEqual({ decision: "request_changes", reasons: ["ok"], must_fix: [{ description: "none" }] });
   });
 
   it("accepts a null optional note inside a judge candidate", () => {

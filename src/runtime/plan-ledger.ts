@@ -7,9 +7,12 @@ import { z } from "zod";
 import { redactSecrets } from "../logging.js";
 import type { ArtifactInputEdge, PlanPreviewItem, PlanPreviewResult } from "../planner/preview.js";
 import { MAX_EXTERNAL_READ_PATHS } from "../planner/capabilities.js";
+import type { NativeSubagentPolicy } from "../config/schema.js";
 import { WORKFLOW_KINDS, type WorkflowKind } from "../planner/workflows.js";
 import { getRoleDefinition } from "../roles/registry.js";
-import type { ContractKind, ContractStatus, IsolationMode, JobRecord, JobStatus, RunMode, SubtaskRequirements } from "../types.js";
+import type {
+  ContractKind, ContractStatus, IsolationMode, JobRecord, JobStatus, RunMode, SelectionSource, SubtaskRequirements,
+} from "../types.js";
 import { CONTRACT_KINDS, VERDICT_DECISIONS } from "./contracts.js";
 import { JobStore } from "./job-store.js";
 import { truncateUtf8 } from "./output.js";
@@ -25,10 +28,16 @@ export interface PlanNodeState {
   cleaned?: boolean;
   attempts?: number;
   reroutes?: number;
+  /** Refusal reroutes already spent on this logical subtask (CONTENT_REFUSAL allows one); survives attempts and restarts. */
+  refusal_reroutes?: number;
+  /** Blocking must_fix items the latest verdict left open (0 for an approval; absent when no verdict was recorded). */
+  open_blocking?: number;
   blocked_reason?: string;
   updated_at?: string;
   /** Commit the latest attempt's worktree result was captured into; survives a restart that forgot the live job. */
   captured_commit?: string;
+  /** Tree digest of that captured commit (`worktree.artifact_digest`); the artifact fingerprint of a worktree author. */
+  artifact_digest?: string;
   /** Whether the latest attempt left changes to integrate; when absent, a `captured_commit` counts as changes. */
   has_changes?: boolean;
   /**
@@ -36,12 +45,84 @@ export interface PlanNodeState {
    * review is stale and no longer approves anything.
    */
   reviewed_upstream?: Record<string, ReviewedUpstream>;
+  /**
+   * Set while the latest attempt ended in CONTENT_REFUSAL: what the reroute admission needs even when that attempt's `meta.json` is
+   * gone, so a deleted file can never bypass the refusal gate. Cleared by the next attempt.
+   */
+  refusal?: PersistedRefusal;
+}
+
+/** The durable part of a CONTENT_REFUSAL failure: enough to apply the reroute rules without the job's metadata. */
+export interface PersistedRefusal {
+  job_id: string;
+  harness: string;
+  model: string;
+  /** The refused job's `error.safe_to_reroute` / `error.remediation` (a missing value means "not cleared for a reroute"). */
+  safe_to_reroute?: boolean;
+  remediation?: string;
+  hint?: string;
 }
 
 export interface ReviewedUpstream {
   job_id?: string;
+  /** The route (harness and model) of that exact job and its vendor family, as resolved when the review was admitted. */
+  harness?: string;
+  model?: string;
+  vendor?: string;
   result_commit?: string;
+  /**
+   * Fingerprint of the artifact the review saw: `worktree.artifact_digest` for a worktree author, the tree of the shared
+   * checkout (`snapshotTree`) for a shared author. A later edit, including a host edit, changes it and makes the approval stale.
+   */
+  artifact_fingerprint?: string;
 }
+
+/** The review rounds spent on one logical artifact (an author subtask): one entry per artifact version that was reviewed. */
+export interface ReviewRoundEntry {
+  /** Version keys (`<job_id>|<commit>|<fingerprint>`) in the order they were first reserved; the 1-based position is the round number. */
+  versions: string[];
+  /**
+   * Per version key: the admitted job IDs holding it (peer reviewers of one artifact share a version), so rolling back one
+   * admission never removes a version another admitted job still uses. A version reserved before holders were tracked lists
+   * {@link UNTRACKED_HOLDER}, which a rollback never removes.
+   */
+  holders?: Record<string, string[]>;
+  /** Set once a new round was requested beyond the cap: the artifact is out of rounds whatever its reviews say. */
+  refused?: boolean;
+}
+
+/** Placeholder holder of a version whose admitted jobs were not tracked (or were committed without a job ID). */
+export const UNTRACKED_HOLDER = "*";
+
+/** Result of reserving a review round for one artifact version. */
+export interface ReviewRoundReservation {
+  /** 1-based round the version holds; for an exhausted artifact, the round it would have needed. */
+  round: number;
+  max_rounds: number;
+  /** True when the version was already reserved (a duplicate launch or a restart) and no new round was used. */
+  already_reserved: boolean;
+  /** True when a new round was needed but the cap was reached, or a relaunch would overwrite the final blocking verdict; nothing was reserved. */
+  exhausted: boolean;
+  /** Why `exhausted` is set: the round cap, or the preserved final blocking verdict of the same artifact version. */
+  reason?: "round_cap" | "final_verdict";
+  /** True when this call added the version (so a rollback may remove it again). */
+  added?: boolean;
+  /** True when this call recorded the caller's job as a holder of the version (new or shared), so a rollback may give it back. */
+  held?: boolean;
+  /** The artifact's `refused` flag before this call, for a rollback. */
+  previously_refused?: boolean;
+}
+
+/** The workflow tier a plan was previewed with; its repair allowance caps the review rounds of the plan's artifacts. */
+export interface PersistedWorkflowPolicy {
+  tier: string;
+  /** Repair rounds after the first review: the artifact gets `repair_allowance + 1` review rounds in total. */
+  repair_allowance: number;
+  review_mode?: string;
+}
+
+/** Default `defaults.max_review_rounds`. */
+export const DEFAULT_MAX_REVIEW_ROUNDS = 3;
 
 export interface PersistedPlanNode {
   id: string;
@@ -58,6 +139,8 @@ export interface PersistedPlanNode {
   acceptance?: string[];
   output?: ContractKind;
   inputs?: ArtifactInputEdge[];
+  /** `depends_on` edges that only an `inputs` edge asked for: their verdict artifact is evidence, never an approval gate. */
+  evidence_only_inputs?: string[];
   cwd_from?: string;
   prompt?: string;
   tournament_group?: string;
@@ -67,6 +150,10 @@ export interface PersistedPlanNode {
   judge_permutation?: number;
   /** Explicit readonly access the subtask needs (normalized at preview time); absent in plans saved before it existed. */
   requires?: SubtaskRequirements;
+  /** Per-subtask override of `defaults.native_subagents` (tighten-only). */
+  native_subagents?: NativeSubagentPolicy;
+  /** Why this route was chosen when the plan was previewed. */
+  selection_source?: SelectionSource;
   state: PlanNodeState;
 }
 
@@ -104,6 +191,10 @@ export interface PersistedPlanRecord {
   nodes: Record<string, PersistedPlanNode>;
   node_order: string[];
   integrations?: PlanIntegration[];
+  /** Review rounds per logical artifact, reserved under the ledger lock. */
+  review_rounds?: Record<string, ReviewRoundEntry>;
+  /** Workflow tier policy of the plan (absent for plans previewed without a tier); caps the review rounds. */
+  workflow_policy?: PersistedWorkflowPolicy;
 }
 
 const SAFE_PLAN_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
@@ -143,13 +234,28 @@ const stateSchema = z.object({
   cleaned: z.boolean().optional(),
   attempts: z.number().optional(),
   reroutes: z.number().optional(),
+  refusal_reroutes: z.number().optional(),
+  open_blocking: z.number().optional(),
   blocked_reason: z.string().optional(),
   updated_at: z.string().optional(),
   captured_commit: z.string().optional(),
+  artifact_digest: z.string().optional(),
   has_changes: z.boolean().optional(),
+  refusal: z.object({
+    job_id: z.string(),
+    harness: z.string(),
+    model: z.string(),
+    safe_to_reroute: z.boolean().optional(),
+    remediation: z.string().optional(),
+    hint: z.string().optional(),
+  }).optional(),
   reviewed_upstream: keyedSchema(z.object({
     job_id: z.string().optional(),
+    harness: z.string().optional(),
+    model: z.string().optional(),
+    vendor: z.string().optional(),
     result_commit: z.string().optional(),
+    artifact_fingerprint: z.string().optional(),
   })).optional(),
 });
 
@@ -175,6 +281,7 @@ const nodeSchema = z.object({
   acceptance: stringList.optional(),
   output: z.enum(CONTRACT_KINDS).optional(),
   inputs: z.array(z.object({ from: z.string(), part: z.enum(["structured", "summary", "diff"]) })).optional(),
+  evidence_only_inputs: stringList.optional(),
   cwd_from: z.string().optional(),
   prompt: z.string().optional(),
   tournament_group: z.string().optional(),
@@ -183,6 +290,8 @@ const nodeSchema = z.object({
   judge_candidates: stringList.optional(),
   judge_permutation: z.number().optional(),
   requires: requiresSchema.optional(),
+  native_subagents: z.enum(["cli_limit", "off"]).optional(),
+  selection_source: z.enum(["override", "preset", "catalog_match", "fallback"]).optional(),
   state: stateSchema,
 });
 
@@ -229,6 +338,14 @@ const planSchema: z.ZodType<PersistedPlanRecord> = z.object({
     status: z.enum(["staged", "applied", "discarded", "conflict"]),
     created_at: z.string(),
   })).optional(),
+  review_rounds: keyedSchema(z.object({
+    versions: stringList, holders: keyedSchema(stringList).optional(), refused: z.boolean().optional(),
+  })).optional(),
+  workflow_policy: z.object({
+    tier: z.string(),
+    repair_allowance: z.number().int().min(0),
+    review_mode: z.string().optional(),
+  }).optional(),
 }).refine((plan) => {
   const ids = new Set(plan.node_order);
   return ids.size === plan.node_order.length && ids.size === Object.keys(plan.nodes).length &&
@@ -243,10 +360,15 @@ function persistedNode(item: PlanPreviewItem): PersistedPlanNode {
   const {
     id, title, task_type, mode, isolation, harness, model, effort, wave, depends_on, scope, acceptance,
     output, inputs, cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation, requires,
+    selection_source, evidence_only_inputs,
   } = item;
+  // `native_subagents` is a per-subtask override the MCP layer attaches to a saved plan item; the planner itself does not know it.
+  const native_subagents = (item as { native_subagents?: NativeSubagentPolicy }).native_subagents;
   return {
     id, title, task_type, mode, isolation, harness, model, effort, wave, depends_on, scope, acceptance,
     output, inputs, cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation, requires,
+    native_subagents, selection_source,
+    ...(evidence_only_inputs?.length ? { evidence_only_inputs: [...evidence_only_inputs] } : {}),
     state: {},
   };
 }
@@ -257,13 +379,18 @@ export function buildPersistedPlanRecord(
 ): PersistedPlanRecord {
   const {
     plan_id, preset, config_revision, created_at, workflow_kind, auto_advance, intent, host_vendor, exclude_harnesses,
-    exclude_models, explicit_harnesses, explicit_models, waves, tournament_groups,
+    exclude_models, explicit_harnesses, explicit_models, waves, tournament_groups, workflow_policy,
   } = plan;
+  const policy = workflow_policy === undefined ? undefined : {
+    tier: workflow_policy.tier, repair_allowance: workflow_policy.repair_allowance,
+    ...(workflow_policy.review_mode !== undefined ? { review_mode: workflow_policy.review_mode } : {}),
+  };
   return structuredClone({
     schema_version: 1 as const, plan_id, preset, config_revision, created_at, updated_at: created_at, ...opts, workflow_kind,
     auto_advance, intent, host_vendor, exclude_harnesses, exclude_models, explicit_harnesses, explicit_models,
     waves, tournament_groups, nodes: Object.fromEntries(plan.items.map((item) => [item.id, persistedNode(item)])),
     node_order: plan.items.map((item) => item.id),
+    ...(policy ? { workflow_policy: policy } : {}),
   });
 }
 
@@ -642,12 +769,128 @@ export class PlanLedger {
       node.state = {
         ...(priorJob !== undefined && nextJob !== priorJob ? {
           latest_job_id: state.latest_job_id, attempts: state.attempts, reroutes: state.reroutes,
+          refusal_reroutes: state.refusal_reroutes,
           ...edit,
           job_ids: state.job_ids,
         } : state),
         updated_at: edit.updated_at ?? new Date().toISOString(),
       };
     }, extraSecrets);
+  }
+
+  /**
+   * Reserves the review round an artifact version needs, under the plan's cross-process lock. A version that already holds a
+   * round (a duplicate launch, a restart, or a parallel reviewer of the same artifact) gets the same round back, so repeated
+   * launches never mint extra rounds. A new version beyond the cap (`defaults.max_review_rounds`, tightened by the plan's
+   * workflow tier) is refused (`exhausted`) and nothing is written. Once the budget is spent, a reviewer that already holds a
+   * blocking verdict on this exact version cannot relaunch it: the final verdict stays. Another required reviewer's first pass
+   * on the version stays valid.
+   */
+  async reserveReviewRound(
+    planId: string, artifactId: string, versionKey: string, maxRounds: number = DEFAULT_MAX_REVIEW_ROUNDS,
+    opts: { reviewerId?: string; upstreamId?: string; jobId?: string } = {},
+  ): Promise<ReviewRoundReservation | undefined> {
+    let outcome: ReviewRoundReservation | undefined;
+    await this.updatePlan(planId, (plan) => {
+      const cap = effectiveRoundCap(plan, maxRounds);
+      const rounds = plan.review_rounds ??= Object.create(null) as Record<string, ReviewRoundEntry>;
+      const entry = Object.hasOwn(rounds, artifactId) ? rounds[artifactId] : { versions: [] };
+      const known = entry.versions.indexOf(versionKey);
+      if (known >= 0) {
+        const spent = entry.versions.length >= cap;
+        if (spent && opts.reviewerId !== undefined && holdsFinalBlockingVerdict(plan, opts.reviewerId, opts.upstreamId, versionKey)) {
+          outcome = { round: known + 1, max_rounds: cap, already_reserved: true, exhausted: true, reason: "final_verdict" };
+          return;
+        }
+        const held = opts.jobId !== undefined ? addHolder(entry, versionKey, opts.jobId, true) : false;
+        if (held) Object.defineProperty(rounds, artifactId, { value: entry, enumerable: true, writable: true, configurable: true });
+        outcome = { round: known + 1, max_rounds: cap, already_reserved: true, exhausted: false, ...(held ? { held } : {}) };
+      } else if (entry.versions.length >= cap) {
+        const previouslyRefused = entry.refused === true;
+        entry.refused = true;
+        Object.defineProperty(rounds, artifactId, { value: entry, enumerable: true, writable: true, configurable: true });
+        outcome = {
+          round: entry.versions.length + 1, max_rounds: cap, already_reserved: false, exhausted: true, reason: "round_cap",
+          previously_refused: previouslyRefused,
+        };
+      } else {
+        entry.versions.push(versionKey);
+        const held = opts.jobId !== undefined ? addHolder(entry, versionKey, opts.jobId, false) : false;
+        Object.defineProperty(rounds, artifactId, { value: entry, enumerable: true, writable: true, configurable: true });
+        outcome = { round: entry.versions.length, max_rounds: cap, already_reserved: false, exhausted: false, added: true, ...(held ? { held } : {}) };
+      }
+    });
+    return outcome;
+  }
+
+  /**
+   * Undoes a reservation that was never used because the run was refused afterwards (a capacity rejection must not spend a round).
+   * With a `jobId`, only that admission's hold is removed, and the version itself only when no other admitted job (a peer reviewer
+   * of the same artifact) holds it; without one, the newest version is removed as before.
+   */
+  async releaseReviewRound(
+    planId: string, artifactId: string, versionKey: string, jobId?: string, maxRounds: number = DEFAULT_MAX_REVIEW_ROUNDS,
+  ): Promise<void> {
+    await this.updatePlan(planId, (plan) => {
+      const rounds = plan.review_rounds;
+      const entry = rounds && Object.hasOwn(rounds, artifactId) ? rounds[artifactId] : undefined;
+      if (!entry) return;
+      if (jobId === undefined) {
+        if (entry.versions.at(-1) === versionKey && (entry.holders?.[versionKey]?.length ?? 0) === 0) entry.versions.pop();
+      } else {
+        const holders = entry.holders && Object.hasOwn(entry.holders, versionKey) ? entry.holders[versionKey] : undefined;
+        if (!holders) return;
+        const remaining = holders.filter((holder) => holder !== jobId);
+        if (remaining.length > 0) {
+          entry.holders![versionKey] = remaining;
+          return;
+        }
+        delete entry.holders![versionKey];
+        if (Object.keys(entry.holders!).length === 0) delete entry.holders;
+        entry.versions = entry.versions.filter((version) => version !== versionKey);
+      }
+      // `refused` records that a new version was turned away because every round was spent. A round that was only held for a
+      // reservation that has now been given back never really spent the budget: the flag is recomputed from the rounds that remain,
+      // so a rolled-back reservation cannot leave the artifact out of rounds for good.
+      if (entry.refused === true && entry.versions.length < effectiveRoundCap(plan, maxRounds)) delete entry.refused;
+    });
+  }
+
+  /**
+   * Atomically spends the single CONTENT_REFUSAL reroute of a logical subtask. The check and the write happen under the
+   * plan's cross-process lock against the refusal being rerouted and the subtask's current state, so two concurrent (or
+   * restarted) admissions can never both pass.
+   */
+  async reserveRefusalReroute(
+    planId: string, subtaskId: string, refusedJobId: string, max = 1,
+  ): Promise<{ ok: true; previous: number } | { ok: false; reason: "spent" | "state_changed" | "unknown" }> {
+    let outcome: { ok: true; previous: number } | { ok: false; reason: "spent" | "state_changed" | "unknown" } = { ok: false, reason: "unknown" };
+    await this.updatePlan(planId, (plan) => {
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      if (!node) return;
+      const previous = node.state.refusal_reroutes ?? 0;
+      if (previous >= max) {
+        outcome = { ok: false, reason: "spent" };
+        return;
+      }
+      if (latestJobId(node.state) !== refusedJobId) {
+        outcome = { ok: false, reason: "state_changed" };
+        return;
+      }
+      node.state = { ...node.state, refusal_reroutes: previous + 1, updated_at: new Date().toISOString() };
+      outcome = { ok: true, previous };
+    });
+    return outcome;
+  }
+
+  /** Gives a reserved refusal reroute back when the admission failed before any job was queued. */
+  async releaseRefusalReroute(planId: string, subtaskId: string, previous: number): Promise<void> {
+    await this.updatePlan(planId, (plan) => {
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      if (!node || (node.state.refusal_reroutes ?? 0) !== previous + 1) return;
+      const { refusal_reroutes: _spent, ...rest } = node.state;
+      node.state = previous > 0 ? { ...rest, refusal_reroutes: previous } : rest;
+    });
   }
 
   async markIntegrated(
@@ -747,6 +990,40 @@ function upsertIntegration(plan: PersistedPlanRecord, entry: PlanIntegration): v
   else integrations[index] = entry;
 }
 
+/**
+ * Records `jobId` as a holder of `versionKey`. A version that was already reserved with no tracked holders first gets the
+ * untracked placeholder, so rolling back this job can never remove a version an earlier (committed) admission reserved.
+ */
+function addHolder(entry: ReviewRoundEntry, versionKey: string, jobId: string, alreadyReserved: boolean): boolean {
+  const holders = entry.holders ??= Object.create(null) as Record<string, string[]>;
+  const current = Object.hasOwn(holders, versionKey) ? holders[versionKey] : alreadyReserved ? [UNTRACKED_HOLDER] : [];
+  if (current.includes(jobId)) return false;
+  Object.defineProperty(holders, versionKey, { value: [...current, jobId], enumerable: true, writable: true, configurable: true });
+  return true;
+}
+
+/**
+ * Review rounds the plan's artifacts get: `maxRounds` (`defaults.max_review_rounds`), tightened by the workflow tier's repair
+ * allowance (one initial review plus `repair_allowance` repair rounds) when the plan carries a policy.
+ */
+export function effectiveRoundCap(plan: Pick<PersistedPlanRecord, "workflow_policy">, maxRounds: number = DEFAULT_MAX_REVIEW_ROUNDS): number {
+  const cap = Math.max(1, Math.floor(maxRounds));
+  const allowance = plan.workflow_policy?.repair_allowance;
+  return allowance === undefined ? cap : Math.min(cap, Math.max(1, Math.floor(allowance) + 1));
+}
+
+const versionKeyOf = (seen: ReviewedUpstream): string => [seen.job_id ?? "", seen.result_commit ?? "", seen.artifact_fingerprint ?? ""].join("|");
+
+/** True when the reviewer's recorded, completed verdict on exactly this artifact version is not an approval. */
+function holdsFinalBlockingVerdict(plan: PersistedPlanRecord, reviewerId: string, upstreamId: string | undefined, versionKey: string): boolean {
+  const reviewer = Object.hasOwn(plan.nodes, reviewerId) ? plan.nodes[reviewerId] : undefined;
+  if (!reviewer || reviewer.state.status !== "completed" || reviewer.state.verdict_decision === undefined ||
+    reviewer.state.verdict_decision === "approve") return false;
+  const seenByReviewer = reviewer.state.reviewed_upstream ?? {};
+  const candidates = upstreamId !== undefined && Object.hasOwn(seenByReviewer, upstreamId) ? [seenByReviewer[upstreamId]] : Object.values(seenByReviewer);
+  return candidates.some((seen) => versionKeyOf(seen) === versionKey);
+}
+
 export type PlanNextAction = { tool: "orch_run" | "orch_integrate"; args: Record<string, unknown>; reason: string };
 
 export interface PlanProgressSummary {
@@ -769,7 +1046,25 @@ export interface PlanProgressSummary {
    * block integration and downstream work, and need to run again. Always set by `computePlanProgress`.
    */
   stale_reviews?: string[];
+  /**
+   * Artifacts whose review rounds hit `defaults.max_review_rounds` while a review still has open blockers or is stale. The
+   * server returns REVIEW_EXHAUSTED for them, refuses integration, and never approves on its own: escalate to the user.
+   */
+  review_exhausted?: string[];
+  /** Rounds spent per reviewed artifact; present when any review round was reserved. */
+  review_rounds?: Record<string, { round: number; max_rounds: number }>;
   next_actions: PlanNextAction[];
+}
+
+/** Optional evidence `computePlanProgress` and `evaluateNodePrerequisite` cannot read from the plan alone. */
+export interface PlanProgressOptions {
+  /**
+   * Current artifact fingerprint per author subtask, read by the caller (worktree digest or a snapshot tree of the shared
+   * checkout). A review whose recorded fingerprint differs is stale. Without an entry, a worktree author's own digest is used.
+   */
+  currentFingerprints?: Readonly<Record<string, string>>;
+  /** `defaults.max_review_rounds`; default 3. */
+  maxReviewRounds?: number;
 }
 
 /** Whether a dependency lets its dependents start; `blocking` means it can only change by running it again. */
@@ -876,7 +1171,9 @@ function artifactCommit({ state, job }: NodeProgress): string | undefined {
  * job or captured commit differs from the one the review saw. A recorded commit that can no longer be confirmed counts
  * as changed, so an approval is never trusted on missing evidence.
  */
-function staleReviewReason(id: string, review: NodeProgress, nodes: ReadonlyMap<string, NodeProgress>): string | undefined {
+function staleReviewReason(
+  id: string, review: NodeProgress, nodes: ReadonlyMap<string, NodeProgress>, fingerprints?: PlanProgressOptions["currentFingerprints"],
+): string | undefined {
   const reviewed = review.state.reviewed_upstream;
   if (review.state.status !== "completed" || !reviewed) return undefined;
   for (const [upstreamId, seen] of Object.entries(reviewed)) {
@@ -888,14 +1185,34 @@ function staleReviewReason(id: string, review: NodeProgress, nodes: ReadonlyMap<
     if (seen.result_commit !== undefined && seen.result_commit !== artifactCommit(upstream)) {
       return `Review ${id} saw an earlier artifact of ${upstreamId}; re-run the review.`;
     }
+    // The artifact itself changed after the verdict (an edit by a worker, a repair or the host). A caller that supplies
+    // fingerprints is asking for the verifying check, so a recorded fingerprint that cannot be re-read fails closed: an
+    // approval is never trusted on missing evidence. A sync caller without fingerprints (a shared checkout it cannot read) claims nothing.
+    const current = currentFingerprint(upstreamId, upstream, fingerprints);
+    if (seen.artifact_fingerprint !== undefined && current === undefined && fingerprints !== undefined) {
+      return `Review ${id} approved ${upstreamId} at a fingerprint that can no longer be re-read, so the approval cannot be verified; re-run the review.`;
+    }
+    if (seen.artifact_fingerprint !== undefined && current !== undefined && seen.artifact_fingerprint !== current) {
+      return `Review ${id} approved an earlier state of ${upstreamId}, which was edited after the verdict; re-run the review.`;
+    }
   }
   return undefined;
 }
 
-function staleReviews(nodes: ReadonlyMap<string, NodeProgress>): Map<string, string> {
+/** The artifact fingerprint of an author node right now: the caller-supplied one, else its captured worktree digest. */
+function currentFingerprint(
+  id: string, progress: NodeProgress, fingerprints: PlanProgressOptions["currentFingerprints"],
+): string | undefined {
+  if (fingerprints !== undefined && Object.hasOwn(fingerprints, id)) return fingerprints[id];
+  return progress.job?.worktree?.artifact_digest ?? progress.state.artifact_digest;
+}
+
+function staleReviews(
+  nodes: ReadonlyMap<string, NodeProgress>, fingerprints?: PlanProgressOptions["currentFingerprints"],
+): Map<string, string> {
   const stale = new Map<string, string>();
   for (const [id, progress] of nodes) {
-    const reason = staleReviewReason(id, progress, nodes);
+    const reason = staleReviewReason(id, progress, nodes, fingerprints);
     if (reason !== undefined) stale.set(id, reason);
   }
   return stale;
@@ -929,6 +1246,14 @@ function prerequisiteOf(
   return { satisfied: true };
 }
 
+/** The prerequisite of one edge: an evidence-only edge to a verdict needs a completed valid verdict, any other edge the full gate. */
+function edgePrerequisiteOf(
+  item: PersistedPlanNode, dependency: string, nodes: ReadonlyMap<string, NodeProgress>, stale: ReadonlyMap<string, string>,
+): NodePrerequisiteResult {
+  const producer = nodes.get(dependency);
+  return producer && isEvidenceOnlyEdge(item, dependency, producer.node) ? evidencePrerequisiteOf(dependency, nodes) : prerequisiteOf(dependency, nodes, stale);
+}
+
 /**
  * Whether dependency `node` lets its dependents start, judged on its persisted state with any live job from `jobsById`
  * laid over it (pass `opts.planId` so jobs of other plans with the same subtask ID are ignored). `allNodes` supplies the
@@ -938,14 +1263,97 @@ export function evaluateNodePrerequisite(
   node: PersistedPlanNode,
   allNodes: Record<string, PersistedPlanNode>,
   jobsById?: ReadonlyMap<string, JobRecord>,
+  opts: { planId?: string; currentFingerprints?: PlanProgressOptions["currentFingerprints"] } = {},
+): NodePrerequisiteResult {
+  const planNodes: Record<string, PersistedPlanNode> = Object.create(null);
+  for (const id of Object.keys(allNodes)) planNodes[id] = allNodes[id];
+  planNodes[node.id] = node;
+  const { nodes } = overlayNodes(opts.planId, planNodes, Object.keys(planNodes), jobsById);
+  const reason = staleReviewReason(node.id, nodes.get(node.id)!, nodes, opts.currentFingerprints);
+  return prerequisiteOf(node.id, nodes, reason === undefined ? new Map() : new Map([[node.id, reason]]));
+}
+
+/**
+ * Whether an `inputs`-only edge can feed a dependent as evidence: the producer completed with a usable contract. Unlike
+ * `evaluateNodePrerequisite`, a verdict of `request_changes` or `block` is fine here (a repair or delta review reads it) and a
+ * stale approval does not matter: evidence is never an approval. Edges that gate (`depends_on`, `cwd_from`) still use the approval gate.
+ */
+export function evaluateEvidencePrerequisite(
+  node: PersistedPlanNode,
+  allNodes: Record<string, PersistedPlanNode>,
+  jobsById?: ReadonlyMap<string, JobRecord>,
   opts: { planId?: string } = {},
 ): NodePrerequisiteResult {
   const planNodes: Record<string, PersistedPlanNode> = Object.create(null);
   for (const id of Object.keys(allNodes)) planNodes[id] = allNodes[id];
   planNodes[node.id] = node;
   const { nodes } = overlayNodes(opts.planId, planNodes, Object.keys(planNodes), jobsById);
-  const reason = staleReviewReason(node.id, nodes.get(node.id)!, nodes);
-  return prerequisiteOf(node.id, nodes, reason === undefined ? new Map() : new Map([[node.id, reason]]));
+  return evidencePrerequisiteOf(node.id, nodes);
+}
+
+function evidencePrerequisiteOf(id: string, nodes: ReadonlyMap<string, NodeProgress>): NodePrerequisiteResult {
+  const { node, state } = nodes.get(id)!;
+  if (state.status && FAILED_STATUSES.has(state.status)) {
+    return { satisfied: false, reason: `Dependency ${node.id} ${state.status}.`, blocking: true };
+  }
+  if (state.status !== "completed") {
+    return { satisfied: false, reason: `Dependency ${node.id} is ${state.status ?? "pending"}.`, blocking: false };
+  }
+  if (node.output !== undefined && state.contract !== "valid") {
+    return state.contract === "missing" || state.contract === "invalid"
+      ? { satisfied: false, reason: `Dependency ${node.id} returned no valid ${node.output} contract.`, blocking: true }
+      : { satisfied: false, reason: `Dependency ${node.id} has no validated ${node.output} contract yet.`, blocking: false };
+  }
+  return { satisfied: true };
+}
+
+/**
+ * Whether the edge from a subtask to its producer `dependency` is evidence only, never an approval gate: the producer outputs a
+ * verdict and either the planner marked the edge (`evidence_only_inputs`: those edges also sit in `depends_on`, the effective
+ * DAG) or no gating edge (`depends_on`, `cwd_from`, judged candidates) names it. A repair or delta re-review reads a
+ * request_changes verdict through such an edge.
+ */
+export function isEvidenceOnlyEdge(
+  item: Pick<PersistedPlanNode, "depends_on" | "cwd_from" | "judge_candidates" | "evidence_only_inputs">,
+  dependency: string, producer: Pick<PersistedPlanNode, "output"> | undefined,
+): boolean {
+  if (producer?.output !== "verdict") return false;
+  if (item.evidence_only_inputs?.includes(dependency)) return true;
+  const gating = new Set([...(item.depends_on ?? []), ...(item.cwd_from ? [item.cwd_from] : []), ...(item.judge_candidates ?? [])]);
+  return !gating.has(dependency);
+}
+
+/** Every producer a node reads from: `depends_on`, `inputs`, `cwd_from` and judged candidates. */
+function producersOf(node: Pick<PersistedPlanNode, "depends_on" | "inputs" | "cwd_from" | "judge_candidates">): string[] {
+  return [...new Set([
+    ...(node.depends_on ?? []), ...(node.inputs ?? []).map(({ from }) => from),
+    ...(node.cwd_from ? [node.cwd_from] : []), ...(node.judge_candidates ?? []),
+  ])];
+}
+
+/**
+ * The stale review (one of `stale`) that still gates a node reading from `dependency`: `dependency` itself or any ancestor reached
+ * through APPROVAL edges only. An evidence-only edge (a repair or delta re-review reading a request_changes verdict) is never
+ * crossed, so the original verdict behind it cannot demand a fresh approval downstream. Both `computePlanProgress` and the runner's
+ * admission use this one walk, so "ready" and "may start" always agree.
+ */
+export function staleGatingAncestor(
+  nodes: Readonly<Record<string, PersistedPlanNode>>, dependency: string, stale: ReadonlySet<string>,
+): string | undefined {
+  const pending = [dependency];
+  const visited = new Set<string>();
+  while (pending.length > 0) {
+    const id = pending.pop()!;
+    if (stale.has(id)) return id;
+    if (visited.has(id) || !Object.hasOwn(nodes, id)) continue;
+    visited.add(id);
+    const node = nodes[id];
+    for (const producer of producersOf(node)) {
+      const producerNode = Object.hasOwn(nodes, producer) ? nodes[producer] : undefined;
+      if (!isEvidenceOnlyEdge(node, producer, producerNode)) pending.push(producer);
+    }
+  }
+  return undefined;
 }
 
 function visitDependencies(
@@ -1012,11 +1420,67 @@ function runAction(plan: PersistedPlanRecord, id: string, node: PersistedPlanNod
   };
 }
 
+/** A node that reviews or judges other work (the nodes whose rounds are counted). */
+export function isReviewNode(node: Pick<PersistedPlanNode, "output" | "mode" | "task_type">): boolean {
+  return node.output === "verdict" || (node.mode === "readonly" && getRoleDefinition(node.task_type)?.category === "review");
+}
+
+const MAX_ARTIFACT_CHAIN = 16;
+
+/**
+ * The logical artifact a node belongs to. A repair node that depends on review nodes continues the artifact those reviews
+ * checked, so every review round of one change (author, repair, repair again) shares one round budget under the author's ID.
+ */
+export function logicalArtifactId(nodes: Readonly<Record<string, PersistedPlanNode>>, id: string): string {
+  let current = id;
+  for (let step = 0; step < MAX_ARTIFACT_CHAIN; step++) {
+    const node = Object.hasOwn(nodes, current) ? nodes[current] : undefined;
+    if (!node || isReviewNode(node)) return current;
+    const reviewed = (node.depends_on ?? []).flatMap((dep) => {
+      const review = Object.hasOwn(nodes, dep) ? nodes[dep] : undefined;
+      if (!review || !isReviewNode(review)) return [];
+      return (review.depends_on ?? []).filter((upstream) => Object.hasOwn(nodes, upstream) && !isReviewNode(nodes[upstream]) &&
+        upstream !== current);
+    });
+    if (reviewed.length === 0) return current;
+    current = reviewed[0];
+  }
+  return current;
+}
+
+/**
+ * Artifacts out of review rounds: a new round was refused, or the cap was reached and a review of the latest version still
+ * blocks (a verdict that is not an approval) or went stale because the artifact changed again and would need another round.
+ */
+function exhaustedReviews(
+  plan: PersistedPlanRecord, nodes: ReadonlyMap<string, NodeProgress>, stale: ReadonlyMap<string, string>, cap: number,
+): string[] {
+  const exhausted: string[] = [];
+  for (const [artifactId, entry] of Object.entries(plan.review_rounds ?? {})) {
+    if (entry.refused === true) {
+      exhausted.push(artifactId);
+      continue;
+    }
+    if (entry.versions.length < cap) continue;
+    const latestJob = entry.versions.at(-1)?.split("|")[0];
+    const reviews = [...nodes.values()].filter(({ node }) => isReviewNode(node) &&
+      (node.depends_on ?? []).some((dep) => logicalArtifactId(plan.nodes, dep) === artifactId));
+    const blocking = reviews.some(({ node, state }) => stale.has(node.id) ||
+      (state.verdict_decision !== undefined && state.verdict_decision !== "approve" &&
+        Object.values(state.reviewed_upstream ?? {}).some((seen) => seen.job_id === latestJob)));
+    if (blocking) exhausted.push(artifactId);
+  }
+  return exhausted;
+}
+
 export function computePlanProgress(
-  plan: PersistedPlanRecord, jobsById?: ReadonlyMap<string, JobRecord>,
+  plan: PersistedPlanRecord, jobsById?: ReadonlyMap<string, JobRecord>, options: PlanProgressOptions = {},
 ): PlanProgressSummary {
   const { nodes, stalled } = overlayNodes(plan.plan_id, plan.nodes, plan.node_order, jobsById);
-  const stale = staleReviews(nodes);
+  const stale = staleReviews(nodes, options.currentFingerprints);
+  const cap = effectiveRoundCap(plan, options.maxReviewRounds);
+  const reviewExhausted = exhaustedReviews(plan, nodes, stale, cap);
+  const staleIds: ReadonlySet<string> = new Set(stale.keys());
   const progress: PlanProgressSummary = {
     plan_id: plan.plan_id, total_nodes: nodes.size, completed_nodes: 0, running_nodes: 0, queued_nodes: 0,
     failed_nodes: 0, pending_nodes: 0, waves: plan.waves.map((wave) => [...wave]), ready: [],
@@ -1084,8 +1548,13 @@ export function computePlanProgress(
     progress.pending_nodes++;
     const reasons: string[] = state.blocked_reason ? [state.blocked_reason] : [];
     for (const dep of node.depends_on ?? []) {
-      const prerequisite = prerequisiteOf(dep, nodes, stale);
-      if (prerequisite.satisfied) continue;
+      const prerequisite = edgePrerequisiteOf(node, dep, nodes, stale);
+      if (prerequisite.satisfied) {
+        // The same approval-edge walk the runner's admission applies: a stale review behind an approval edge still gates this node.
+        const staleAncestor = isEvidenceOnlyEdge(node, dep, nodes.get(dep)?.node) ? undefined : staleGatingAncestor(plan.nodes, dep, staleIds);
+        if (staleAncestor !== undefined) reasons.push(stale.get(staleAncestor) ?? `Review ${staleAncestor} is stale.`);
+        continue;
+      }
       // A missing dependency is not a node that failed; it is reported but never listed as failed_blocking.
       if (prerequisite.blocking && nodes.has(dep)) failedBlocking.add(dep);
       if (prerequisite.reason !== undefined) reasons.push(prerequisite.reason);
@@ -1095,8 +1564,10 @@ export function computePlanProgress(
   }
 
   // A stale review is suggested again once its own prerequisites hold; until then its dependents' reasons say why.
+  // No rerun is proposed for a review of an artifact that is out of rounds: that is an escalation, not a retry.
   const rerunnable = [...stale.keys()].filter((id) =>
-    (nodes.get(id)!.node.depends_on ?? []).every((dep) => prerequisiteOf(dep, nodes, stale).satisfied));
+    !(nodes.get(id)!.node.depends_on ?? []).some((dep) => reviewExhausted.includes(logicalArtifactId(plan.nodes, dep))) &&
+    (nodes.get(id)!.node.depends_on ?? []).every((dep) => edgePrerequisiteOf(nodes.get(id)!.node, dep, nodes, stale).satisfied));
   const runLimit = MAX_NEXT_ACTIONS - Number(integrationJobs.size > 0);
   for (const id of progress.ready.slice(0, runLimit)) {
     progress.next_actions.push(runAction(plan, id, nodes.get(id)!.node, "The subtask is ready and its prerequisites are complete."));
@@ -1112,5 +1583,10 @@ export function computePlanProgress(
     });
   }
   progress.failed_blocking = [...failedBlocking];
+  if (plan.review_rounds !== undefined && Object.keys(plan.review_rounds).length > 0) {
+    progress.review_rounds = Object.fromEntries(Object.entries(plan.review_rounds).map(([artifactId, entry]) =>
+      [artifactId, { round: Math.min(entry.versions.length, cap), max_rounds: cap }]));
+    progress.review_exhausted = reviewExhausted;
+  }
   return progress;
 }

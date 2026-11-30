@@ -24,6 +24,7 @@ import {
   compactUsage,
   degradedOrParseError,
   execProbe,
+  harnessLookup,
   exitedCleanly,
   healthNow,
   isForbiddenSandboxConfigOverride,
@@ -33,7 +34,9 @@ import {
   PARSER_BUFFER_LIMIT_BYTES,
   probeBinaryAndVersion,
   readOptionalConfigText,
+  resolveBinary,
   requireLaunch,
+  unwrapLauncher,
   streamWarnings,
   tryParseJson,
   writePrivateFile,
@@ -91,6 +94,81 @@ function codexUsage(usage: JsonObject): UsageStats | undefined {
 function errorMessageOf(event: JsonObject): string {
   if (isObject(event.error)) return asString(event.error.message) ?? JSON.stringify(event.error);
   return asString(event.message) ?? asString(event.error) ?? "unknown error";
+}
+
+/** Most distinct config notices kept as warnings per job. */
+const MAX_CONFIG_NOTICES = 4;
+/** The recorded Codex notice about the legacy `[features].multi_agent` flag, shortest accepted form first. */
+const MULTI_AGENT_DEPRECATION_SENTENCES: readonly string[] = [
+  "[features].multi_agent is deprecated.",
+  "It still controls the V1 fallback.",
+];
+const MULTI_AGENT_DEPRECATION_TAIL =
+  "[agents].enabled = false disables subagent tools even when the model selects a subagent version, unless [features].multi_agent_v2 is enabled.";
+const KNOWN_MULTI_AGENT_NOTICES: ReadonlySet<string> = new Set([
+  MULTI_AGENT_DEPRECATION_SENTENCES.join(" "),
+  [...MULTI_AGENT_DEPRECATION_SENTENCES, MULTI_AGENT_DEPRECATION_TAIL].join(" "),
+]);
+
+/**
+ * True only when the WHOLE message is the recorded deprecation notice Codex prints about the legacy `[features].multi_agent`
+ * setting (backticks and whitespace layout ignored). Any extra sentence, HTTP 429, or login/auth error makes it a real error.
+ */
+export function isCodexConfigNotice(message: string): boolean {
+  return KNOWN_MULTI_AGENT_NOTICES.has(message.replaceAll("`", "").replace(/\s+/g, " ").trim());
+}
+
+/** First Codex release whose `-c agents.enabled=false` switches subagents off; earlier ones know only `features.multi_agent`. */
+const AGENTS_ENABLED_MIN_VERSION: readonly [number, number, number] = [0, 160, 0];
+
+export interface CodexVersion {
+  core: [number, number, number];
+  /** Prerelease tag (`alpha.1` in `0.160.0-alpha.1`); a prerelease sorts before its own release. */
+  prerelease?: string;
+}
+
+/** The `major.minor.patch[-prerelease]` in a `codex --version` line, or undefined when there is none. */
+export function parseCodexVersionFull(text: string | undefined): CodexVersion | undefined {
+  const match = text === undefined ? null : /(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(text);
+  if (!match) return undefined;
+  return { core: [Number(match[1]), Number(match[2]), Number(match[3])], ...(match[4] ? { prerelease: match[4] } : {}) };
+}
+
+/** The `major.minor.patch` triple in a `codex --version` line, or undefined when there is none. */
+export function parseCodexVersion(text: string | undefined): [number, number, number] | undefined {
+  return parseCodexVersionFull(text)?.core;
+}
+
+/** True when the version is known and strictly older than `minimum`; `0.160.0-alpha.1` is older than `0.160.0`. */
+export function codexVersionBelow(version: string | undefined, minimum: readonly [number, number, number]): boolean {
+  const parsed = parseCodexVersionFull(version);
+  if (!parsed) return false;
+  for (let index = 0; index < minimum.length; index += 1) {
+    if (parsed.core[index] !== minimum[index]) return parsed.core[index] < minimum[index];
+  }
+  return parsed.prerelease !== undefined;
+}
+
+/** True unless the version is known and strictly older than 0.160.0; an unknown version is treated as modern. */
+export function codexSupportsAgentsEnabled(version: string | undefined): boolean {
+  return !codexVersionBelow(version, AGENTS_ENABLED_MIN_VERSION);
+}
+
+/** Most binaries whose probed version is remembered; the oldest entry is dropped first. */
+const MAX_PROBED_VERSIONS = 32;
+/** Versions seen by `probe`, per resolved binary path, so `buildInvocation` can pick the right off-switch without another process. */
+const probedVersions = new Map<string, string>();
+
+/** Remembers (or, when the version is unknown, forgets) the version probed for one binary; bounded, oldest first. */
+function rememberProbedVersion(binaryPath: string, version: string | undefined): void {
+  probedVersions.delete(binaryPath);
+  if (version === undefined) return;
+  probedVersions.set(binaryPath, version);
+  while (probedVersions.size > MAX_PROBED_VERSIONS) {
+    const oldest = probedVersions.keys().next();
+    if (oldest.done) break;
+    probedVersions.delete(oldest.value);
+  }
 }
 
 const MAX_FILE_CHANGES_PER_EVENT = 10;
@@ -151,6 +229,8 @@ class CodexStreamParser implements AdapterStreamParser {
   private lastAgentMessage = "";
   private readonly terminalErrors = new BoundedMessages();
   private readonly transientErrors = new BoundedMessages();
+  /** Deduplicated config notices (deprecations): reported as warnings, never as errors. */
+  private readonly configNotices = new Set<string>();
   private readonly actionEvents = new BoundedEventQueue<NormalizedActionEvent>();
   private readonly assistantTurns = new BoundedEventQueue<AssistantTurnEvent>();
   /** A tool item started or finished since the last reported assistant turn. */
@@ -198,14 +278,22 @@ class CodexStreamParser implements AdapterStreamParser {
       case "turn.failed":
         this.terminalErrors.push(errorMessageOf(event));
         break;
-      case "error":
-        this.transientErrors.push(errorMessageOf(event));
+      case "error": {
+        const message = errorMessageOf(event);
+        if (isCodexConfigNotice(message)) this.noteConfigNotice(message);
+        else this.transientErrors.push(message);
         break;
+      }
       case "item.completed": {
         const item = isObject(event.item) ? event.item : undefined;
         const itemType = item ? asString(item.type) ?? asString(item.item_type) : undefined;
         const text = item ? asString(item.text) : undefined;
-        if (itemType && AGENT_MESSAGE_TYPES.has(itemType) && text) {
+        if (item && itemType === "error") {
+          // Production Codex logs the config notice as a completed `error` item, not as a top-level error event.
+          const message = asString(item.message) ?? text;
+          if (message !== undefined && isCodexConfigNotice(message)) this.noteConfigNotice(message);
+          else this.transientErrors.push(message ?? "unknown error");
+        } else if (itemType && AGENT_MESSAGE_TYPES.has(itemType) && text) {
           // Kept as the answer fallback when the -o file is empty or missing; bounded like every parser buffer.
           // Redacted before it is cut, so a secret straddling the cut cannot leave a recognizable prefix behind.
           this.lastAgentMessage = truncateUtf8(redactSecrets(text), PARSER_BUFFER_LIMIT_BYTES).text;
@@ -221,6 +309,11 @@ class CodexStreamParser implements AdapterStreamParser {
       default:
         break;
     }
+  }
+
+  private noteConfigNotice(message: string): void {
+    if (this.configNotices.size >= MAX_CONFIG_NOTICES) return;
+    this.configNotices.add(truncateUtf8(redactSecrets(message.trim()), MAX_TRANSIENT_WARNING_BYTES).text);
   }
 
   checkpoint(): ProgressCheckpoint {
@@ -295,6 +388,7 @@ class CodexStreamParser implements AdapterStreamParser {
 
   finish(input: FinishParseInput): ParsedAdapterResult {
     const warnings = streamWarnings(input);
+    for (const notice of this.configNotices) warnings.push(`Codex config notice: ${notice}`);
     const fileText = input.outputFileContent?.trim() ? input.outputFileContent : "";
     const summary = fileText || this.lastAgentMessage;
     const transient = this.transientErrors.values();
@@ -926,12 +1020,13 @@ function hasMultiAgentV2(keys: readonly string[] | undefined): boolean {
 }
 
 /** Only lowers native subagent limits for this job; the user's config file is never touched. */
-function nativeSubagentArgs(control: BuildInvocationInput["nativeSubagents"]): string[] {
+export function nativeSubagentArgs(control: BuildInvocationInput["nativeSubagents"], codexVersion?: string): string[] {
   if (!control) return [];
   // A depth of 0 means no subagents at all, so it is enforced like the "off" policy even when the user's config states no depth.
   if (control.policy === "off" || control.maxDepth === 0) {
     return [
-      "-c", "features.multi_agent=false",
+      // `agents.enabled` replaces the deprecated `features.multi_agent`; only a CLI that predates it still needs the old key.
+      "-c", codexSupportsAgentsEnabled(codexVersion) ? "agents.enabled=false" : "features.multi_agent=false",
       ...(hasMultiAgentV2(control.discoveredKeys) ? ["-c", "features.multi_agent_v2.enabled=false"] : []),
     ];
   }
@@ -963,8 +1058,13 @@ export class CodexAdapter implements CliAdapter {
     const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     const base = { harnessId, harness, driver: this.driver, securityGuarantees: this.securityGuarantees, executionEnvelopes: this.executionEnvelopes };
     const binary = await probeBinaryAndVersion(base, timeoutMs);
-    if (binary.health) return binary.health;
+    if (binary.health) {
+      // A failed `--version` run leaves the binary's version unknown: a stale cached one must not keep choosing flags.
+      if (binary.binaryPath !== undefined) rememberProbedVersion(binary.binaryPath, undefined);
+      return binary.health;
+    }
 
+    rememberProbedVersion(binary.binaryPath!, binary.version);
     const login = await execProbe(binary.binaryPath!, ["login", "status"], timeoutMs);
     const output = `${login.stdout}\n${login.stderr}`;
     let authStatus: HarnessHealth["auth_status"] = "unknown";
@@ -1014,7 +1114,9 @@ export class CodexAdapter implements CliAdapter {
       writeForbidden: FORBIDDEN_SANDBOX_ARGS,
       forbiddenConfigKey: isForbiddenSandboxConfigOverride,
     });
-    const launch = requireLaunch(input.harness.binary);
+    // Resolved once: the launch command and the version lookup below must describe the same binary even if PATH changes mid-call.
+    const resolvedBinary = resolveBinary(input.harness.binary, harnessLookup());
+    const launch = resolvedBinary === undefined ? requireLaunch(input.harness.binary) : unwrapLauncher(resolvedBinary);
     // Pre-create the -o file with 0600 so Codex overwrites it without widening permissions.
     const outputFile = await writePrivateFile(input.jobDir, LAST_MESSAGE_FILE, "");
 
@@ -1048,7 +1150,7 @@ export class CodexAdapter implements CliAdapter {
     const mcpArgs = await mcpServersArgs(input, warnings, extraArgsSelection);
     if (!input.isGitRepo) args.push("--skip-git-repo-check");
     if (input.systemContext) args.push("-c", `developer_instructions=${JSON.stringify(input.systemContext)}`);
-    args.push(...nativeSubagentArgs(input.nativeSubagents));
+    args.push(...nativeSubagentArgs(input.nativeSubagents, probedVersions.get(resolvedBinary ?? launch.command)));
     // The MCP overrides come after the user's own `-c` overrides, so a later `profiles={...}` table cannot replace them.
     args.push(...userArgs, ...mcpArgs, "-");
 

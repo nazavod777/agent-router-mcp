@@ -7,7 +7,7 @@ import { redactSecrets } from "../logging.js";
 import type { FieldProvenance } from "../types.js";
 import { getDefaultCatalogPath, getUserConfigPath } from "./paths.js";
 import {
-  CatalogSchema, HarnessSchema, HarnessUnsetSchema, ModelSchema, ModelUnsetSchema, OverridesSchema, PresetSchema,
+  CatalogSchema, HarnessSchema, HarnessUnsetSchema, ModelLatencySchema, ModelSchema, ModelUnsetSchema, OverridesSchema, PresetSchema,
 } from "./schema.js";
 import type { Catalog, ConfigOverrides, HarnessConfig, ModelConfig, PresetConfig } from "./schema.js";
 
@@ -466,6 +466,7 @@ interface WellFormedOverrides {
   harnesses: Record<string, Table>;
   models: Record<string, Table>;
   presets: Record<string, Table>;
+  latency?: Record<string, unknown>;
 }
 
 function malformedProblem(section: QuarantineSection, id: string, value: unknown): string | undefined {
@@ -498,7 +499,25 @@ function wellFormedOverrides(overrides: ConfigOverrides, policy: InvalidEntityPo
     harnesses: clean<Table>("harnesses", overrides.harnesses),
     models: clean<Table>("models", overrides.models),
     presets: clean<Table>("presets", overrides.presets),
+    ...(overrides.latency !== undefined ? { latency: overrides.latency } : {}),
   };
+}
+
+/**
+ * Latency hints by model id: the catalog's table with the user's entries on top. A hint is only a planning aid, so an
+ * entry that is not a valid latency table (or uses a reserved name) is left out instead of failing the config.
+ */
+function mergeLatency(catalog: Catalog["latency"], user: Record<string, unknown> | undefined): Catalog["latency"] {
+  if (catalog === undefined && user === undefined) return undefined;
+  const merged: NonNullable<Catalog["latency"]> = {};
+  const put = (id: string, value: unknown): void => {
+    const parsed = ModelLatencySchema.safeParse(value);
+    if (isReservedKey(id) || !parsed.success) return;
+    Object.defineProperty(merged, id, { value: parsed.data, enumerable: true, writable: true, configurable: true });
+  };
+  for (const [id, value] of Object.entries(catalog ?? {})) put(id, value);
+  for (const [id, value] of Object.entries(user ?? {})) put(id, value);
+  return merged;
 }
 
 /** Why a user alias cannot be used: it loops, or it does not end at a model. Shadowed aliases (a model has the ID) never apply. */
@@ -561,8 +580,10 @@ function resolveOnce(defaults: Catalog, rawOverrides: ConfigOverrides, options: 
     for (const role of Object.values(preset.roles)) role.model = resolveModelAlias(role.model, head.aliases, models.entities);
   }
 
+  const latency = mergeLatency(defaults.latency, overrides.latency);
   return {
     ...head,
+    ...(latency !== undefined ? { latency } : {}),
     harnesses: addProvenance(harnesses.entities, defaults.harnesses, harnesses.overrides),
     models: addProvenance(models.entities, defaults.models, models.overrides),
     presets: addProvenance(presets.entities, defaults.presets, presets.overrides),

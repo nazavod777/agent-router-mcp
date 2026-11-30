@@ -59,6 +59,10 @@ export const FindingsSchema = z.object({
 // --- verdict --------------------------------------------------------------------------------------------------------
 
 export const VERDICT_DECISIONS = ["approve", "request_changes", "block"] as const;
+/** Severity of one must_fix item, strongest first; "low" and "advisory" never block an approval unless `blocking` says so. */
+export const MUST_FIX_SEVERITIES = ["critical", "high", "medium", "low", "advisory"] as const;
+export type MustFixSeverity = (typeof MUST_FIX_SEVERITIES)[number];
+const NON_BLOCKING_SEVERITIES: ReadonlySet<string> = new Set<MustFixSeverity>(["low", "advisory"]);
 
 export const VerdictSchema = z.object({
   decision: z.enum(VERDICT_DECISIONS),
@@ -69,6 +73,10 @@ export const VerdictSchema = z.object({
     file: nonEmpty(1024).optional(),
     line: lineNumber().optional(),
     description: nonEmpty(),
+    /** Optional so legacy items (description only) stay valid; such an item always blocks. */
+    severity: z.enum(MUST_FIX_SEVERITIES).optional(),
+    /** An explicit flag wins over the severity default. */
+    blocking: z.boolean().optional(),
   })).max(MAX_LIST_ITEMS),
   spec_gaps: textList().optional(),
   extra_scope: textList().optional(),
@@ -136,6 +144,25 @@ export const JudgeSchema = z.object({
 
 export type FindingsContract = z.output<typeof FindingsSchema>;
 export type VerdictContract = z.output<typeof VerdictSchema>;
+export type MustFixItem = VerdictContract["must_fix"][number];
+
+/**
+ * Whether a must_fix item blocks approval. An explicit `blocking` wins; otherwise "low" and "advisory" severities are
+ * advisory and everything else, including a legacy item with neither field, blocks.
+ */
+export function isBlockingMustFix(item: Pick<MustFixItem, "severity" | "blocking">): boolean {
+  if (item.blocking !== undefined) return item.blocking;
+  return item.severity === undefined || !NON_BLOCKING_SEVERITIES.has(item.severity);
+}
+
+/** Number of blocking must_fix items in a validated verdict, or 0 for anything that is not a verdict payload. */
+export function openBlockingCount(structured: unknown): number {
+  if (typeof structured !== "object" || structured === null || !("must_fix" in structured)) return 0;
+  const items = (structured as { must_fix?: unknown }).must_fix;
+  if (!Array.isArray(items)) return 0;
+  return items.filter((item) => typeof item === "object" && item !== null
+    ? isBlockingMustFix(item as MustFixItem) : typeof item === "string" && item.length > 0).length;
+}
 export type PatchReportContract = z.output<typeof PatchReportSchema>;
 export type PlanContract = z.output<typeof PlanSchema>;
 export type JudgeContract = z.output<typeof JudgeSchema>;
@@ -173,9 +200,11 @@ const CONTRACT_SHAPES: Record<ContractKind, string> = {
   ].join(""),
   verdict: [
     '{"decision":"approve|request_changes|block","reasons":["why"],',
-    '"must_fix":[{"id":"M1","requirement_id":"R1","file":"path","line":12,"description":"what to change"}],',
+    '"must_fix":[{"id":"M1","requirement_id":"R1","file":"path","line":12,"severity":"critical|high|medium|low|advisory",',
+    '"blocking":true,"description":"what to change"}],',
     '"spec_gaps":["requirement not met"],"extra_scope":["change nobody asked for"]}',
-    "Optional: must_fix[].id, requirement_id, file, line, spec_gaps, extra_scope.",
+    "Optional: must_fix[].id, requirement_id, file, line, severity, blocking, spec_gaps, extra_scope.",
+    'A must_fix item without severity and blocking counts as blocking; "approve" is refused while any blocking item is open.',
   ].join(""),
   patch_report: [
     '{"files_changed":["path"],"requirements_covered":["R1"],"checks_run":["npm test"],',
@@ -432,6 +461,16 @@ function judgeDomainErrors(judge: JudgeContract, expectedLabels: readonly string
   return errors;
 }
 
+/** An approval can never coexist with an open blocking must_fix: the server, not the reviewer's prose, decides. */
+function verdictDomainErrors(verdict: VerdictContract): string[] {
+  if (verdict.decision !== "approve") return [];
+  const blocking = verdict.must_fix.filter(isBlockingMustFix).length;
+  return blocking === 0 ? [] : [
+    `decision: "approve" is not allowed while ${blocking} blocking must_fix item(s) are open; ` +
+    'use "request_changes", or mark an item blocking:false / severity "low" or "advisory" when it does not block',
+  ];
+}
+
 function validateValue(
   kind: ContractKind,
   value: unknown,
@@ -442,6 +481,10 @@ function validateValue(
   if (!parsed.success) return { status: "invalid", errors: formatIssues(parsed.error, redact) };
   if (kind === "judge") {
     const errors = judgeDomainErrors(parsed.data as JudgeContract, options.expectedLabels);
+    if (errors.length) return invalid(errors, redact);
+  }
+  if (kind === "verdict") {
+    const errors = verdictDomainErrors(parsed.data as VerdictContract);
     if (errors.length) return invalid(errors, redact);
   }
   return { status: "valid", structured: parsed.data };

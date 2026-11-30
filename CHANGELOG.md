@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+Strict `CONTENT_REFUSAL` handling with prospective review slicing, workflow review modes and risk-tier floors, subtask complexity routing, opt-in dirty worktree snapshots with snapshot-aware integration, dependency seeding, review-round caps, quorum waits, progress-gated deadline extensions, and Codex hardening.
+
+### Added
+
+- **Strict `CONTENT_REFUSAL` Handling & Prospective Review Slicing (Option B)**: first-class `CONTENT_REFUSAL` failure class (classified ahead of `MODEL_UNSUPPORTED`) with zero harness cooldown and `retry_same_model: false`; `remediation: "reroute_independent_once"` allows one atomic, ledger-locked reroute to an independent vendor that excludes the refusing vendor and the actual reviewed-artifact author vendor(s), failing closed on stale bindings and deleted metadata (otherwise `remediation: "stop"`). No reactive auto-sharding; instead `orch_plan_preview` emits deterministic, content-agnostic plan-time `suggested_slicing` (up to 3 disjoint slices plus a `<id>.invariants` node) for wide review scopes.
+- **Workflow Review Modes, Risk-Tier Floor & Subtask Complexity Routing**: `workflow.review_mode` (`sequential` | `parallel` | `unified`) and `workflow.tier` (`fast` | `standard` | `high_stakes`; default modes `unified` / `parallel` / `sequential`) with a server-computed minimum tier floor for critical paths and subtrees (`src/mcp/**`, `src/types.ts`, `src/config/schema.ts`, `src/runtime/runner.ts`, `src/runtime/integrate.ts`, `src/runtime/guard.ts`, `src/runtime/plan-ledger.ts`, `src/drivers.ts`, …) that keeps the sequential spec gate on `high_stakes`; `subtasks[].complexity` (`fast` | `standard` | `deep`) shifts effort by default, may also change the model when `effort_tiers` is configured, and never applies to the `review`, `spec_review`, `security`, and `judge` roles; `evidence_only_inputs` separates evidence verdict edges from approval gates through `auto_advance`; built-in `DEFAULT_MODEL_LATENCY` merged with an optional `[latency]` config table emits a warn-only `wave_floor_p50` (shed under tight compact budgets), plus warn-only preview hints.
+- **Opt-In Dirty Worktree Snapshots, Snapshot-Aware `orch_integrate` & Dependency Seeding**: `defaults.dirty_worktree_snapshot` (default `false`) starts worktree jobs from a `snapshotTree` commit of the dirty working state with byte-preserving Git settings, private temporary object-directory staging, racy-git index timestamp preservation, and fail-closed checks for recursive submodules and filter/encoding attributes (invariants I1–I6). `orch_integrate` re-snapshots under `withRepoLock` against TOCTOU races, detects dirty overlap by blob equality, and retains `refs/orch/undo/<id>` with symlink-safe `--no-deref` retention pruning and a persisted repo registry (honoring `run_retention_days = 0`). Opt-in `defaults.worktree_seed` (default `[]`) seeds gitignored dependency directories (reflink-only for `write`, symlink allowed for `readonly`, never hardlinks) with canonical source re-verification, exclude-file isolation, and a per-worktree `CARGO_TARGET_DIR`.
+- **Runtime Controls, Quorum Waits, Review Cap & Telemetry**: `defaults.max_review_rounds` (default 3) with `REVIEW_EXHAUSTED`, fail-closed artifact-fingerprint binding, and compact-budget preservation; `until: "quorum"` in `orch_status` and `agrmcp wait --until quorum` with verified readonly membership, host-vendor exclusion, and straggler grace; progress-gated write deadline extensions (`defaults.max_extensions`, default 2) with per-path in-scope mtime checks, a deadline-probe skip for non-extendable jobs, and warn-only `budget_pressure`; per-job `phase_timings` and post-reroute `selection_source`; per-subtask `native_subagents`, propagated to shards and tournament candidates with ecosystem-enforcement warnings.
+- **Codex Hardening & Tier-1 Protocol Alignment**: Codex receives `agents.enabled=false` when `native_subagents = "off"`; the exact `[features].multi_agent` deprecation notice is filtered out of transient/fatal error classification and reported as a warning; `agrmcp doctor` prints a version-aware migration hint for legacy `[features].multi_agent`; `skills/orchestrate/SKILL.md`, MCP server instructions, and `docs/AI_AGENT_GUIDE.md` share synchronized protocol rules (batch waits, single-owner verification, delta-review scoping).
+- **Expanded Offline Test Suite**: grown to **85 files and 4,651 tests** (+495 tests over `v0.3.1`'s 4,156 in 80 files; +543 over `v0.3.0`'s 4,108).
+
+### Fixed
+
+- Provider content refusals are classified as `CONTENT_REFUSAL` before `MODEL_UNSUPPORTED`, so they no longer trigger a model cooldown or same-model retries; reroutes after a refusal can no longer land on the refusing vendor or an author vendor.
+- Codex's `[features].multi_agent` deprecation notice is no longer misread as a transient or fatal error.
+- An independent reviewer search skips a ready candidate that cannot honour the requested effort and keeps looking, instead of ending on an unusable route.
+- A synchronous `client_request_id` duplicate no longer holds the request gate while it waits for the job, so a concurrent `async: true` duplicate returns the `job_id` at once.
+- `agrmcp wait --until quorum` confirms the exit against a fresh metadata read and never falls back to a stale terminal snapshot when a job's `meta.json` is missing or unparsable; the confirmation reads every job into a private snapshot (never skipped because a concurrent poll just cached it) and decides from that snapshot alone.
+- A ready preset model that cannot honour an explicit `override.effort` (for example a default-only model asked for `high`) no longer fails with `MODEL_UNSUPPORTED` while another ready model supports the effort; the planner selects that model and notes why.
+- Write-progress detection lists changed paths by name from `git status` (scope-limited when even that overflows) instead of a full `git diff`, keeps the 128 MiB fingerprint budget strict (symbolic links included: no `readlink` once it is spent), narrows an overflowing listing by the static directory prefixes of the scope (brace globs such as `src/runtime/*.{ts,js}` stay exact through `matchesScope`), skips out-of-scope paths before they spend it, and never reads a signature change between different hashing algorithms as an edit.
+
 ## [0.3.1] - 2026-11-30
 
 ### Added
@@ -110,7 +133,8 @@ First open-source release.
 - Settings UI: loopback-only binding, `Host` validation, one-time bootstrap token with a 5-minute TTL, `HttpOnly; SameSite=Strict` cookie, `Sec-Fetch-Site: same-origin`, and an `X-Orch-Token` required on all `/api/*` calls.
 - Zero telemetry: no outbound network requests from the router itself.
 
-[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/nazavod777/agent-router-mcp/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.1.1...v0.2.0

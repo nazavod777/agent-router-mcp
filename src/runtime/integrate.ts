@@ -5,15 +5,15 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { getLocksDir } from "../config/paths.js";
 import { createSecretRedactor } from "../logging.js";
-import type { ErrorCode, StructuredError, VerificationEvidence, WorktreeInfo } from "../types.js";
+import type { ErrorCode, StructuredError, VerificationEvidence, WorktreeInfo, WorktreeSnapshotInfo } from "../types.js";
 import {
   deleteEnvValue, filterOverrides, gitInvocation, IGNORE_SUBMODULES, isInsidePath,
   isolatedGitEnvironment, NULL_DEVICE, setEnvValue,
 } from "./guard.js";
 import { redactionLookahead, truncateUtf8 } from "./output.js";
 import {
-  captureWorktreeArtifact, createWorktree, readWorktreeManifest, removeWorktree,
-  verifyWorktreeIdentity, withRepoLock,
+  captureWorktreeArtifact, commitDateEnv, createWorktree, readWorktreeManifest, registerOrchRefRepository, removeWorktree,
+  snapshotTree, UNDO_REF_PREFIX, verifyWorktreeIdentity, withRepoLock, type SnapshotTreeResult,
 } from "./worktree.js";
 
 const GIT_TIMEOUT_MS = 30_000;
@@ -111,6 +111,11 @@ interface Artifact {
   base: string;
   result: string;
   digest: string;
+  /**
+   * The dirty-checkout snapshot the worktree starts from, read from its ownership manifest (never from the caller's
+   * descriptor, which a persisted stage may have lost): its commit is `base`.
+   */
+  snapshot?: WorktreeSnapshotInfo;
 }
 
 interface GitContext {
@@ -276,6 +281,10 @@ async function candidateArtifact(
   const mismatch = await verifyWorktreeIdentity(worktree, commonDir);
   if (mismatch) throw new Error(`Worktree identity check failed: ${mismatch}.`);
   const base = worktree.base_commit;
+  if ((worktree.snapshot && (worktree.snapshot.commit !== base || manifest.snapshot?.commit !== base ||
+      worktree.snapshot.tree !== manifest.snapshot.tree)) || (manifest.snapshot && manifest.snapshot.commit !== base)) {
+    throw new Error("Worktree snapshot does not match its base commit.");
+  }
   const recorded = worktree.result_commit ?? manifest.resultCommit;
   if (!OBJECT_ID.test(base) || (recorded !== undefined && !OBJECT_ID.test(recorded))) {
     throw new Error("Worktree artifact has an invalid commit ID.");
@@ -314,7 +323,7 @@ async function candidateArtifact(
   if (entries.some((entry, index) => index % 2 === 0 && /^:(?:160000 |[0-7]{6} 160000 )/.test(entry))) {
     throw new Error("Changes to Git submodule entries cannot be integrated.");
   }
-  return { base, result, digest };
+  return { base, result, digest, ...(manifest.snapshot && { snapshot: manifest.snapshot }) };
 }
 
 function artifactContext(candidate: IntegrationCandidate, options: Pick<TargetOptions, "signal" | "extraSecrets">): GitContext {
@@ -384,6 +393,67 @@ function overlappingPaths(left: readonly string[], right: readonly string[], ign
     for (const parent of parents(candidate)) if (paths.has(parent)) return true;
     return false;
   });
+}
+
+/** What a path holds: `absent`, a blob (`file <id>` or `link <id>`), or `other` (a directory or gitlink, never equal). */
+type PathContent = "absent" | "other" | `${"file" | "link"} ${string}`;
+
+/** Content of `path` in `commit`, matching each path component case-insensitively when the target ignores case. */
+async function committedContent(context: GitContext, commit: string, path: string, ignoreCase: boolean): Promise<PathContent> {
+  let tree = await objectId(context, `${commit}^{tree}`);
+  const components = path.split("/");
+  for (const [index, component] of components.entries()) {
+    const entries = nulFields(await gitOutput(context, ["ls-tree", "-z", "--full-tree", tree], { maxBytes: MAX_PATCH_BYTES }));
+    const parsed = entries.map((entry) => {
+      const tab = entry.indexOf("\t");
+      const [mode, type, oid] = entry.slice(0, tab).split(" ");
+      return { mode, type, oid, name: entry.slice(tab + 1) };
+    });
+    const match = parsed.find((entry) => entry.name === component) ??
+      (ignoreCase ? parsed.find((entry) => entry.name.toLowerCase() === component.toLowerCase()) : undefined);
+    if (!match) return "absent";
+    if (index === components.length - 1) {
+      if (match.type !== "blob") return "other";
+      return `${match.mode === "120000" ? "link" : "file"} ${match.oid}`;
+    }
+    if (match.type !== "tree") return "absent";
+    tree = match.oid;
+  }
+  return "absent";
+}
+
+/**
+ * I9: of the target's dirty paths that overlap a snapshot-based candidate, the ones that still refuse it. A dirty path is
+ * allowed only when its content in the target's frozen working state (`frozenCommit`) equals the candidate snapshot's
+ * content there, matching path case as the target does: the candidate then started from exactly what the target holds.
+ */
+async function refusedSnapshotOverlap(
+  context: GitContext, overlap: readonly string[], snapshot: WorktreeSnapshotInfo, ignoreCase: boolean, frozenCommit: string,
+): Promise<string[]> {
+  const refused: string[] = [];
+  for (const path of overlap) {
+    const [current, recorded] = await Promise.all([
+      committedContent(context, frozenCommit, path, ignoreCase), committedContent(context, snapshot.commit, path, ignoreCase),
+    ]);
+    if (current === "other" || current !== recorded) refused.push(path);
+  }
+  return refused;
+}
+
+/** The target's working state frozen as a snapshot, with the dirty paths check and stage both judge overlaps by. */
+interface FrozenTarget {
+  snapshot: WorktreeSnapshotInfo;
+  dirty: string[];
+}
+
+/**
+ * M5: the ONE dirty-path definition of a snapshot-based check and stage: every path `git status` reported when the
+ * snapshot was taken (staged, index-only and working-tree edits, untracked files), plus every path the frozen tree
+ * changes from HEAD. An index-only edit whose working bytes equal HEAD is dirty here, though the frozen tree equals HEAD.
+ */
+async function frozenTarget(context: GitContext, taken: Extract<SnapshotTreeResult, { ok: true }>): Promise<FrozenTarget> {
+  const changed = taken.cleanHead ? [] : await changedPaths(context, taken.snapshot.head, taken.snapshot.commit);
+  return { snapshot: taken.snapshot, dirty: [...new Set([...taken.dirtyPaths, ...changed])].sort() };
 }
 
 async function binaryPatch(context: GitContext, base: string, result: string): Promise<Buffer> {
@@ -486,39 +556,83 @@ function initialCheck(candidate: IntegrationCandidate): CandidateCheckInfo {
 
 export async function checkIntegration(options: CheckOptions): Promise<IntegrationCheckResult> {
   const context = await targetContext(options);
-  const [target_head, dirty, hidden, ignoreCase] = await Promise.all([
-    objectId(context, "HEAD^{commit}"), targetChanges(context), hiddenTrackedPaths(context), ignoresPathCase(context),
-  ]);
-  const protectedPaths = [...new Set([...dirty, ...hidden])].sort();
-  const survivors: { artifact: Artifact; check: CandidateCheckInfo }[] = [];
+  const [target_head, ignoreCase] = await Promise.all([objectId(context, "HEAD^{commit}"), ignoresPathCase(context)]);
   const candidates: CandidateCheckInfo[] = [];
   const conflicts: IntegrationCheckResult["conflicts"] = [];
   const redact = createSecretRedactor(options.extraSecrets);
+  const survivors: { artifact: Artifact; check: CandidateCheckInfo; target: string }[] = [];
+
+  // First every candidate's artifact and changes; only then is it known whether the batch is snapshot-aware.
+  const inspected: ({ artifact: Artifact; changes: ChangeInfo } | undefined)[] = [];
   for (const candidate of options.candidates) {
     options.signal?.throwIfAborted();
-    let check = initialCheck(candidate);
+    const check = initialCheck(candidate);
     try {
       const source = artifactContext(candidate, options);
       const artifact = await candidateArtifact(candidate, source, context.commonDir);
-      const changes = await inspectChanges(source, artifact);
-      const dirty_overlap_paths = overlappingPaths(protectedPaths, changes.changed_files, ignoreCase);
-      check = {
-        ...check, ...changes, candidate_sha: artifact.result, artifact_digest: artifact.digest,
-        dirty_overlap_paths,
-        ...(dirty_overlap_paths.length ? { reason: "The target has local changes at candidate paths." } : {}),
-      };
-      survivors.push({ artifact, check });
+      inspected.push({ artifact, changes: await inspectChanges(source, artifact) });
     } catch (error) {
       options.signal?.throwIfAborted();
       check.reason = redact(errorMessage(error));
+      inspected.push(undefined);
     }
     candidates.push(check);
+  }
+
+  // M5: a batch with any snapshot-based candidate stages onto the target's working state frozen as a snapshot (without a
+  // ref here; stage takes its own), so EVERY candidate, snapshot-based or plain, is judged by that one frozen dirty-path
+  // set, exactly as `stageIntegration` judges it (a mode-only edit under core.filemode=false is dirty in both). The
+  // dirty paths come from the freezing mechanism itself: its streaming index check replaces `ls-files -v`, whose whole
+  // output a large index could push past the output buffer before anything was frozen.
+  let frozen: FrozenTarget | undefined;
+  let freezeFailure: string | undefined;
+  let protectedPaths: string[] = [];
+  let dirty: string[] = [];
+  if (inspected.some((item) => item?.artifact.snapshot)) {
+    try {
+      const taken = await snapshotTree(context.cwd, { createRef: false, locksDir: options.locksDir, signal: options.signal });
+      if (!taken.ok) throw new Error(`The target checkout cannot be snapshotted: ${taken.warning}`);
+      frozen = await frozenTarget(context, taken);
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      freezeFailure = redact(errorMessage(error));
+      dirty = await targetChanges(context).catch(() => []); // Only the unrelated-dirty count is reported from it.
+    }
+  } else {
+    const [changed, hidden] = await Promise.all([targetChanges(context), hiddenTrackedPaths(context)]);
+    dirty = changed;
+    protectedPaths = [...new Set([...changed, ...hidden])].sort();
+  }
+  for (const [index, item] of inspected.entries()) {
+    if (!item) continue;
+    if (freezeFailure !== undefined) {
+      candidates[index].reason = freezeFailure; // No frozen state to judge by: no candidate of the batch is ready.
+      continue;
+    }
+    const { artifact, changes } = item;
+    let dirty_overlap_paths: string[];
+    let target = target_head;
+    if (frozen) {
+      target = frozen.snapshot.commit;
+      const overlap = overlappingPaths(frozen.dirty, changes.changed_files, ignoreCase);
+      dirty_overlap_paths = artifact.snapshot
+        ? await refusedSnapshotOverlap(context, overlap, artifact.snapshot, ignoreCase, frozen.snapshot.commit) : overlap;
+    } else {
+      dirty_overlap_paths = overlappingPaths(protectedPaths, changes.changed_files, ignoreCase);
+    }
+    const check = {
+      ...candidates[index], ...changes, candidate_sha: artifact.result, artifact_digest: artifact.digest,
+      dirty_overlap_paths,
+      ...(dirty_overlap_paths.length ? { reason: "The target has local changes at candidate paths." } : {}),
+    };
+    candidates[index] = check;
+    survivors.push({ artifact, check, target });
   }
   if (survivors.length) {
     const scratch = await mergeScratch(context.commonDir);
     try {
-      for (const { artifact, check } of survivors) {
-        const conflict = await mergeConflict(context, target_head, artifact, check.changed_files, scratch, ignoreCase);
+      for (const { artifact, check, target } of survivors) {
+        const conflict = await mergeConflict(context, target, artifact, check.changed_files, scratch, ignoreCase);
         check.conflicts_with_target = conflict.conflict;
         check.conflicting_paths = conflict.paths;
         if (conflict.conflict && !check.reason) check.reason = "The candidate conflicts with the target HEAD.";
@@ -546,10 +660,11 @@ export async function checkIntegration(options: CheckOptions): Promise<Integrati
     }
   }
   const related = new Set(candidates.flatMap((candidate) => candidate.dirty_overlap_paths));
-  const dirty_target_paths = protectedPaths.filter((path) => related.has(path));
+  const allDirty = [...new Set([...dirty, ...(frozen?.dirty ?? [])])];
+  const dirty_target_paths = [...new Set([...protectedPaths, ...(frozen?.dirty ?? [])])].sort().filter((path) => related.has(path));
   return {
     ok: candidates.length > 0 && candidates.every((candidate) => candidate.ready) && conflicts.length === 0,
-    target_head, dirty_target_paths, unrelated_dirty_count: dirty.filter((path) => !related.has(path)).length,
+    target_head, dirty_target_paths, unrelated_dirty_count: allDirty.filter((path) => !related.has(path)).length,
     conflicts, candidates,
   };
 }
@@ -567,6 +682,10 @@ export type IntegrationStageResult = {
   has_binary_files: boolean;
   applied_job_ids: string[];
   worktree: WorktreeInfo;
+  /** Snapshot-based stage only: the tree of the target's working state the stage starts from (apply requires it again). */
+  base_snapshot_tree?: string;
+  /** Snapshot-based stage only: the commit freezing that working state (`base_commit`). */
+  base_snapshot_commit?: string;
 } | {
   ok: false;
   error_code: "INTEGRATION_CONFLICT";
@@ -623,6 +742,52 @@ async function removeStage(worktree: WorktreeInfo, context: GitContext, options:
   return createSecretRedactor(context.extraSecrets)([abortError, removed.reason ?? "Stage worktree was not removed."].filter(Boolean).join(" "));
 }
 
+/** Deletes a snapshot ref this module created, only while it still names the snapshot commit. */
+async function dropSnapshotRef(context: GitContext, snapshot: WorktreeSnapshotInfo | undefined): Promise<void> {
+  if (!snapshot?.ref) return;
+  // `--no-deref`: a symbolic ref at this name is deleted itself, never the branch it points at (R1).
+  await runGit({ ...context, signal: undefined }, ["update-ref", "--no-deref", "-d", snapshot.ref, snapshot.commit]).catch(() => {});
+}
+
+/**
+ * I7: freezes the target's working state as S_now (under the repository lock), so the stage merges candidates onto
+ * exactly what the target holds. A dirty path (see `frozenTarget`) a candidate changes is refused unless it is a
+ * snapshot-based candidate whose snapshot content equals S_now's (I9); hidden index entries make the snapshot fall back.
+ */
+async function stageBaseSnapshot(
+  context: GitContext, options: CheckOptions & { integrationId: string },
+  candidates: readonly { candidate: IntegrationCandidate; artifact: Artifact }[],
+): Promise<WorktreeSnapshotInfo> {
+  const taken = await snapshotTree(context.cwd, {
+    snapshotId: options.integrationId, locksDir: options.locksDir, signal: options.signal, jobId: options.integrationId,
+  });
+  if (!taken.ok) {
+    throw failure("TARGET_DIRTY", `The target checkout cannot be snapshotted for integration: ${taken.warning}`, {
+      fallback_reason: taken.fallbackReason,
+    });
+  }
+  const snapshot = taken.snapshot;
+  try {
+    const ignoreCase = await ignoresPathCase(context);
+    const { dirty } = await frozenTarget(context, taken);
+    for (const { candidate, artifact } of candidates) {
+      const changed = await changedPaths(artifactContext(candidate, options), artifact.base, artifact.result);
+      const overlap = overlappingPaths(dirty, changed, ignoreCase);
+      const refused = artifact.snapshot
+        ? await refusedSnapshotOverlap(context, overlap, artifact.snapshot, ignoreCase, snapshot.commit) : overlap;
+      if (refused.length) {
+        throw failure("TARGET_DIRTY", "The target has local changes at candidate paths that differ from the candidate's base.", {
+          job_id: candidate.job_id, dirty_paths: refused,
+        });
+      }
+    }
+    return snapshot;
+  } catch (error) {
+    await dropSnapshotRef(context, snapshot);
+    throw error;
+  }
+}
+
 export async function stageIntegration(options: CheckOptions & { integrationId: string }): Promise<IntegrationStageResult> {
   const context = await targetContext(options);
   const targetHead = await objectId(context, "HEAD^{commit}");
@@ -639,11 +804,20 @@ export async function stageIntegration(options: CheckOptions & { integrationId: 
     }
   }
 
-  const { worktree } = await createWorktree({
-    jobId: options.integrationId, mode: "write", baseRef: targetHead,
-    realCwd: context.cwd, gitTopLevel: context.cwd, gitCommonDir: context.commonDir,
-    worktreesDir: options.worktreesDir, locksDir: options.locksDir, signal: options.signal,
-  });
+  const baseSnapshot = candidates.some(({ artifact }) => artifact.snapshot)
+    ? await stageBaseSnapshot(context, options, candidates) : undefined;
+  let worktree: WorktreeInfo;
+  try {
+    ({ worktree } = await createWorktree({
+      jobId: options.integrationId, mode: "write", ...(baseSnapshot ? { snapshotBase: baseSnapshot } : { baseRef: targetHead }),
+      realCwd: context.cwd, gitTopLevel: context.cwd, gitCommonDir: context.commonDir,
+      worktreesDir: options.worktreesDir, locksDir: options.locksDir, signal: options.signal,
+    }));
+  } catch (error) {
+    await dropSnapshotRef(context, baseSnapshot);
+    throw error;
+  }
+  const stageBase = baseSnapshot?.commit ?? targetHead;
   const stage = { ...context, cwd: worktree.path, jobId: options.integrationId };
   const storage = { gitCommonDir: context.commonDir, worktreesDir: options.worktreesDir, locksDir: options.locksDir };
   const applied_job_ids: string[] = [];
@@ -654,6 +828,7 @@ export async function stageIntegration(options: CheckOptions & { integrationId: 
       const paths = await cherryPick(stage, await netChangeCommit(stage, artifact));
       if (paths !== undefined) {
         const cleanupError = await removeStage(worktree, stage, storage);
+        await dropSnapshotRef(context, baseSnapshot);
         return {
           ok: false, error_code: "INTEGRATION_CONFLICT", conflicting_job_id: candidate.job_id,
           applied_job_ids, conflicting_paths: paths,
@@ -668,12 +843,13 @@ export async function stageIntegration(options: CheckOptions & { integrationId: 
     if (!capture.result_commit || !capture.artifact_digest) throw new Error("The staged integration has no captured commit.");
     const { result_commit: candidate_sha, artifact_digest } = capture;
     const { changed_files, diff_stat, has_binary_files } = await inspectChanges(stage, {
-      base: targetHead, result: candidate_sha, digest: artifact_digest,
+      base: stageBase, result: candidate_sha, digest: artifact_digest,
     });
     return {
       ok: true, integration_id: options.integrationId, path: worktree.path, branch: worktree.branch,
-      base_commit: targetHead, candidate_sha, artifact_digest, combined_diff_stat: diff_stat,
+      base_commit: stageBase, candidate_sha, artifact_digest, combined_diff_stat: diff_stat,
       changed_files, has_binary_files, applied_job_ids,
+      ...(baseSnapshot && { base_snapshot_tree: baseSnapshot.tree, base_snapshot_commit: baseSnapshot.commit }),
       worktree: {
         ...worktree, result_commit: candidate_sha, artifact_digest, artifact_status: "complete",
         changed_files, diff_stat, has_binary_files,
@@ -681,6 +857,7 @@ export async function stageIntegration(options: CheckOptions & { integrationId: 
     };
   } catch (error) {
     const cleanupError = await removeStage(worktree, stage, storage);
+    await dropSnapshotRef(context, baseSnapshot);
     if (!cleanupError) options.signal?.throwIfAborted();
     throw failure("WORKTREE_ERROR", redact(`${errorMessage(error)}${cleanupError ? ` Stage cleanup failed: ${cleanupError}` : ""}`));
   }
@@ -691,6 +868,12 @@ interface ApplyOptions extends TargetOptions {
   sourceCandidates?: readonly IntegrationCandidate[];
   allowApply: boolean;
   cleanup?: boolean;
+  /**
+   * Snapshot-based stage: the persisted `base_snapshot_tree`; must equal the stage's snapshot tree when given. The snapshot
+   * itself always comes from the stage worktree's ownership manifest, so a stage reloaded by `integration_id` (whose
+   * descriptor keeps no snapshot) is still applied as a snapshot-based stage.
+   */
+  baseSnapshotTree?: string;
 }
 
 export interface IntegrationApplyResult {
@@ -701,6 +884,66 @@ export interface IntegrationApplyResult {
   artifact_digest: string;
   cleaned_job_ids: string[];
   cleanup_warnings: string[];
+  /** Snapshot-based apply only: retained ref naming the target's pre-apply working state (`refs/orch/undo/<id>`). */
+  undo_ref?: string;
+}
+
+const UNDO_MESSAGE = "orch: pre-apply working state";
+
+/**
+ * I8: re-snapshots the target under the held repository lock and refuses with TARGET_DIRTY unless its working state is
+ * still exactly the stage's base snapshot. Returns the fresh snapshot, from which the undo commit is made.
+ */
+async function verifyApplyBase(target: GitContext, staged: WorktreeSnapshotInfo, stageId: string): Promise<WorktreeSnapshotInfo> {
+  const now = await snapshotTree(target.cwd, { lockHeld: true, createRef: false, signal: target.signal, jobId: stageId });
+  if (!now.ok) {
+    throw failure("TARGET_DIRTY", `The target checkout cannot be snapshotted before apply: ${now.warning}`, {
+      fallback_reason: now.fallbackReason,
+    });
+  }
+  if (now.snapshot.tree !== staged.tree) {
+    const dirty_paths = await changedPaths(target, staged.commit, now.snapshot.commit);
+    throw failure("TARGET_DIRTY", "The target checkout changed after the integration was staged.", { dirty_paths });
+  }
+  return now.snapshot;
+}
+
+/** The recorded snapshot names real objects: its commit has its tree, and HEAD as its parent (or is HEAD). */
+async function verifySnapshotObjects(context: GitContext, snapshot: WorktreeSnapshotInfo): Promise<void> {
+  const { commit, tree, head } = snapshot;
+  if (![commit, tree, head].every((id) => OBJECT_ID.test(id)) || await objectId(context, `${commit}^{tree}`) !== tree ||
+      (commit !== head && await objectId(context, `${commit}^1`) !== head)) {
+    throw failure("WORKTREE_ERROR", "The staged integration's recorded target snapshot does not match its commit, tree and HEAD.");
+  }
+}
+
+/**
+ * I12: a commit of the pre-apply working state dated now (never an inherited date, which would make retention expire it
+ * at once), kept by `refs/orch/undo/<stageId>` until retention expires. The repository is registered first, so cleanup
+ * finds the ref after every worktree manifest is gone and after a restart.
+ */
+async function writeUndoRef(
+  target: GitContext & { commonDir: string }, snapshot: WorktreeSnapshotInfo, stageId: string, locksDir: string | undefined,
+): Promise<string> {
+  const output = await gitOutput(target, [
+    "commit-tree", "--no-gpg-sign", snapshot.tree, "-p", snapshot.head, "-m", `${UNDO_MESSAGE} before ${stageId}`,
+  ], { env: { ...CAPTURE_IDENTITY, ...commitDateEnv() } });
+  const commit = output.toString("utf8").trim();
+  if (!OBJECT_ID.test(commit)) throw new Error("Git returned an invalid undo commit.");
+  await registerOrchRefRepository(target.commonDir, { locksDir });
+  const ref = `${UNDO_REF_PREFIX}${stageId}`;
+  // `--no-deref`: a symbolic ref at this name is replaced, never followed to move a branch outside refs/orch (R1).
+  await gitOutput(target, ["update-ref", "--no-deref", ref, commit]);
+  try {
+    // M10: the registry lock was released between the registration and the ref. Registering again now, with the ref in
+    // place, restores an entry a concurrent registration may have evicted meanwhile (the registration is also leased).
+    await registerOrchRefRepository(target.commonDir, { locksDir });
+  } catch (error) {
+    // An undo ref no registry entry names would be orphaned after a restart: give it up rather than keep it unlisted.
+    await gitOutput(target, ["update-ref", "--no-deref", "-d", ref, commit]).catch(() => {});
+    throw error;
+  }
+  return ref;
 }
 
 export async function applyIntegration(options: ApplyOptions): Promise<IntegrationApplyResult> {
@@ -725,20 +968,41 @@ export async function applyIntegration(options: ApplyOptions): Promise<Integrati
       signal?.throwIfAborted();
       throw failure("WORKTREE_ERROR", redact(errorMessage(error)));
     }
-    const [changes, dirty, hidden, ignoreCase] = await Promise.all([
-      inspectChanges(source, artifact), targetChanges(target), hiddenTrackedPaths(target), ignoresPathCase(target),
-    ]);
-    const dirty_paths = overlappingPaths([...new Set([...dirty, ...hidden])].sort(), changes.changed_files, ignoreCase);
-    if (dirty_paths.length) throw failure("TARGET_DIRTY", "The target has local changes at staged paths.", { dirty_paths });
+    // The stage's snapshot comes from its ownership manifest (candidateArtifact checked it against the descriptor's).
+    const baseSnapshot = artifact.snapshot;
+    let changes: ChangeInfo;
+    let applySnapshot: WorktreeSnapshotInfo | undefined;
+    if (baseSnapshot) {
+      // Snapshot-based stage: the patch runs from the target's frozen working state (S_now) to the staged result, so the
+      // whole working state must still be S_now. Dirty paths are part of S_now and need no separate overlap check.
+      if (artifact.base !== baseSnapshot.commit ||
+          (options.baseSnapshotTree !== undefined && options.baseSnapshotTree !== baseSnapshot.tree)) {
+        throw failure("WORKTREE_ERROR", "The staged integration does not start from its recorded target snapshot.");
+      }
+      await verifySnapshotObjects(target, baseSnapshot);
+      [changes, applySnapshot] = await Promise.all([
+        inspectChanges(source, artifact), verifyApplyBase(target, baseSnapshot, stageId),
+      ]);
+    } else {
+      const [inspected, dirty, hidden, ignoreCase] = await Promise.all([
+        inspectChanges(source, artifact), targetChanges(target), hiddenTrackedPaths(target), ignoresPathCase(target),
+      ]);
+      changes = inspected;
+      const dirty_paths = overlappingPaths([...new Set([...dirty, ...hidden])].sort(), changes.changed_files, ignoreCase);
+      if (dirty_paths.length) throw failure("TARGET_DIRTY", "The target has local changes at staged paths.", { dirty_paths });
+    }
 
+    let undo_ref: string | undefined;
     const patch = await binaryPatch(source, artifact.base, artifact.result);
     if (patch.length) {
+      // Plain `git apply` only (I10): never --index or --cached, so the index, HEAD and untouched files stay as they are.
       const check = await runGit(target, ["apply", "--check", "--whitespace=nowarn", "-"], { input: patch });
       if (check.code !== 0) {
         throw failure("INTEGRATION_CONFLICT", gitError(target, "apply --check", check).message);
       }
       // Do not abort a write after Git starts. The caller needs a definite result before it can retry safely.
       signal?.throwIfAborted();
+      if (applySnapshot) undo_ref = await writeUndoRef({ ...target, signal: undefined }, applySnapshot, stageId, options.locksDir);
       const applied = await runGit({ ...target, signal: undefined }, ["apply", "--whitespace=nowarn", "-"], { input: patch });
       if (applied.code !== 0) throw failure("INTEGRATION_CONFLICT", gitError(target, "apply", applied).message);
     }
@@ -746,6 +1010,7 @@ export async function applyIntegration(options: ApplyOptions): Promise<Integrati
       applied: true as const,
       changed_files: changes.changed_files, diff_stat: changes.diff_stat,
       candidate_sha: artifact.result, artifact_digest: artifact.digest,
+      ...(undo_ref !== undefined && { undo_ref }),
     };
   }, signal);
 

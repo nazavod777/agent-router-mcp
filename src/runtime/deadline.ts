@@ -15,7 +15,23 @@ export const TOOL_LOOP_WINDOW = 10;
 /** How long before a soft deadline or idle edge the runner samples CPU, so the sample is fresh when evaluated. */
 export const CPU_PRESAMPLE_LEAD_MS = 2_000;
 
+/**
+ * v0.4.0 progress-gated extensions (write jobs, streaming and buffered alike). Reading the gate is pure: `lastProductiveAt` is a closure over the runner's
+ * monotonic clock reading of the last mutating edit/write/new-file/artifact event, and the number of extensions already
+ * used is derived from how far the soft deadline has moved since `startedAt`, so evaluating twice never double-counts.
+ */
+export interface ExtensionGate {
+  /** `performance.now()` at which the job's clock started (the same value the timer was started with). */
+  startedAt: number;
+  /** Most extensions the job may receive (`defaults.max_extensions`). */
+  maxExtensions: number;
+  /** Monotonic ms of the last productive (mutating) event, or undefined while there was none. */
+  lastProductiveAt: () => number | undefined;
+}
+
 export interface DeadlinePolicy {
+  /** Present for write jobs only: an extension then also needs productive progress and a spare extension. */
+  extensionGate?: ExtensionGate;
   outputMode: OutputMode;
   /** Soft limit, seconds. */
   softSec: number;
@@ -60,6 +76,36 @@ export type DeadlineDecision =
 export function maxExtensions(policy: Pick<DeadlinePolicy, "softSec" | "hardSec" | "chunkSec">): number {
   if (policy.hardSec <= policy.softSec || policy.chunkSec <= 0) return 0;
   return Math.ceil((policy.hardSec - policy.softSec) / policy.chunkSec);
+}
+
+/** Extensions already granted: how many chunks the soft deadline has moved past its initial value. */
+export function extensionsUsed(policy: Pick<DeadlinePolicy, "softSec" | "chunkSec" | "extensionGate">, state: Pick<DeadlineState, "softDeadline">): number {
+  const gate = policy.extensionGate;
+  if (!gate || policy.chunkSec <= 0) return 0;
+  const moved = state.softDeadline - (gate.startedAt + policy.softSec * 1_000);
+  return Math.max(0, Math.ceil(moved / (policy.chunkSec * 1_000) - 1e-9));
+}
+
+/** The extension cap in force: the gate's `maxExtensions` bounded by what fits between the soft and hard limit. */
+export function effectiveMaxExtensions(policy: Pick<DeadlinePolicy, "softSec" | "hardSec" | "chunkSec" | "extensionGate">): number {
+  const fits = maxExtensions(policy);
+  return policy.extensionGate ? Math.min(fits, Math.max(0, policy.extensionGate.maxExtensions)) : fits;
+}
+
+/**
+ * A write job counts as productive only when a mutating edit, write, new file or artifact was verified within the activity
+ * window: a streaming job from its tool events, a buffered job (which emits no events) from the runner's own check of the
+ * checkout it works in. CPU or stderr activity alone never extends a write job.
+ */
+function isProductive(policy: DeadlinePolicy, sample: DeadlineSample): boolean {
+  const lastAt = policy.extensionGate?.lastProductiveAt();
+  return lastAt !== undefined && sample.now - lastAt <= policy.windowSec * 1_000;
+}
+
+function extensionAllowed(policy: DeadlinePolicy, state: DeadlineState, sample: DeadlineSample): boolean {
+  const gate = policy.extensionGate;
+  if (!gate) return true;
+  return extensionsUsed(policy, state) < Math.max(0, gate.maxExtensions) && isProductive(policy, sample);
 }
 
 function cpuBusy(sample: DeadlineSample): boolean {
@@ -110,7 +156,7 @@ export function evaluateDeadline(policy: DeadlinePolicy, state: DeadlineState, s
 
   if (now >= state.softDeadline) {
     if (policy.strict || !policy.autoExtend) return { action: "kill", kind: "soft" };
-    if (isActive(policy, state, sample) && state.softDeadline < state.hardDeadline) {
+    if (isActive(policy, state, sample) && extensionAllowed(policy, state, sample) && state.softDeadline < state.hardDeadline) {
       return { action: "extend", softDeadline: Math.min(state.softDeadline + policy.chunkSec * 1_000, state.hardDeadline) };
     }
     return { action: "kill", kind: "soft" };

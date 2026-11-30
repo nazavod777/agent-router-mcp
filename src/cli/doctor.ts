@@ -3,9 +3,9 @@ import { basename, dirname, join, posix, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { inspectClaudeReadonlyForwardedEnv } from "../adapters/claude.js";
-import { codexWindowsWarnings } from "../adapters/codex.js";
+import { codexSupportsAgentsEnabled, codexWindowsWarnings } from "../adapters/codex.js";
 import { AdapterRegistry } from "../adapters/registry.js";
-import { discoverAllCliLimits } from "../config/cli-limits.js";
+import { discoverAllCliLimits, type CliLimits } from "../config/cli-limits.js";
 import type { DiscoveryEnvironment, DiscoveryHints } from "../discovery/index.js";
 import { DRIVER_METADATA, isStockBinary } from "../drivers.js";
 import { getStateDir } from "../config/paths.js";
@@ -273,6 +273,35 @@ async function discoveryHints(config: ConfigSnapshot, environment: Partial<Disco
   }
 }
 
+const DEPRECATED_CODEX_MULTI_AGENT_KEY = "features.multi_agent";
+
+/**
+ * One migration hint per Codex harness whose config still sets the deprecated `[features].multi_agent`. Read-only advice:
+ * doctor never edits a user's Codex config. The advice depends on the installed CLI: a release older than 0.160.0 does not
+ * know `[agents].enabled` yet, so the legacy key must stay until the CLI is upgraded.
+ */
+export function codexMigrationHints(
+  harnesses: ReadonlyArray<{ harness: string; driver: string; version?: string }>,
+  cliLimits: Readonly<Record<string, CliLimits | undefined>>,
+): string[] {
+  return harnesses.flatMap(({ harness, driver, version }) => {
+    const limits = cliLimits[harness];
+    if (driver !== "codex" || !limits?.deprecated_keys?.includes(DEPRECATED_CODEX_MULTI_AGENT_KEY)) return [];
+    const files = limits.config_files.length > 0 ? ` (read from ${limits.config_files.join(", ")})` : "";
+    const subject = `Codex harness ${harness}: your Codex config still sets the deprecated \`[features].multi_agent\`${files}. `;
+    if (!codexSupportsAgentsEnabled(version)) {
+      return [`${subject}Codex ${version} predates \`[agents].enabled\` (added in 0.160.0), so keep the legacy key for now and migrate after upgrading Codex. ` +
+        `${CLI_NAME} does not edit your Codex config; per-job runs use \`-c features.multi_agent=false\` on this release.`];
+    }
+    const hasAgentsEnabled = limits.discovered_keys.includes("agents.enabled");
+    const action = hasAgentsEnabled
+      ? "Remove the legacy key; your existing `[agents].enabled` value already takes precedence and stays as it is."
+      : "Replace it with `[agents]` and `enabled = true` (or `false`, matching the old value) in the same file.";
+    return [`${subject}${action} ` +
+      `${CLI_NAME} does not edit your Codex config; per-job runs already use \`-c agents.enabled=false\` on current Codex releases.`];
+  });
+}
+
 export function discoveryHintLine(hints: DiscoveryHints): string | undefined {
   const count = hints.unconfigured_models;
   return count > 0
@@ -298,6 +327,7 @@ export async function runDoctorCommand(args: string[], mcpContext: InstallContex
     enabled_model_count: Object.values(config.models).filter((model) => model.harness === id && model.enabled).length,
   })));
   const diagnostics = [...configDiagnostics(config), ...customWrapperWarnings(harnesses, config)];
+  const migrationHints = codexMigrationHints(harnesses, cliLimits);
   const hints = await discoveryHints(config, {
     homeDir: mcpContext.homeDir, env: mcpContext.env as NodeJS.ProcessEnv, platform: mcpContext.platform, cwd: mcpContext.cwd,
     ...options.discovery,
@@ -312,7 +342,8 @@ export async function runDoctorCommand(args: string[], mcpContext: InstallContex
 
   if (values.json) {
     console.log(JSON.stringify({ ...paths, cold_start_fallback: config.cold_start_fallback, config_warnings: config.config_warnings, config_diagnostics: diagnostics,
-      ...(hints !== undefined ? { discovery_hints: hints } : {}), harnesses, mcp_clients: mcpClients, mcp_client_warnings: mcpWarnings,
+      ...(hints !== undefined ? { discovery_hints: hints } : {}),
+      ...(migrationHints.length > 0 ? { migration_hints: migrationHints } : {}), harnesses, mcp_clients: mcpClients, mcp_client_warnings: mcpWarnings,
       ...(staleLinks.length > 0 ? { stale_cli_links: staleLinks } : {}),
       ...(platformReport.warnings.length > 0 ? { platform_warnings: platformReport.warnings } : {}),
       ...(platformReport.claudeForwardedEnv.length > 0 ? { claude_readonly_forwarded_env: platformReport.claudeForwardedEnv } : {}) },
@@ -331,6 +362,7 @@ export async function runDoctorCommand(args: string[], mcpContext: InstallContex
     `Catalog: ${paths.catalog_path}`, `User config: ${paths.user_config_path}`, `State: ${paths.state_dir}`,
     ...config.config_warnings.map((warning) => `Warning: ${warning}`),
     ...diagnostics.map((diagnostic) => `Warning: ${diagnostic}`),
+    ...migrationHints.map((hint) => `Hint: ${hint}`),
     ...platformReport.warnings.map((warning) => `Warning: ${warning}`),
     ...(platformReport.claudeForwardedEnv.length > 0 ? [claudeForwardedEnvLine(platformReport.claudeForwardedEnv)] : []),
     ...(hints !== undefined && discoveryHintLine(hints) !== undefined ? [discoveryHintLine(hints) as string] : []), "", formatTable(headings, rows),

@@ -1,5 +1,5 @@
 import { getRoleDefinition, resolveRoleId } from "../roles/registry.js";
-import type { SubtaskRequirements } from "../types.js";
+import type { ReviewMode, SubtaskRequirements, WorkflowTier } from "../types.js";
 import type { ArtifactInputEdge, PlanSubtaskInput, TournamentDiversity } from "./preview.js";
 
 /**
@@ -74,6 +74,30 @@ export interface WorkflowSpec {
   visual_review?: boolean;
   /** ultraplan: 2..3 readonly explorer roles replacing the default research/architecture/codebase_qa explorers. */
   explorer_roles?: string[];
+  /**
+   * two_stage_review and spec_driven: how the author's reviewers run. "sequential" (spec_review -> code_review) is the
+   * default when neither this nor `tier` is set; "parallel" runs both on the author's diff at once; "unified" runs one
+   * combined reviewer and is valid for the fast tier only. When omitted next to a `tier`, the tier picks the mode.
+   */
+  review_mode?: ReviewMode;
+  /**
+   * two_stage_review and spec_driven: how much review ceremony the change gets. The server computes a minimum tier from
+   * the scope, the subject and the author role and refuses a lower one with INVALID_INPUT; omitted means that minimum.
+   */
+  tier?: WorkflowTier;
+}
+
+/** What a tier or review_mode request resolved to; present on an expansion only when the caller set `tier` or `review_mode`. */
+export interface WorkflowPolicy {
+  /** The tier in force: the caller's, or the computed floor when the caller gave none. */
+  tier: WorkflowTier;
+  /** The minimum tier the server computed from scope, subject and author role. */
+  floor: WorkflowTier;
+  /** Why the floor is not "fast" (empty for a fast floor). */
+  floor_reasons: string[];
+  review_mode: ReviewMode;
+  /** Repair rounds the tier allows after the first review: fast 1, standard 2, high_stakes 2 (one initial review + 2 repairs = defaults.max_review_rounds). */
+  repair_allowance: number;
 }
 
 export interface WorkflowExpansion {
@@ -84,6 +108,8 @@ export interface WorkflowExpansion {
   generatedIds: string[];
   /** Set for a `workflow.deliverables` plan. */
   deliverables?: { layout: WorkflowLayout; ids: string[] };
+  /** Set when the caller supplied `workflow.tier` or `workflow.review_mode`. */
+  policy?: WorkflowPolicy;
 }
 
 /** Raised for a malformed workflow spec; the planner reports it as a `PLAN_REQUIRED` error with the same details. */
@@ -121,6 +147,57 @@ const DELIVERABLE_KEYS: ReadonlySet<string> = new Set(["id", "title", "prompt", 
 const VISUAL_REVIEW_KINDS: ReadonlySet<string> = new Set(["two_stage_review", "spec_driven"]);
 /** Author roles that turn visual_review on unless the caller opts out. */
 const VISUAL_AUTHOR_ROLES: ReadonlySet<string> = new Set(["ui", "ui_design", "frontend"]);
+
+export const REVIEW_MODES = ["sequential", "parallel", "unified"] as const satisfies readonly ReviewMode[];
+export const WORKFLOW_TIERS = ["fast", "standard", "high_stakes"] as const satisfies readonly WorkflowTier[];
+const TIER_RANK: Record<WorkflowTier, number> = { fast: 0, standard: 1, high_stakes: 2 };
+/** Reviewers each tier runs when the caller sets only `tier`. */
+const TIER_REVIEW_MODE: Record<WorkflowTier, ReviewMode> = { fast: "unified", standard: "parallel", high_stakes: "sequential" };
+/**
+ * Repair rounds after the first review that each tier allows. One initial review plus the repairs never exceeds
+ * `defaults.max_review_rounds` (3): high_stakes = 1 + 2 = 3 rounds, standard = 1 + 2 at most, fast = 1 + 1.
+ */
+const TIER_REPAIR_ALLOWANCE: Record<WorkflowTier, number> = { fast: 1, standard: 2, high_stakes: 2 };
+/** Stage ID of the single combined reviewer of `review_mode: "unified"`. */
+export const UNIFIED_REVIEW_NODE_ID = "unified_review";
+
+/**
+ * Path prefixes of the safety, persistence, concurrency and public-contract code of this server (matched case-insensitively):
+ * `src/types` also owns `src/types.ts`, `src/mcp` owns every file below `src/mcp/`.
+ */
+const HIGH_STAKES_PATH_PREFIXES: readonly string[] = [
+  "src/types", "src/config/schema", "src/config/writer", "src/runtime/guard", "src/runtime/integrate", "src/runtime/contracts",
+  "src/runtime/runner", "src/runtime/concurrency", "src/runtime/job-store", "src/runtime/plan-ledger", "src/runtime/worktree",
+  "src/adapters/mcp-policy", "src/mcp", "src/drivers",
+];
+/** Prefixes that are whole directories, so a glob below them (`src/mcp/**`, `src/mcp/*.ts`) is high-stakes by its root alone. */
+const HIGH_STAKES_DIRECTORIES: readonly string[] = ["src/mcp"];
+// Representative files below a high-stakes directory: every real file there plus common names, so a glob such as
+// src/<star>/server.ts or <globstar>/input.ts is caught.
+const HIGH_STAKES_DIRECTORY_SAMPLE_NAMES: readonly string[] = [
+  "tools.ts", "server.ts", "input.ts", "idempotency.ts", "index.ts", "main.ts", "handlers/jobs.ts", "handlers/index.ts",
+];
+/** Concrete files per high-stakes prefix: what a glob or a directory scope is tested against to see whether it reaches the code. */
+const HIGH_STAKES_SAMPLE_FILES: readonly string[] = HIGH_STAKES_PATH_PREFIXES.flatMap((prefix) =>
+  HIGH_STAKES_DIRECTORIES.includes(prefix) ? HIGH_STAKES_DIRECTORY_SAMPLE_NAMES.map((name) => `${prefix}/${name}`) : [`${prefix}.ts`]);
+/** Words in a path segment that mark safety, permission, persistence, schema or contract code anywhere in a tree. */
+const HIGH_STAKES_PATH_TOKENS: ReadonlySet<string> = new Set([
+  "auth", "authn", "authz", "security", "sandbox", "permission", "permissions", "persistence", "schema", "schemas",
+  "migration", "migrations", "concurrency", "contract", "contracts", "guard", "ledger", "secret", "secrets", "credential", "credentials",
+]);
+/** Top-level directories whose contents are not shipped behavior; a scope entry inside one never raises the floor by its name. */
+const NON_PRODUCT_ROOTS: ReadonlySet<string> = new Set(["tests", "test", "docs", "doc", "examples"]);
+/** Words in the subject (title) that mark safety, persistence, concurrency or public-contract work. */
+const HIGH_STAKES_SUBJECT = new RegExp(
+  "\\b(?:sandbox\\w*|auth(?:entication|enticat\\w*|oriz\\w*|n|z)?|permissions?|persist\\w*|schemas?|migrat\\w*|concurren\\w*|" +
+    "secur(?:e|ity)|safety|contracts?|credentials?|secrets?|redact\\w*|public api)\\b", "i");
+/** Author roles whose work is high-stakes by nature. */
+const HIGH_STAKES_AUTHOR_ROLES: ReadonlySet<string> = new Set(["security"]);
+/** Author roles whose work is never a trivial local edit. */
+const NONTRIVIAL_AUTHOR_ROLES: ReadonlySet<string> = new Set(["deep_refactor", "debugging", "performance", "devops", "data_sql"]);
+/** More scope paths than this make a change multi-file. */
+const MAX_FAST_SCOPE_PATHS = 2;
+const GLOB_CHARACTERS = /[*?[{]/;
 
 const EXPLORER_ROLES = [
   { id: "explore_1", task_type: "research", title: "Research explorer" },
@@ -234,6 +311,7 @@ function validateWorkflow(workflow: WorkflowSpec): void {
     });
   }
   validateVisualReview(workflow);
+  validateReviewTier(workflow);
   validateExplorerRoles(workflow);
   validateDeliverables(workflow);
 }
@@ -249,6 +327,212 @@ function validateVisualReview(workflow: WorkflowSpec): void {
     throw invalidField(`workflow.visual_review applies only to two_stage_review and spec_driven, which have an author worktree to inspect; ` +
       `a ${workflow.kind} workflow has none. Remove it.`, "workflow.visual_review", { kind: workflow.kind });
   }
+}
+
+function validateReviewTier(workflow: WorkflowSpec): void {
+  if (workflow.review_mode === undefined && workflow.tier === undefined) return;
+  for (const [field, allowed] of [["review_mode", REVIEW_MODES], ["tier", WORKFLOW_TIERS]] as const) {
+    const value = workflow[field];
+    if (value === undefined) continue;
+    if (!(allowed as readonly string[]).includes(value)) {
+      throw invalidField(`workflow.${field} must be one of ${allowed.join(", ")}.`, `workflow.${field}`, { [field]: value });
+    }
+    if (!VISUAL_REVIEW_KINDS.has(workflow.kind)) {
+      throw invalidField(`workflow.${field} applies only to two_stage_review and spec_driven, which have an author and reviewers to arrange; ` +
+        `a ${workflow.kind} workflow has none. Remove it.`, `workflow.${field}`, { kind: workflow.kind });
+    }
+  }
+}
+
+/** Scope entries and subjects the floor looks at: the workflow's own and each deliverable's. */
+function floorInputs(workflow: WorkflowSpec): { scopes: string[]; subjects: string[] } {
+  const deliverables = workflow.deliverables ?? [];
+  return {
+    scopes: [...(workflow.scope ?? []), ...deliverables.flatMap((entry) => entry.scope ?? [])],
+    subjects: [workflow.title, ...deliverables.map((entry) => entry.title)].filter((value): value is string => typeof value === "string"),
+  };
+}
+
+/** Slash-normalized scope entry without empty and `.` segments, case preserved. */
+function scopePathSegments(entry: string): string[] {
+  return entry.trim().replace(/\\/g, "/").split("/").filter((segment) => segment !== "" && segment !== ".");
+}
+
+function normalizedScopePath(entry: string): string {
+  return scopePathSegments(entry).join("/").toLowerCase();
+}
+
+/**
+ * Regex of one scope-glob segment, mirroring `matchesScope` in preview.ts (a module that imports this one, so the rules are
+ * repeated here rather than imported): `*` and `?` stay inside the segment, `[...]` is a class (`[!x]` and `[^x]` negate it,
+ * case-sensitive), `{a,b}` alternates, an unclosed `[` is literal.
+ */
+function scopeSegmentSource(segment: string): string {
+  let source = "";
+  for (let index = 0; index < segment.length; index++) {
+    const char = segment[index];
+    const close = char === "[" ? segment.indexOf("]", index + 2) : char === "{" ? segment.indexOf("}", index + 1) : -1;
+    if (char === "*") {
+      while (segment[index + 1] === "*") index++;
+      source += "[^/]*";
+    } else if (char === "?") source += "[^/]";
+    else if (char === "[" && close !== -1) {
+      const body = segment.slice(index + 1, close);
+      const negated = body.startsWith("!") || body.startsWith("^");
+      const members = (negated ? body.slice(1) : body).replace(/\\/g, "\\\\");
+      source += negated ? `[^/${members}]` : `(?!/)[${members}]`;
+      index = close;
+    } else if (char === "{" && close !== -1 && !segment.slice(index + 1, close).includes("{")) {
+      source += `(?:${segment.slice(index + 1, close).split(",").map(scopeSegmentSource).join("|")})`;
+      index = close;
+    } else source += char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return source;
+}
+
+const MAX_SEGMENT_REGEXP_CACHE_ENTRIES = 512;
+const segmentRegExpCache = new Map<string, RegExp | undefined>();
+function scopeSegmentRegExp(segment: string): RegExp | undefined {
+  if (!segmentRegExpCache.has(segment)) {
+    if (segmentRegExpCache.size >= MAX_SEGMENT_REGEXP_CACHE_ENTRIES) segmentRegExpCache.clear();
+    try {
+      segmentRegExpCache.set(segment, new RegExp(`^${scopeSegmentSource(segment)}$`));
+    } catch {
+      segmentRegExpCache.set(segment, undefined);
+    }
+  }
+  return segmentRegExpCache.get(segment);
+}
+
+/**
+ * Whether one glob segment matches one name. Case-sensitive like `matchesScope`, so `[!M]` keeps meaning "not M"; a segment
+ * without a character class is also tried lowercased, because the floor stays conservative on case-insensitive file systems.
+ */
+function segmentMatches(segment: string, name: string): boolean {
+  if (scopeSegmentRegExp(segment)?.test(name)) return true;
+  return !segment.includes("[") && scopeSegmentRegExp(segment.toLowerCase())?.test(name) === true;
+}
+
+/**
+ * Whether a glob (as segments) matches `target`, with `matchesScope` semantics: `**` is any number of whole segments and a
+ * match covers everything below the matched path. With `anyTail`, a glob that matches only the leading segments and could be
+ * continued with any name (`src/m*` + `/preview-budget.ts`) also counts: it can create a file below `target`.
+ */
+function globReaches(pattern: readonly string[], target: readonly string[], anyTail: boolean, patternIndex = 0, targetIndex = 0): boolean {
+  if (patternIndex === pattern.length) return true;
+  if (anyTail && targetIndex === target.length) return true;
+  const segment = pattern[patternIndex];
+  if (segment === "**") {
+    return globReaches(pattern, target, anyTail, patternIndex + 1, targetIndex) ||
+      (targetIndex < target.length && globReaches(pattern, target, anyTail, patternIndex, targetIndex + 1));
+  }
+  return targetIndex < target.length && segmentMatches(segment, target[targetIndex]) &&
+    globReaches(pattern, target, anyTail, patternIndex + 1, targetIndex + 1);
+}
+
+/** Whole leading segments of a pattern before the first glob segment. */
+function staticPrefixOf(path: string): string {
+  const segments = path.split("/");
+  const firstGlob = segments.findIndex((segment) => GLOB_CHARACTERS.test(segment));
+  return (firstGlob === -1 ? segments : segments.slice(0, firstGlob)).join("/");
+}
+
+function underHighStakesPrefix(path: string): string | undefined {
+  return HIGH_STAKES_PATH_PREFIXES.find((candidate) => path === candidate || path.startsWith(`${candidate}/`) || path.startsWith(`${candidate}.`) ||
+    path.startsWith(`${candidate}-`));
+}
+
+/** Paths a glob must not be able to match: the prefix as a file with any extension or suffix, or a directory below it. */
+const HIGH_STAKES_PREFIX_FILE_SUFFIXES: readonly string[] = [".ts", ".js", ".json", "-x.ts", "/x.ts"];
+
+/** The protected prefix a glob (as segments, case preserved) can match or create a file under, or undefined. */
+function globReachedPrefix(pattern: readonly string[]): string | undefined {
+  return HIGH_STAKES_PATH_PREFIXES.find((prefix) => HIGH_STAKES_DIRECTORIES.includes(prefix)
+    // A whole protected directory: any name below it counts, existing or not.
+    ? globReaches(pattern, prefix.split("/"), true)
+    : HIGH_STAKES_PREFIX_FILE_SUFFIXES.some((suffix) => globReaches(pattern, `${prefix}${suffix}`.split("/"), false)));
+}
+
+/**
+ * Whether a scope entry reaches high-stakes code: it is under a high-stakes prefix, it is a directory above one (`src`, `src/runtime`),
+ * or it is a glob that matches one, or can create a new file in a protected directory (`src/m*` plus any file name). Returns the path it reaches.
+ */
+function reachedHighStakesPath(path: string, caseSensitiveSegments: readonly string[]): string | undefined {
+  const prefix = underHighStakesPrefix(path);
+  if (prefix) return prefix;
+  if (!GLOB_CHARACTERS.test(path)) return HIGH_STAKES_SAMPLE_FILES.find((file) => file.startsWith(`${path}/`));
+  const root = staticPrefixOf(path);
+  const rootPrefix = root === "" ? undefined : underHighStakesPrefix(root);
+  if (rootPrefix) return rootPrefix;
+  return globReachedPrefix(caseSensitiveSegments);
+}
+
+/** The reason a scope entry is high-stakes, or undefined. Test, docs and example trees never count by their names. */
+function highStakesPathReason(entry: string): string | undefined {
+  const path = normalizedScopePath(entry);
+  if (path === "" && entry.trim() !== "") return `scope ${JSON.stringify(entry)} is the whole repository, which includes safety, persistence, concurrency and public contract code`;
+  if (path === "" || NON_PRODUCT_ROOTS.has(path.split("/")[0])) return undefined;
+  const reached = reachedHighStakesPath(path, scopePathSegments(entry));
+  if (reached) return `scope ${JSON.stringify(entry)} covers ${reached} (safety, persistence, concurrency or public contract code)`;
+  const token = path.split("/").flatMap((segment) => segment.split(/[^a-z0-9]+/)).find((word) => HIGH_STAKES_PATH_TOKENS.has(word));
+  return token ? `scope ${JSON.stringify(entry)} names "${token}" (safety, persistence, schema or contract code)` : undefined;
+}
+
+/**
+ * The minimum tier a change needs, computed only from what the caller declared (scope, subject, author role), never from
+ * the prompt text. high_stakes: a safety/sandbox/auth/permission/persistence/schema/migration/concurrency/public-contract
+ * path or subject, or a security author. standard: more than two scope paths, a glob or directory scope, deliverables, or a
+ * non-trivial author role. Otherwise fast.
+ */
+export function computeWorkflowFloor(workflow: WorkflowSpec): { floor: WorkflowTier; reasons: string[] } {
+  const { scopes, subjects } = floorInputs(workflow);
+  const author = resolveRoleId(workflow.author_task_type ?? DEFAULT_AUTHOR_TASK_TYPE);
+  const high: string[] = [];
+  for (const entry of scopes) {
+    const reason = highStakesPathReason(entry);
+    if (reason && !high.includes(reason)) high.push(reason);
+  }
+  for (const subject of subjects) {
+    const match = HIGH_STAKES_SUBJECT.exec(subject);
+    if (match) high.push(`subject ${JSON.stringify(subject.trim())} mentions "${match[0]}"`);
+  }
+  if (HIGH_STAKES_AUTHOR_ROLES.has(author)) high.push(`author role ${author} is high-stakes by nature`);
+  if (high.length > 0) return { floor: "high_stakes", reasons: high };
+  const standard: string[] = [];
+  const unique = new Set(scopes.map(normalizedScopePath).filter(Boolean));
+  if (unique.size > MAX_FAST_SCOPE_PATHS) standard.push(`${unique.size} scope paths (more than ${MAX_FAST_SCOPE_PATHS})`);
+  if (scopes.some((entry) => GLOB_CHARACTERS.test(entry) || !/\.[a-z0-9]+$/i.test(normalizedScopePath(entry)))) {
+    standard.push("a directory or glob scope can reach several files");
+  }
+  if (workflow.deliverables !== undefined) standard.push("several deliverables");
+  if (NONTRIVIAL_AUTHOR_ROLES.has(author)) standard.push(`author role ${author} is a non-trivial change`);
+  return { floor: standard.length > 0 ? "standard" : "fast", reasons: standard };
+}
+
+/** Resolves `tier` and `review_mode`, refusing a tier below the computed floor and a unified review outside the fast tier. */
+function resolveWorkflowPolicy(workflow: WorkflowSpec): WorkflowPolicy | undefined {
+  if (workflow.tier === undefined && workflow.review_mode === undefined) return undefined;
+  const { floor, reasons } = computeWorkflowFloor(workflow);
+  const tier = workflow.tier ?? floor;
+  if (TIER_RANK[tier] < TIER_RANK[floor]) {
+    throw invalidField(`workflow.tier ${JSON.stringify(tier)} is below the minimum tier ${JSON.stringify(floor)} the server computed for this ` +
+      `workflow (${reasons.join("; ")}). Use tier ${JSON.stringify(floor)} or higher, or narrow the scope and subject if the change is smaller.`,
+    "workflow.tier", { tier, floor, floor_reasons: reasons });
+  }
+  const reviewMode = workflow.review_mode ?? TIER_REVIEW_MODE[tier];
+  if (reviewMode === "unified" && tier !== "fast") {
+    throw invalidField(`workflow.review_mode "unified" is valid for the fast tier only, but this workflow runs at tier ${JSON.stringify(tier)}` +
+      (floor === "fast" ? "" : ` (minimum tier ${JSON.stringify(floor)}: ${reasons.join("; ")})`) +
+      (tier === "high_stakes" ? ". Use review_mode sequential." : ". Use review_mode parallel or sequential."),
+    "workflow.review_mode", { review_mode: reviewMode, tier, floor, floor_reasons: reasons });
+  }
+  if (tier === "high_stakes" && reviewMode !== "sequential") {
+    throw invalidField(`workflow.review_mode ${JSON.stringify(reviewMode)} is refused at tier "high_stakes": the code review must wait for the ` +
+      "spec review's approval, so only review_mode sequential is allowed" +
+      (floor === "high_stakes" ? ` (minimum tier "high_stakes": ${reasons.join("; ")})` : "") + ".",
+    "workflow.review_mode", { review_mode: reviewMode, tier, floor, floor_reasons: reasons });
+  }
+  return { tier, floor, floor_reasons: reasons, review_mode: reviewMode, repair_allowance: TIER_REPAIR_ALLOWANCE[tier] };
 }
 
 function validateExplorerRoles(workflow: WorkflowSpec): void {
@@ -519,10 +803,27 @@ function stagePrompt(context: StageContext, workflow: TemplateSpec, opening: str
     requestCutNote(workflow));
 }
 
+/** The mode a template's reviewers run in; "sequential" unless the workflow asked otherwise. */
+function reviewModeOf(workflow: TemplateSpec): ReviewMode {
+  return workflow.review_mode ?? "sequential";
+}
+
 /** Pre-stored prompts for the generated review stages, so a batch launch or auto_advance never skips them. */
-function reviewPrompts(workflow: TemplateSpec): { specReview?: string; codeReview?: string } {
+function reviewPrompts(workflow: TemplateSpec): { specReview?: string; codeReview?: string; unifiedReview?: string } {
   const context = taskContext(workflow);
   if (context === undefined) return {};
+  const mode = reviewModeOf(workflow);
+  if (mode === "unified") {
+    return {
+      unifiedReview: stagePrompt(context, workflow,
+        "Review the change made for this task in one pass: first its spec compliance, then its code quality.",
+        "The author's diff is in <upstream_artifacts>; your working directory is the author's worktree, so read the changed " +
+          "files there. First check each acceptance criterion one by one and flag anything required that is missing, wrong, or " +
+          "outside the task. Then look for correctness bugs, unhandled errors and edge cases, missing or weak tests, and code " +
+          "that does not fit the surrounding style. Report every blocking finding in this one review, with file, line and " +
+          "severity. Do not edit files. Approve only when every criterion is met and no blocking defect remains."),
+    };
+  }
   return {
     specReview: stagePrompt(context, workflow,
       "Review whether the change made for this task does what the task and its acceptance criteria require.",
@@ -530,12 +831,19 @@ function reviewPrompts(workflow: TemplateSpec): { specReview?: string; codeRevie
         "files there. Check each acceptance criterion one by one and flag anything required that is missing, wrong, or " +
         "outside the task. Do not edit files. Approve only when every criterion is met; otherwise request changes and " +
         "name each unmet criterion with file and line evidence."),
-    codeReview: stagePrompt(context, workflow,
-      "Review the code quality of the change made for this task.",
-      "<upstream_artifacts> holds the author's diff and the spec compliance review's verdict; your working directory is the " +
-        "author's worktree. Look for correctness bugs, unhandled errors and edge cases, missing or weak tests, and code " +
-        "that does not fit the surrounding style; do not repeat spec compliance findings unless they hide a defect. Do not " +
-        "edit files. Give every finding a file, line and severity."),
+    codeReview: mode === "parallel"
+      ? stagePrompt(context, workflow,
+        "Review the code quality of the change made for this task.",
+        "<upstream_artifacts> holds the author's diff; your working directory is the author's worktree. A separate reviewer " +
+          "checks spec compliance at the same time, so do not judge acceptance criteria unless a gap hides a defect. Look for " +
+          "correctness bugs, unhandled errors and edge cases, missing or weak tests, and code that does not fit the " +
+          "surrounding style. Do not edit files. Give every finding a file, line and severity.")
+      : stagePrompt(context, workflow,
+        "Review the code quality of the change made for this task.",
+        "<upstream_artifacts> holds the author's diff and the spec compliance review's verdict; your working directory is the " +
+          "author's worktree. Look for correctness bugs, unhandled errors and edge cases, missing or weak tests, and code " +
+          "that does not fit the surrounding style; do not repeat spec compliance findings unless they hide a defect. Do not " +
+          "edit files. Give every finding a file, line and severity."),
   };
 }
 
@@ -550,7 +858,8 @@ function visualReviewStage(workflow: TemplateSpec, authorId: string): PlanSubtas
   const context = taskContext(workflow);
   return {
     id: "ui_review", title: titled(workflow, "Visual UI review"), task_type: "ui_review", mode: "readonly",
-    depends_on: ["spec_review"], cwd_from: authorId, inputs: [diffOf(authorId)], output: "verdict",
+    // Sequential: after the spec review. Parallel and unified have no spec review to wait for, so it runs beside the reviewers.
+    depends_on: [reviewModeOf(workflow) === "sequential" ? "spec_review" : authorId], cwd_from: authorId, inputs: [diffOf(authorId)], output: "verdict",
     ...forward(workflow, { acceptance: true }),
     ...(context === undefined ? {} : {
       prompt: stagePrompt(context, workflow,
@@ -566,15 +875,24 @@ function visualReviewStage(workflow: TemplateSpec, authorId: string): PlanSubtas
 /** spec_review -> code_review pair (plus ui_review when requested) that inspects the author's worktree. */
 function reviewStages(workflow: TemplateSpec, authorId: string): PlanSubtaskInput[] {
   const prompts = reviewPrompts(workflow);
-  const stages: PlanSubtaskInput[] = [
+  const mode = reviewModeOf(workflow);
+  const stages: PlanSubtaskInput[] = mode === "unified" ? [
+    {
+      id: UNIFIED_REVIEW_NODE_ID, title: titled(workflow, "Unified spec and code review"), task_type: "review", mode: "readonly",
+      depends_on: [authorId], cwd_from: authorId, inputs: [diffOf(authorId)], output: "verdict",
+      ...forward(workflow, { acceptance: true }), ...(prompts.unifiedReview ? { prompt: prompts.unifiedReview } : {}),
+    },
+  ] : [
     {
       id: "spec_review", title: titled(workflow, "Spec compliance review"), task_type: "spec_review", mode: "readonly",
       depends_on: [authorId], cwd_from: authorId, inputs: [diffOf(authorId)], output: "verdict",
       ...forward(workflow, { acceptance: true }), ...(prompts.specReview ? { prompt: prompts.specReview } : {}),
     },
     {
+      // Parallel: both reviewers read the same author diff, so the second review wave disappears.
       id: "code_review", title: titled(workflow, "Code quality review"), task_type: "review", mode: "readonly",
-      depends_on: ["spec_review"], cwd_from: authorId, inputs: [diffOf(authorId), structuredOf("spec_review")], output: "verdict",
+      depends_on: [mode === "parallel" ? authorId : "spec_review"], cwd_from: authorId,
+      inputs: mode === "parallel" ? [diffOf(authorId)] : [diffOf(authorId), structuredOf("spec_review")], output: "verdict",
       ...(prompts.codeReview ? { prompt: prompts.codeReview } : {}),
     },
   ];
@@ -896,14 +1214,110 @@ function expandTemplate(workflow: WorkflowSpec): PlanSubtaskInput[] {
  */
 export function expandWorkflow(workflow: WorkflowSpec, extraSubtasks?: PlanSubtaskInput[]): WorkflowExpansion {
   validateWorkflow(workflow);
-  const generated = expandTemplate(workflow);
+  const policy = resolveWorkflowPolicy(workflow);
+  const generated = expandTemplate(policy ? { ...workflow, review_mode: policy.review_mode } : workflow);
   const subtasks = [...generated, ...(extraSubtasks ?? [])];
   return {
     subtasks,
     generatedIds: generated.map((node) => node.id),
+    ...(policy ? { policy } : {}),
     ...(workflow.kind === "design_consult" ? { inferredIntent: "design_consult" as const } : {}),
     ...(workflow.deliverables ? {
       deliverables: { layout: workflow.layout ?? "per_deliverable", ids: workflow.deliverables.map((entry) => entry.id) },
     } : {}),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Delta review: follow-up reviews after a repair
+// ---------------------------------------------------------------------------
+
+/** What a follow-up review round needs to know about the repair it checks. */
+export interface DeltaReviewInput {
+  /** The write node whose worktree holds the repair; every follow-up reviewer inspects it through `cwd_from`. */
+  repair_id: string;
+  /** Review nodes of the previous round: their verdicts carry the open `must_fix` ledger the repair has to close. */
+  prior_review_ids: string[];
+  /** The review round being scheduled, 2 or more (round 1 is the exhaustive first review). */
+  round: number;
+  /** How the follow-up reviewers run; use the mode of the first round so every stale required review runs again (default "sequential"). */
+  review_mode?: ReviewMode;
+  /** Paths the repair changed; reviewers are told to stay inside them and the nodes carry them as their scope. */
+  repair_scope?: string[];
+  /** Short task label appended to every generated title. */
+  title?: string;
+  /** Acceptance criteria forwarded to the spec-facing reviewers. */
+  acceptance?: string[];
+  /** Prefix for the generated node IDs (`<prefix>.<node>_r<round>`), for a deliverable's namespaced pipeline; `repair_id` and `prior_review_ids` are full IDs. */
+  id_prefix?: string;
+}
+
+function deltaIds(round: number, prefix: string | undefined): { spec: string; code: string; unified: string } {
+  const local = (id: string): string => (prefix ? `${prefix}.${id}_r${round}` : `${id}_r${round}`);
+  return { spec: local("spec_review"), code: local("code_review"), unified: local(UNIFIED_REVIEW_NODE_ID) };
+}
+
+function validateDeltaReview(input: DeltaReviewInput): void {
+  if (typeof input !== "object" || input === null) throw invalidField("delta review input must be an object.", "delta_review");
+  if (typeof input.repair_id !== "string" || !input.repair_id.trim()) {
+    throw invalidField("delta review needs the repair_id of the write node that holds the repair.", "delta_review.repair_id");
+  }
+  if (!isStringList(input.prior_review_ids) || input.prior_review_ids.length === 0 || input.prior_review_ids.some((id) => !id.trim())) {
+    throw invalidField("delta review needs prior_review_ids: the previous round's review nodes whose verdicts it must re-check.",
+      "delta_review.prior_review_ids");
+  }
+  if (!Number.isInteger(input.round) || input.round < 2) {
+    throw invalidField("delta review round must be an integer of 2 or more; round 1 is the exhaustive first review.", "delta_review.round",
+      { round: input.round });
+  }
+  if (input.review_mode !== undefined && !(REVIEW_MODES as readonly string[]).includes(input.review_mode)) {
+    throw invalidField(`delta review review_mode must be one of ${REVIEW_MODES.join(", ")}.`, "delta_review.review_mode", { review_mode: input.review_mode });
+  }
+  for (const field of ["repair_scope", "acceptance"] as const) {
+    if (input[field] !== undefined && !isStringList(input[field])) throw invalidField(`delta review ${field} must be a list of strings.`, `delta_review.${field}`);
+  }
+}
+
+/**
+ * Follow-up review nodes for round 2 and later. Each reads the repair's worktree and diff and carries the previous round's
+ * verdicts, so the reviewer judges the repair diff against the open `must_fix` ledger instead of re-reading the whole change.
+ * The node set mirrors the first round's `review_mode`: one unified node, or a spec_review and a code_review (the code review
+ * after the spec review in "sequential", beside it in "parallel").
+ */
+export function buildDeltaReviewSubtasks(input: DeltaReviewInput): PlanSubtaskInput[] {
+  validateDeltaReview(input);
+  const { repair_id: repairId, round } = input;
+  const mode = input.review_mode ?? "sequential";
+  const ids = deltaIds(round, input.id_prefix);
+  const prior = input.prior_review_ids;
+  const scopeList = (input.repair_scope ?? []).map((entry) => entry.trim()).filter(Boolean);
+  const label = input.title?.trim();
+  const titledRound = (base: string): string => `${base} (round ${round})${label ? `: ${label}` : ""}`;
+  const shared = {
+    mode: "readonly" as const, cwd_from: repairId, output: "verdict" as const,
+    ...(scopeList.length > 0 ? { scope: scopeList } : {}),
+    ...(input.acceptance && input.acceptance.length > 0 ? { acceptance: [...input.acceptance] } : {}),
+  };
+  const deltaContext = [
+    `This is review round ${round}: a delta re-review of a repair, not a fresh review.`,
+    `<upstream_artifacts> holds the repair diff and the previous round's verdicts (${prior.join(", ")}); your working directory is the repair's worktree.`,
+    scopeList.length > 0 ? `Look only at the repair diff inside ${scopeList.join(", ")} and what it affects.` : "Look only at the repair diff and what it affects.",
+    "First confirm that each open must_fix finding from the previous verdicts is fixed; then check the repair for new defects it introduced.",
+    "Do not re-report findings that were already closed. Do not edit files.",
+  ].join(" ");
+  const verdictInputs = [diffOf(repairId), ...prior.map(structuredOf)];
+  const node = (id: string, task_type: string, title: string, depends_on: string[], inputs: ArtifactInputEdge[], focus: string): PlanSubtaskInput => ({
+    id, title: titledRound(title), task_type, depends_on, inputs, ...shared, prompt: `${focus} ${deltaContext}`,
+  });
+  if (mode === "unified") {
+    return [node(ids.unified, "review", "Unified delta review", [repairId], verdictInputs,
+      "Delta-review the repair for spec compliance and code quality together.")];
+  }
+  const specNode = node(ids.spec, "spec_review", "Spec delta review", [repairId], verdictInputs,
+    "Delta-review the repair for spec compliance: every open acceptance criterion from the previous verdicts.");
+  const sequential = mode === "sequential";
+  const codeNode = node(ids.code, "review", "Code delta review", [sequential ? ids.spec : repairId],
+    sequential ? [...verdictInputs, structuredOf(ids.spec)] : verdictInputs,
+    "Delta-review the repair for code quality: correctness, edge cases, tests and style of the changed lines.");
+  return [specNode, codeNode];
 }

@@ -147,7 +147,7 @@ describe("claude native subagent denial", () => {
 describe("codex and dsh native subagent control", () => {
   it("codex switches multi-agent off for a configured depth of 0 without a discovered depth", async () => {
     const zero = await build(new CodexAdapter(), request("codex", "write", [], { policy: "cli_limit", maxDepth: 0 }));
-    expect(zero.args).toEqual(expect.arrayContaining(["-c", "features.multi_agent=false"]));
+    expect(zero.args).toEqual(expect.arrayContaining(["-c", "agents.enabled=false"]));
     const one = await build(new CodexAdapter(), request("codex", "write", [], { policy: "cli_limit", maxDepth: 1 }));
     expect(one.args.join(" ")).not.toContain("multi_agent");
   });
@@ -535,7 +535,7 @@ describe("codex --output-schema", () => {
     expect(written).toEqual(toStrictCodexOutputSchema(contractJsonSchema("verdict")));
     expect(written).not.toHaveProperty("$schema");
     expect(written).toMatchObject({ additionalProperties: false, required: ["decision", "reasons", "must_fix", "spec_gaps", "extra_scope"] });
-    expect(written.properties.must_fix.items.required).toEqual(["id", "requirement_id", "file", "line", "description"]);
+    expect(written.properties.must_fix.items.required).toEqual(["id", "requirement_id", "file", "line", "description", "severity", "blocking"]);
   });
 
   it("omits the flag and writes no schema file for the judge contract, whose per_candidate map strict mode cannot express", async () => {

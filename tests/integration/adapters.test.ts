@@ -930,7 +930,7 @@ describe("native subagent clamping", () => {
     expect((await adapter.buildInvocation(withControl("codex", lowered))).args).toEqual(expect.arrayContaining(["-c", "agents.max_depth=1"]));
     expect((await adapter.buildInvocation(withControl("codex", { ...lowered, discoveredKeys: [] }))).args.join(" ")).not.toContain("agents.max_depth");
     expect((await adapter.buildInvocation(withControl("codex", unchanged))).args.join(" ")).not.toContain("agents.max_depth");
-    expect((await adapter.buildInvocation(withControl("codex", off))).args).toEqual(expect.arrayContaining(["-c", "features.multi_agent=false"]));
+    expect((await adapter.buildInvocation(withControl("codex", off))).args).toEqual(expect.arrayContaining(["-c", "agents.enabled=false"]));
     expect((await adapter.buildInvocation(makeInput("codex"))).args.join(" ")).not.toContain("multi_agent");
     // The sandbox flag is never touched.
     expect((await adapter.buildInvocation(withControl("codex", off, "readonly"))).args).toEqual(expect.arrayContaining(["-s", "read-only"]));
@@ -940,7 +940,7 @@ describe("native subagent clamping", () => {
     const adapter = new CodexAdapter();
     const v2Key = "features.multi_agent_v2.enabled";
     expect((await adapter.buildInvocation(withControl("codex", { ...off, discoveredKeys: [v2Key] }))).args)
-      .toEqual(expect.arrayContaining(["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2.enabled=false"]));
+      .toEqual(expect.arrayContaining(["-c", "agents.enabled=false", "-c", "features.multi_agent_v2.enabled=false"]));
     expect((await adapter.buildInvocation(withControl("codex", off))).args.join(" ")).not.toContain("multi_agent_v2");
     expect((await adapter.buildInvocation(withControl("codex", { ...lowered, discoveredKeys: [v2Key] }))).args.join(" ")).not.toContain("multi_agent_v2");
   });

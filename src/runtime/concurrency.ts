@@ -1,6 +1,6 @@
 import type { NativeSubagentsControl } from "../adapters/types.js";
 import { DEFAULT_CLI_CONCURRENCY_FALLBACK, type CliLimits } from "../config/cli-limits.js";
-import type { DefaultsConfig, HarnessConfig } from "../config/schema.js";
+import type { DefaultsConfig, HarnessConfig, NativeSubagentPolicy } from "../config/schema.js";
 import type { DriverKind } from "../drivers.js";
 import type { HarnessConcurrencyInfo } from "../types.js";
 import type { ConcurrencyScope } from "./session-key.js";
@@ -24,6 +24,16 @@ export interface ResolveHarnessConcurrencyInput {
 function unenforcedPolicyWarning(driver: DriverKind, depthZero: boolean): string {
   const setting = depthZero ? "native_subagent_depth = 0" : `native_subagents = "off"`;
   return `${setting} is not enforced for ${driver}: this CLI has no per-run flag to disable native subagents.`;
+}
+
+/**
+ * A warning when a subtask asks for `native_subagents = "off"` on a driver that cannot enforce it (the request still runs; the
+ * CLI just cannot be told to stay single-agent). Empty for an enforcing driver, for Pi (always started without subagents) and
+ * for any other override.
+ */
+export function nativeSubagentsOverrideWarnings(driver: DriverKind, override?: NativeSubagentPolicy): string[] {
+  if (override !== "off" || POLICY_OFF_ENFORCING_DRIVERS.has(driver) || driver === "pi") return [];
+  return [`This subtask asks for native_subagents = "off", but ${unenforcedPolicyWarning(driver, false)}`];
 }
 
 export function resolveHarnessConcurrency(input: ResolveHarnessConcurrencyInput): HarnessConcurrencyInfo {
@@ -61,14 +71,21 @@ export function resolveHarnessConcurrency(input: ResolveHarnessConcurrencyInput)
   };
 }
 
-/** The per-invocation subagent control handed to adapters; adapters only ever lower the CLI's own limits with it. */
+/**
+ * The per-invocation subagent control handed to adapters; adapters only ever lower the CLI's own limits with it.
+ * `override` is a plan subtask's own `native_subagents`: it can only tighten. "off" turns native subagents off for this job
+ * (depth 0) even when `defaults.native_subagents` is "cli_limit"; "cli_limit" never re-enables what the defaults, the
+ * harness or `native_subagent_depth = 0` turned off. Without an override the result is exactly the default behaviour.
+ */
 export function buildNativeSubagentsControl(
   info: HarnessConcurrencyInfo, cliLimits: CliLimits, policy: DefaultsConfig["native_subagents"],
+  override?: NativeSubagentPolicy,
 ): NativeSubagentsControl {
+  const forcedOff = override === "off";
   return {
     // A policy-disabled harness (policy "off" or native_subagent_depth = 0) is always told "off", whatever the caller passed.
-    policy: info.native_subagents === "disabled_by_policy" ? "off" : policy,
-    maxDepth: info.native_max_depth ?? 0,
+    policy: forcedOff || info.native_subagents === "disabled_by_policy" ? "off" : policy,
+    maxDepth: forcedOff ? 0 : info.native_max_depth ?? 0,
     ...(cliLimits.max_depth !== undefined ? { discoveredMaxDepth: cliLimits.max_depth } : {}),
     discoveredKeys: [...cliLimits.discovered_keys],
     ...(cliLimits.max_depth_by_plugin !== undefined ? { discoveredPluginDepths: { ...cliLimits.max_depth_by_plugin } } : {}),

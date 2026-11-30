@@ -1,10 +1,10 @@
 import { watch, type FSWatcher } from "node:fs";
-import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runWaitCommand, waitForJobsOnDisk, type WaitCliOptions } from "../../src/cli/wait-cmd.js";
+import { runWaitCommand, waitForJobsOnDisk, WAIT_EXIT_CODES, type WaitCliOptions } from "../../src/cli/wait-cmd.js";
 import type { JobStatus } from "../../src/types.js";
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -21,7 +21,7 @@ vi.mock("node:fs", async (importOriginal) => {
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...actual, readFile: vi.fn(actual.readFile) };
+  return { ...actual, readFile: vi.fn(actual.readFile), stat: vi.fn(actual.stat) };
 });
 
 describe("agrmcp wait", () => {
@@ -251,7 +251,7 @@ describe("agrmcp wait", () => {
     { args: ["job", "--timeout", "2.5"], error: "--timeout must be an integer" },
     { args: ["job", "--timeout", "0"], error: "--timeout must be an integer" },
     { args: ["job", "--timeout", "7201"], error: "--timeout must be an integer between 1 and 7200." },
-    { args: ["job", "--until", "first"], error: "--until must be any or all." },
+    { args: ["job", "--until", "first"], error: "--until must be any, all or quorum." },
   ])("rejects invalid arguments $args before opening watchers", async ({ args, error }) => {
     await expect(runWaitCommand(args)).rejects.toThrow(error);
     expect(watch).not.toHaveBeenCalled();
@@ -318,6 +318,230 @@ describe("agrmcp wait", () => {
     expect(JSON.parse(stdout.mock.calls[0][0])).toMatchObject({
       wake_reason: "all_terminal",
       jobs: ["first", "second", "third", "fourth"].map((id) => ({ job_id: id, status: "completed" })),
+    });
+  });
+
+  describe("until quorum guards", () => {
+    const VENDORS: Record<string, string> = { "model-a": "anthropic", "model-b": "openai" };
+    const vendorOf = (model: string) => VENDORS[model];
+
+    async function persistMeta(id: string, meta: Record<string, unknown>): Promise<void> {
+      const dir = jobDir(id);
+      await mkdir(dir, { recursive: true });
+      const temporary = join(dir, "meta.json.tmp");
+      await writeFile(temporary, JSON.stringify({ job_id: id, harness: "h", plan_id: "plan", subtask_id: id, ...meta }));
+      await rename(temporary, join(dir, "meta.json"));
+    }
+    const completed = (id: string, model: string, extra: Record<string, unknown> = {}) =>
+      persistMeta(id, { status: "completed", model, mode: "readonly", finished_at: new Date().toISOString(), ...extra });
+
+    it("does not let a running straggler whose metadata omits its mode satisfy the quorum", async () => {
+      await completed("a", "model-a");
+      await completed("b", "model-b");
+      await persistMeta("slow", { status: "running", model: "model-a" });
+      const result = await startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 1, stragglerGraceSec: 0, vendorOf });
+      expect(result.wake_reason).toBe("timeout");
+      expect(WAIT_EXIT_CODES[result.wake_reason]).toBe(2);
+    });
+
+    it("keeps waiting while a completed job carries no verified readonly mode", async () => {
+      await completed("a", "model-a");
+      await persistMeta("b", { status: "completed", model: "model-b", finished_at: new Date().toISOString() });
+      await persistMeta("slow", { status: "running", model: "model-a", mode: "readonly" });
+      const result = await startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 1, stragglerGraceSec: 0, vendorOf });
+      expect(result.wake_reason).toBe("timeout");
+    });
+
+    it("exits with a timeout, not a quorum, when the timeout elapses before the straggler grace does", async () => {
+      await completed("a", "model-a");
+      await completed("b", "model-b");
+      await persistMeta("slow", { status: "running", model: "model-a", mode: "readonly" });
+      const result = await startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 1, stragglerGraceSec: 5, vendorOf });
+      expect(result.wake_reason).toBe("timeout");
+      expect(WAIT_EXIT_CODES[result.wake_reason]).toBe(2);
+      expect(result.quorum).toMatchObject({ satisfied: true, stragglers: ["slow"] });
+    });
+
+    it("never arms the straggler grace timer shorter than the grace itself, so a 1s timeout with a 5s grace reports a timeout", async () => {
+      await completed("a", "model-a");
+      await completed("b", "model-b");
+      await persistMeta("slow", { status: "running", model: "model-a", mode: "readonly" });
+      const armed: number[] = [];
+      const realSetTimeout = globalThis.setTimeout;
+      vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void, ms?: number, ...rest: unknown[]) => {
+        armed.push(ms ?? 0);
+        return realSetTimeout(handler, ms, ...rest);
+      }) as typeof setTimeout);
+      const result = await startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 1, stragglerGraceSec: 5, vendorOf });
+      expect(result.wake_reason).toBe("timeout");
+      expect(WAIT_EXIT_CODES[result.wake_reason]).toBe(2);
+      // The grace timer waits for the grace (about 5s), not for the wait deadline (1s).
+      expect(armed.filter((ms) => ms >= 4_000)).toHaveLength(1);
+    });
+
+    it("re-verifies readonly membership when the grace timer fires: a straggler that lost its mode mid-grace is no quorum", async () => {
+      await completed("a", "model-a");
+      await completed("b", "model-b");
+      await persistMeta("slow", { status: "running", model: "model-a", mode: "readonly" });
+      const waiting = startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 2, stragglerGraceSec: 1, vendorOf });
+      await delay(300);
+      // The metadata loses its mode while the grace is still running.
+      await persistMeta("slow", { status: "running", model: "model-a" });
+      const result = await waiting;
+      expect(result.wake_reason).toBe("timeout");
+      expect(WAIT_EXIT_CODES[result.wake_reason]).toBe(2);
+    });
+
+    it("re-reads every job's metadata right before a quorum exit: a mode removed in flight, with no watcher event yet, blocks the exit", async () => {
+      await completed("a", "model-a");
+      await completed("b", "model-b");
+      await persistMeta("slow", { status: "running", model: "model-a", mode: "readonly" });
+      const slowPath = join(jobDir("slow"), "meta.json");
+      const realReadFile = (await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")).readFile;
+      let slowReads = 0;
+      // The first two reads (the initial one and the gap-closing one) see a readonly job. The next read of it is the exit
+      // confirmation: by then the metadata has lost its mode, and no watcher event ever told the wait about it.
+      vi.mocked(readFile).mockImplementation((async (...args: Parameters<typeof realReadFile>) => {
+        const text = await realReadFile(...args);
+        if (args[0] !== slowPath || ++slowReads <= 2) return text;
+        const { mode: _mode, ...rest } = JSON.parse(String(text)) as Record<string, unknown>;
+        return JSON.stringify(rest);
+      }) as typeof readFile);
+      try {
+        const result = await startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 2, stragglerGraceSec: 1, vendorOf });
+        expect(slowReads).toBeGreaterThanOrEqual(3);
+        expect(result.wake_reason).toBe("timeout");
+        expect(WAIT_EXIT_CODES[result.wake_reason]).toBe(2);
+      } finally {
+        vi.mocked(readFile).mockImplementation(realReadFile as typeof readFile);
+      }
+    });
+
+    it.each([
+      ["disappears (ENOENT)", () => { throw Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" }); }],
+      ["is unparsable", () => "{ not json"],
+    ] as const)("never confirms a quorum on a stale terminal snapshot when a completed advisor's metadata %s before the verification read", async (_label, failure) => {
+      await completed("a", "model-a");
+      await completed("b", "model-b");
+      await persistMeta("slow", { status: "running", model: "model-a", mode: "readonly" });
+      const advisorPath = join(jobDir("a"), "meta.json");
+      const realReadFile = (await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")).readFile;
+      let advisorReads = 0;
+      // The first two reads (the initial one and the gap-closing one) see the completed advisor; the next read of it is the
+      // exit confirmation, by which time the file is gone (or garbled) and no watcher event ever told the wait about it.
+      vi.mocked(readFile).mockImplementation((async (...args: Parameters<typeof realReadFile>) => {
+        if (args[0] === advisorPath && ++advisorReads > 2) return failure();
+        return realReadFile(...args);
+      }) as typeof readFile);
+      try {
+        const result = await startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 2, stragglerGraceSec: 1, vendorOf });
+        expect(advisorReads).toBeGreaterThanOrEqual(3);
+        expect(result.wake_reason).toBe("timeout");
+        expect(WAIT_EXIT_CODES[result.wake_reason]).toBe(2);
+        expect(result.quorum?.satisfied).toBe(false);
+        expect(result.jobs.find((job) => job.job_id === "a")?.status).toBe("pending");
+      } finally {
+        vi.mocked(readFile).mockImplementation(realReadFile as typeof readFile);
+      }
+    });
+
+    it.each([
+      ["disappears (ENOENT)", () => { throw Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" }); }],
+      ["is unparsable", () => "{ not json"],
+    ] as const)("verifies a quorum on a private fresh read even when an overlapping poll has just cached the job and its metadata %s", async (_label, failure) => {
+      const finishedAt = new Date().toISOString();
+      await completed("a", "model-a", { finished_at: finishedAt });
+      await completed("b", "model-b", { finished_at: finishedAt });
+      await persistMeta("slow", { status: "running", model: "model-a", mode: "readonly" });
+      const advisorPath = join(jobDir("a"), "meta.json");
+      const actualFs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      let advisorReads = 0;
+      let releasePoll: (() => Promise<unknown>) | undefined;
+      // Lets the held poll read finish and be applied to the shared cache (after the real read, only microtasks remain, so one macrotask turn is enough).
+      const letPollLand = async (): Promise<void> => {
+        const release = releasePoll;
+        releasePoll = undefined;
+        if (release === undefined) return;
+        await release();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      };
+      vi.mocked(readFile).mockImplementation((async (...args: Parameters<typeof actualFs.readFile>) => {
+        if (args[0] !== advisorPath) return actualFs.readFile(...args);
+        const read = ++advisorReads;
+        if (read <= 2) return actualFs.readFile(...args); // the initial read and the gap-closing read
+        if (read === 3) { // an overlapping regular poll: it read the file before it went bad and is still in flight
+          return new Promise((resolve, reject) => { releasePoll = () => actualFs.readFile(...args).then(resolve, reject); });
+        }
+        await letPollLand(); // the poll lands (completed, signature cached) right before the verification's own read
+        return failure();
+      }) as typeof readFile);
+      vi.mocked(stat).mockImplementation((async (...args: Parameters<typeof actualFs.stat>) => {
+        if (args[0] === advisorPath) await letPollLand(); // the poll lands before a signature-based skip check could run
+        return actualFs.stat(...args);
+      }) as typeof stat);
+      try {
+        const waiting = startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 2, stragglerGraceSec: 1, vendorOf });
+        await waitForWatcher(jobDir("a"));
+        await completed("a", "model-a", { finished_at: finishedAt }); // rewritten: a new inode, so a watcher poll reads it
+        await vi.waitFor(() => expect(advisorReads).toBe(3), { interval: 5 });
+        const result = await waiting;
+        expect(advisorReads).toBeGreaterThanOrEqual(4); // the verification really read the file instead of trusting the cache
+        expect(result.wake_reason).toBe("timeout");
+        expect(result.quorum?.satisfied).toBe(false);
+        expect(result.jobs.find((job) => job.job_id === "a")?.status).toBe("pending");
+      } finally {
+        vi.mocked(readFile).mockImplementation(actualFs.readFile as typeof readFile);
+        vi.mocked(stat).mockImplementation(actualFs.stat as typeof stat);
+      }
+    });
+
+    it("confirms a quorum exit against a fresh read of all jobs and still exits with the quorum when nothing changed", async () => {
+      await completed("a", "model-a", { finished_at: new Date(Date.now() - 10_000).toISOString() });
+      await completed("b", "model-b", { finished_at: new Date(Date.now() - 9_000).toISOString() });
+      await persistMeta("slow", { status: "running", model: "model-a", mode: "readonly" });
+      const reads = () => vi.mocked(readFile).mock.calls.filter(([file]) => file === join(jobDir("slow"), "meta.json")).length;
+      const result = await startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 2, stragglerGraceSec: 1, vendorOf });
+      expect(result.wake_reason).toBe("quorum");
+      // Initial read, the read that closes the watcher gap, and the confirmation read before the exit.
+      expect(reads()).toBeGreaterThanOrEqual(3);
+    });
+
+    it("freezes the first-observed completion time of a job without finished_at, so the straggler grace really expires", async () => {
+      // No finished_at: before the fix every poll re-dated the completion to "now", the grace restarted each time and never elapsed.
+      await persistMeta("a", { status: "completed", model: "model-a", mode: "readonly" });
+      await persistMeta("b", { status: "completed", model: "model-b", mode: "readonly" });
+      await persistMeta("slow", { status: "running", model: "model-a", mode: "readonly" });
+      const started = Date.now();
+      const result = await startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 4, stragglerGraceSec: 1, vendorOf });
+      expect(result.wake_reason).toBe("quorum");
+      expect(WAIT_EXIT_CODES[result.wake_reason]).toBe(0);
+      expect(result.quorum).toMatchObject({ satisfied: true, stragglers: ["slow"] });
+      const elapsed = Date.now() - started;
+      expect(elapsed).toBeGreaterThanOrEqual(900);
+      expect(elapsed).toBeLessThan(3_000);
+    });
+
+    it("does not finish a quorum before the grace has elapsed even when the grace timer fires early", async () => {
+      await completed("a", "model-a");
+      await completed("b", "model-b");
+      await persistMeta("slow", { status: "running", model: "model-a", mode: "readonly" });
+      const realSetTimeout = globalThis.setTimeout;
+      // Every timer of 1s or more fires after 100ms: the grace callback runs long before its grace has elapsed.
+      vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void, ms?: number, ...rest: unknown[]) =>
+        realSetTimeout(handler, ms !== undefined && ms >= 800 && ms <= 1_200 ? 100 : ms, ...rest)) as typeof setTimeout);
+      const started = Date.now();
+      const result = await startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 3, stragglerGraceSec: 1, vendorOf });
+      expect(result.wake_reason).toBe("quorum");
+      expect(Date.now() - started).toBeGreaterThanOrEqual(900);
+    });
+
+    it("still wakes with a quorum once the straggler grace has elapsed", async () => {
+      await completed("a", "model-a", { finished_at: new Date(Date.now() - 10_000).toISOString() });
+      await completed("b", "model-b", { finished_at: new Date(Date.now() - 9_000).toISOString() });
+      await persistMeta("slow", { status: "running", model: "model-a", mode: "readonly" });
+      const result = await startWait(["a", "b", "slow"], { until: "quorum", timeoutSec: 2, stragglerGraceSec: 1, vendorOf });
+      expect(result.wake_reason).toBe("quorum");
+      expect(WAIT_EXIT_CODES[result.wake_reason]).toBe(0);
     });
   });
 });

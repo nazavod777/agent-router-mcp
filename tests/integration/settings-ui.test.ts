@@ -33,7 +33,8 @@ it("covers every default in the offline settings UI and uses the shared SVG spri
   expect(groups).not.toBeNull();
   const keys = [...groups![1].matchAll(/\bkey:\s*"([^"]+)"/g)].map((match) => match[1]);
   // `mcp_allowlist` is a server-name list; the defaults form has no list editor yet, so it is set with `agrmcp config set`.
-  const notInDefaultsForm = new Set(["mcp_allowlist"]);
+  // The v0.4.0 defaults are config-file only until the Settings UI grows fields for them.
+  const notInDefaultsForm = new Set(["mcp_allowlist", "dirty_worktree_snapshot", "max_review_rounds", "max_extensions", "worktree_seed"]);
   expect(keys).not.toContain("mcp_allowlist");
   expect(keys.sort()).toEqual(Object.keys(DefaultsSchema.shape).filter((key) => !notInDefaultsForm.has(key)).sort());
   expect(html).not.toMatch(/\sstyle\s*=/i);

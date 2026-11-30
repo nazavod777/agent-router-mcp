@@ -1,7 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdir, open, realpath, rename, stat, unlink } from "node:fs/promises";
+import { constants, type BigIntStats } from "node:fs";
+import { lstat, mkdir, open, readlink, realpath, rename, stat, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
@@ -14,7 +14,7 @@ import { harnessEcosystemEnvelopes } from "../adapters/registry.js";
 import { discoverCliLimits, type CliLimitDiscoveryOptions } from "../config/cli-limits.js";
 import { getWorktreesDir } from "../config/paths.js";
 import { resolveModelAlias, type ConfigManager, type ConfigSnapshot } from "../config/resolver.js";
-import type { DefaultsConfig, HarnessConfig, ModelConfig } from "../config/schema.js";
+import type { DefaultsConfig, HarnessConfig, ModelConfig, NativeSubagentPolicy } from "../config/schema.js";
 import { logger, redactSecrets, registerSecretValues } from "../logging.js";
 import { invalidInputError } from "../mcp/input.js";
 import { canonicalMcpAllowlist, canonicalMcpRequest } from "../mcp/idempotency.js";
@@ -26,10 +26,11 @@ import {
   buildAccessRemediation, envelopeSatisfiesRequirements, normalizeRequirements, requirementsMatchSaved, resolveExecutionEnvelope,
 } from "../planner/capabilities.js";
 import type { WorkflowKind } from "../planner/workflows.js";
-import { getRoleDefinition } from "../roles/registry.js";
+import { getRoleDefinition, inferVendorFamily, isKnownVendor, UNKNOWN_VENDOR } from "../roles/registry.js";
 import type {
-  AccessDenial, ContractKind, ErrorCode, ExecutionEnvelope, FailureScope, HarnessConcurrencyInfo, HarnessHealth, IsolationMode, JobPhase, JobProgressSummary, JobRecord,
-  JobTimeoutInfo, ProgressCheckpoint, ProgressToolStep, RunMode, StallSignal, StructuredError, SubtaskRequirements, TimeoutKind, WorktreeInfo,
+  AccessDenial, ContentRefusalRemediation, ContractKind, ErrorCode, ExecutionEnvelope, FailureScope, HarnessConcurrencyInfo, HarnessHealth, IsolationMode, JobPhase, JobProgressSummary, JobRecord,
+  BudgetPressure, JobTimeoutInfo, PhaseTimings, ProgressCheckpoint, ProgressToolStep, RunMode, SelectionSource, StallSignal, StatusWaitUntil,
+  StructuredError, SubtaskRequirements, TimeoutKind, WorktreeInfo, WorktreeSnapshotInfo,
 } from "../types.js";
 import {
   allowedRootsFromEnv, buildChildEnv, checkRecursionLimit, getCurrentOrchDepth, IGNORE_SUBMODULES, isInsidePath, revalidateCwd, runFilterFreeGit,
@@ -38,28 +39,35 @@ import {
 import {
   formatCheckpointForHandoff, MAX_DIFF_EXCERPT_BYTES, MAX_LIVE_TARGET_BYTES, neutralizeTags, sanitizeCheckpoint, sanitizeProgressStep,
 } from "./checkpoint.js";
-import { buildContractRepairPrompt, buildContractSystemContext, contractJsonSchema, extractAndValidateContract } from "./contracts.js";
+import {
+  buildContractRepairPrompt, buildContractSystemContext, contractJsonSchema, extractAndValidateContract, openBlockingCount,
+} from "./contracts.js";
 import {
   applyIntegration, buildBlindJudgeBundle, checkIntegration, discardCandidates, stageIntegration, type IntegrationApplyResult,
   type IntegrationCandidate, type IntegrationCheckResult, type IntegrationStageResult,
 } from "./integrate.js";
 import {
-  buildPersistedPlanRecord, computePlanProgress, evaluateNodePrerequisite, PlanLedger, validateSerializedPlanSize,
-  type PersistedPlanNode, type PersistedPlanRecord, type PlanNodeState, type PlanProgressSummary, type ReviewedUpstream,
+  buildPersistedPlanRecord, computePlanProgress, DEFAULT_MAX_REVIEW_ROUNDS, evaluateEvidencePrerequisite, evaluateNodePrerequisite, isEvidenceOnlyEdge, isReviewNode, staleGatingAncestor,
+  logicalArtifactId, PlanLedger,
+  validateSerializedPlanSize,
+  type PersistedPlanNode, type PersistedPlanRecord, type PersistedRefusal, type PlanNodeState, type PlanProgressSummary, type ReviewedUpstream,
 } from "./plan-ledger.js";
-import { SemanticStuckDetector, type StuckSignalResult } from "./stuck-detector.js";
+import { SemanticStuckDetector, type NormalizedActionEvent, type StuckSignalResult } from "./stuck-detector.js";
 import {
-  buildNativeSubagentsControl, ConcurrencyLedger, planAdmissions, resolveHarnessConcurrency, type BlockReason, type QueuedSlotRequest,
+  buildNativeSubagentsControl, ConcurrencyLedger, nativeSubagentsOverrideWarnings, planAdmissions, resolveHarnessConcurrency, type BlockReason, type QueuedSlotRequest,
 } from "./concurrency.js";
 import { DeadlineTimer, type TimeoutProgress } from "./deadline-timer.js";
-import { maxExtensions } from "./deadline.js";
+import { effectiveMaxExtensions, maxExtensions } from "./deadline.js";
 import { BoundedLogWriter, JobStore, LogBudget, openRegularFile, type LogChunk, type LogPart } from "./job-store.js";
 import { formatMcpSummary, redactionLookahead, truncateUtf8 } from "./output.js";
 import { spawnDetached, terminateProcessTree } from "./process-tree.js";
 import { deriveSessionKey, sessionDisplayId } from "./session-key.js";
+import { CommandTimingCollector } from "./telemetry.js";
 import {
-  captureWorktreeArtifact, createWorktree, inspectWorktree, readWorktreeManifest, removeWorktree, verifyWorktreeIdentity,
+  captureWorktreeArtifact, createWorktree, getWorktreeCargoTargetDir, inspectWorktree, listWorktreeManifests, prepareWorktreeSeed, readWorktreeManifest, removeWorktree,
+  snapshotTree, verifyWorktreeIdentity,
 } from "./worktree.js";
+import { pruneOrchRefs, pruneRegisteredOrchRefs } from "./worktree-cleanup.js";
 
 const PLAN_CACHE_SIZE = 200;
 /** Longest `result.remediation` kept on a job result. */
@@ -155,6 +163,200 @@ const COMMIT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const MAX_SCOPE_WARNING_PATHS = 10;
 /** Smallest move of a plan's in-memory expiry that is also written to its ledger file. */
 const PLAN_LEDGER_EXTEND_STEP_MS = 5 * 60 * 1_000;
+/** Option B: a refused logical subtask may be rerouted to an independent vendor once; a second refusal stops and goes to the user. */
+const MAX_REFUSAL_REROUTES = 1;
+/** `defaults.max_extensions` fallback for a hand-built legacy defaults object (the schema default is 2). */
+const DEFAULT_MAX_EXTENSIONS = 2;
+/** The dirty-checkout snapshot shared by one plan wave's worktrees; `base` is absent when HEAD is used (with the reason in `warnings`). */
+interface WaveSnapshot {
+  base?: WorktreeSnapshotInfo;
+  warnings: string[];
+}
+const MAX_WAVE_SNAPSHOTS = 64;
+const MAX_SNAPSHOT_COMMON_DIRS = 32;
+
+/** Share of an extension or wall-time budget at which `orch_status` starts warning (warn only: nothing is ever killed for it). */
+const BUDGET_PRESSURE_RATIO = 0.7;
+/** Tool names (lower case) whose successful call changes files; a codex/claude edit event also carries an artifact fingerprint. */
+const MUTATING_TOOLS = /^(?:edit|multiedit|write|notebookedit|apply_patch|applypatch|patch|create|create_file|write_file|str_replace|str_replace_editor|file_change|replace|insert)$/;
+const DEFAULT_STRAGGLER_GRACE_SEC = 180;
+const DEFAULT_QUORUM_MIN_COMPLETED = 2;
+/** A grace timer may fire a hair before its wall-clock deadline; this keeps the re-check from landing just short. */
+const QUORUM_GRACE_SLACK_MS = 5;
+
+/** Codex reports file edits as `file_<kind>`; every kind but a read changes the checkout. */
+const FILE_CHANGE_TOOL = /^file_(?:add|update|delete|create|modify|edit|write|change)$/;
+
+function isProductiveAction(event: NormalizedActionEvent): boolean {
+  if (event.outcomeStatus === "error") return false;
+  const tool = event.tool.toLowerCase();
+  return MUTATING_TOOLS.test(tool) || FILE_CHANGE_TOOL.test(tool) || event.artifactFingerprint !== undefined;
+}
+
+/** The `budget_pressure` warning of a running job, as an object to spread into its activity (empty while under the threshold). */
+export function budgetPressureOf(record: JobRecord, now: number): { budget_pressure?: BudgetPressure } {
+  const timeout = record.timeout;
+  if (!timeout || record.started_at === undefined) return {};
+  const candidates: BudgetPressure[] = [];
+  if (timeout.max_extensions > 0) {
+    const ratio = timeout.extensions_used / timeout.max_extensions;
+    candidates.push({
+      level: "warn", metric: "extensions", ratio,
+      reason: `${timeout.extensions_used} of ${timeout.max_extensions} soft-timeout extensions are used; after the last one the soft limit stops moving.`,
+    });
+  }
+  const elapsedMs = now - Date.parse(record.started_at);
+  if (timeout.hard_sec > 0 && Number.isFinite(elapsedMs)) {
+    const ratio = elapsedMs / (timeout.hard_sec * 1_000);
+    candidates.push({
+      level: "warn", metric: "wall_time", ratio,
+      reason: `The job has run ${Math.round(elapsedMs / 1_000)}s of its ${timeout.hard_sec}s hard time cap.`,
+    });
+  }
+  const worst = candidates.filter((entry) => entry.ratio >= BUDGET_PRESSURE_RATIO).sort((a, b) => b.ratio - a.ratio)[0];
+  return worst ? { budget_pressure: { ...worst, ratio: Math.round(Math.min(worst.ratio, 1) * 100) / 100 } } : {};
+}
+
+interface QuorumPolicy {
+  minCompleted: number;
+  graceMs: number;
+  stragglerGraceSec: number;
+  config: ConfigSnapshot;
+  hostVendor?: string;
+  requiredVendors: string[];
+}
+
+function refusalKey(planId: string, subtaskId: string): string {
+  return `${planId}\0${subtaskId}`;
+}
+
+function refusalStop(message: string, details: Record<string, unknown> = {}): StructuredError {
+  return {
+    code: "CONTENT_REFUSAL", message, retryable: false, failure_scope: "job", safe_to_reroute: false, retry_same_model: false,
+    remediation: "stop", suggested_alternatives: [], details,
+  };
+}
+
+/** The refused job rebuilt from the ledger's refusal marker (its own metadata is gone). */
+function refusedJobOf(marker: PersistedRefusal): RefusedJob {
+  return {
+    job_id: marker.job_id, harness: marker.harness, model: marker.model,
+    error: {
+      code: "CONTENT_REFUSAL", message: "The latest attempt ended in a content refusal (recorded in the plan ledger).", retryable: false,
+      failure_scope: "job", retry_same_model: false, suggested_alternatives: [],
+      ...(marker.safe_to_reroute !== undefined ? { safe_to_reroute: marker.safe_to_reroute } : {}),
+      ...(marker.remediation !== undefined ? { remediation: marker.remediation as ContentRefusalRemediation } : {}),
+      ...(marker.hint !== undefined ? { details: { hint: marker.hint } } : {}),
+    },
+  };
+}
+
+/** The vendor family of a model id in the current config; undefined when the model or its harness is unknown. */
+function vendorOfModel(config: ConfigSnapshot, modelId: string): string | undefined {
+  const model = Object.hasOwn(config.models, modelId) ? config.models[modelId] : undefined;
+  const harness = model && Object.hasOwn(config.harnesses, model.harness) ? config.harnesses[model.harness] : undefined;
+  return model && harness ? inferVendorFamily(model, harness.driver, harness.default_upstream_provider) : undefined;
+}
+
+/**
+ * Why the route that ACTUALLY runs was chosen. A run on the planned route keeps the plan's own source; a route the planner
+ * replaced at runtime (an auto_advance reroute, or a refusal reroute that follows a suggestion) is "fallback"; any other
+ * route the caller named differs from the plan on purpose and is "override". It is never the planned item's source for a
+ * route that item did not choose.
+ */
+function actualSelectionSource(input: {
+  planned: Pick<StoredPlanItem, "harness" | "model" | "selection_source"> | undefined; harnessId: string; modelId: string;
+  reroute: boolean; refused: RefusedAttempt | undefined;
+}): SelectionSource | undefined {
+  const { planned, harnessId, modelId, reroute, refused } = input;
+  if (!planned) return undefined;
+  if (planned.harness === harnessId && planned.model === modelId) return planned.selection_source;
+  if (reroute) return "fallback";
+  const suggested = refused?.job.error?.suggested_alternatives ?? [];
+  return suggested.some((entry) => entry.harness === harnessId && entry.model === modelId) ? "fallback" : "override";
+}
+
+/**
+ * A warning when a subtask asks for `native_subagents = "off"` on a harness that cannot enforce it, judged on the ACTUAL resolved
+ * harness (its ecosystem envelope, which a wrapper binary or an adapter without a declaration downgrades to unverified), not on the
+ * driver name: a custom Codex wrapper is as unverified as a CLI with no flag at all.
+ */
+function nativeOffOverrideWarnings(
+  adapter: CliAdapter, harness: HarnessConfig, mode: RunMode, override: NativeSubagentPolicy | undefined,
+): string[] {
+  if (override !== "off" || harnessEcosystemEnvelopes(adapter, harness)[mode].native_subagents !== "unverified") return [];
+  const stock = nativeSubagentsOverrideWarnings(harness.driver, override);
+  return stock.length > 0 ? stock : [
+    `This subtask asks for native_subagents = "off", but native_subagents = "off" is not verified for harness binary ${harness.binary ?? harness.driver} ` +
+    `(a wrapper or custom ${harness.driver} harness): its per-run flags may not disable native subagents.`,
+  ];
+}
+
+/** The newest job a node's persisted state names. */
+function latestJobIdOf(state: PlanNodeState): string | undefined {
+  return state.latest_job_id ?? state.job_ids?.at(-1);
+}
+
+/**
+ * Whether the plan ever recorded an artifact fingerprint for `upstreamId`: in a review's current `reviewed_upstream`, or in the
+ * durable review-round history. A re-review that was merely queued wipes its own `reviewed_upstream`, but the version keys of
+ * `review_rounds` (`<job_id>|<commit>|<fingerprint>`) keep every fingerprint a review was ever admitted against.
+ */
+function recordedFingerprintOf(plan: Pick<PersistedPlanRecord, "nodes" | "review_rounds">, upstreamId: string): boolean {
+  const { nodes } = plan;
+  const inReviews = Object.values(nodes).some((entry) => {
+    const seen = entry.state.reviewed_upstream;
+    return seen !== undefined && Object.hasOwn(seen, upstreamId) && seen[upstreamId].artifact_fingerprint !== undefined;
+  });
+  if (inReviews) return true;
+  const rounds = plan.review_rounds;
+  if (!rounds) return false;
+  return [...new Set([upstreamId, logicalArtifactId(nodes, upstreamId)])].some((artifactId) =>
+    Object.hasOwn(rounds, artifactId) && rounds[artifactId].versions.some((version) => (version.split("|")[2] ?? "") !== ""));
+}
+
+/** When a job was created or finished (epoch ms); 0 for an unreadable timestamp, so a record without one never wins a comparison. */
+function jobTimeOf(job: Pick<JobRecord, "created_at" | "finished_at">, basis: "created" | "finished" = "finished"): number {
+  const time = Date.parse((basis === "finished" ? job.finished_at : undefined) ?? job.created_at);
+  return Number.isNaN(time) ? 0 : time;
+}
+
+/** The vendor family of the route a job actually used (its harness's driver and upstream provider); undefined when unknown. */
+/**
+ * A job record plus the vendor family its route resolved to when the job was launched. The vendor is stored in `meta.json` so a
+ * later catalog rebinding of the model cannot change who is recorded as having produced an artifact.
+ */
+type LaunchedJobRecord = JobRecord & { resolved_vendor?: string };
+
+function vendorOfRoute(config: ConfigSnapshot, harnessId: string, modelId: string): string | undefined {
+  const model = Object.hasOwn(config.models, modelId) ? config.models[modelId] : undefined;
+  const harness = Object.hasOwn(config.harnesses, harnessId) ? config.harnesses[harnessId] : undefined;
+  return model && harness ? inferVendorFamily(model, harness.driver, harness.default_upstream_provider) : undefined;
+}
+
+/**
+ * Subtasks whose vendors a refused REVIEW subtask must not reuse: every author and every non-review dependency. Empty for any
+ * other kind of subtask.
+ */
+function refusalProducerIds(plan: StoredPlan | undefined, subtaskId: string | undefined): string[] {
+  const item = plan?.items?.find((entry) => entry.id === subtaskId);
+  if (!plan?.items || !item || getRoleDefinition(item.task_type ?? item.role ?? "")?.category !== "review") return [];
+  const dependencies = new Set(dependenciesOf(item));
+  return plan.items.filter((entry) => {
+    if (entry.id === item.id) return false;
+    const category = getRoleDefinition(entry.task_type ?? entry.role ?? "")?.category;
+    return category === "author" || entry.mode === "write" || (dependencies.has(entry.id) && category !== "review");
+  }).map((entry) => entry.id);
+}
+
+/**
+ * The one strict independence rule for a CONTENT_REFUSAL reroute, shared by the suggestions and the admission: the route's
+ * vendor must be known and neither avoided nor shadowed by an unresolvable vendor (an unknown vendor never proves independence).
+ */
+function isIndependentRefusalRoute(config: ConfigSnapshot, harnessId: string, modelId: string, avoid: ReadonlySet<string>): boolean {
+  const vendor = vendorOfRoute(config, harnessId, modelId);
+  return vendor !== undefined && isKnownVendor(vendor) && !avoid.has(vendor) && !avoid.has(UNKNOWN_VENDOR);
+}
 
 export interface RuntimeDegradation {
   harness: string;
@@ -180,9 +382,178 @@ export function defaultFailureScope(code: ErrorCode): FailureScope {
 }
 
 const GIT_SNAPSHOT_TIMEOUT_MS = 3000;
-interface TreeFingerprint { clean: boolean; digest: string }
+/** One changed path of a fingerprinted checkout: what its content is now and when the file was last written. */
+interface ChangedPathState {
+  /** Identity of the path's content (a content hash, or size and change time for a large or non-regular file). */
+  signature: string;
+  /** Wall-clock ms (file mtime); undefined for a deleted or unreadable path, which dates no edit. */
+  mtimeMs?: number;
+}
 
-export async function treeFingerprint(cwd: string, root: string, jobId?: string): Promise<TreeFingerprint | undefined> {
+interface TreeFingerprint {
+  clean: boolean;
+  digest: string;
+  /** Per changed path (a bounded set, repository-relative with "/"): compared path by path with the previous fingerprint. */
+  files: ReadonlyMap<string, ChangedPathState>;
+}
+
+/** Most changed paths whose state is read per fingerprint; the newest edit of a bounded set is enough to date progress. */
+const MAX_EDIT_MTIME_PATHS = 256;
+/** Largest file whose whole content is streamed through the hash to tell a real edit from a touch. */
+const MAX_HASHED_EDIT_BYTES = 32 * 1024 * 1024;
+/** Most bytes streamed through the hash for one fingerprint; a file beyond it is identified by size and sampled chunks. */
+const MAX_FINGERPRINT_HASH_BYTES = 128 * 1024 * 1024;
+/** Chunk size for streaming a file through the hash, and the head and tail window sampled from a file too large to hash whole. */
+const EDIT_HASH_CHUNK_BYTES = 1024 * 1024;
+
+/** Paths of a `status --porcelain=v1 -z` listing (the new name of a rename or copy, never its source). */
+function changedPathsOf(status: Buffer): Array<{ path: string }> {
+  const records = status.toString("utf8").split("\0");
+  const paths: Array<{ path: string }> = [];
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index];
+    if (record.length < 4) continue;
+    if (/[RC]/.test(record.slice(0, 2))) index++;
+    paths.push({ path: record.slice(3) });
+  }
+  return paths;
+}
+
+/**
+ * Identity of one path's CONTENT, never of its change time, so a touch of an unchanged file reads as no edit. A file within
+ * the remaining budget is streamed through sha256 whole; a larger one is identified by its size plus a hashed head and tail window
+ * (a conservative identity: an edit confined to the middle of such a file dates no progress); when even that window no longer fits,
+ * nothing is read and the file is identified by its size alone. A symbolic link costs the bytes of its target and is skipped
+ * (its target is not read) once the budget is spent. The budget is strict: no byte is read beyond it.
+ * The signature's prefix names the algorithm; signatures of different algorithms are never compared (see `contentChanged`).
+ */
+async function contentSignature(absolute: string, info: BigIntStats, budget: { remaining: number }): Promise<string> {
+  if (info.isSymbolicLink()) {
+    // The budget is strict for a link too: with nothing left, the target is not even read.
+    if (budget.remaining <= 0) return "skipped:link";
+    const target = await readlink(absolute);
+    budget.remaining = Math.max(0, budget.remaining - Buffer.byteLength(target));
+    return `link:${createHash("sha256").update(target).digest("hex")}`;
+  }
+  if (!info.isFile()) return `other:${info.size}`;
+  const size = Number(info.size);
+  const window = Math.min(size, EDIT_HASH_CHUNK_BYTES);
+  const hashesWhole = size <= MAX_HASHED_EDIT_BYTES && size <= budget.remaining;
+  const bytesToRead = hashesWhole ? size : Math.min(size, 2 * window);
+  if (bytesToRead > budget.remaining) return `skipped:${size}`;
+  budget.remaining -= bytesToRead;
+  const hash = createHash("sha256");
+  const handle = await open(absolute, "r");
+  try {
+    const chunk = Buffer.allocUnsafe(EDIT_HASH_CHUNK_BYTES);
+    const readRange = async (from: number, to: number): Promise<void> => {
+      for (let position = from; position < to;) {
+        const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, to - position), position);
+        if (bytesRead === 0) return;
+        hash.update(chunk.subarray(0, bytesRead));
+        position += bytesRead;
+      }
+    };
+    if (hashesWhole) {
+      await readRange(0, size);
+      return `sha256:${hash.digest("hex")}`;
+    }
+    await readRange(0, window);
+    await readRange(Math.max(window, size - window), size);
+    return `sampled:${size}:${hash.digest("hex")}`;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Signature prefixes that name a content-hashing strategy; the strategy depends on the budget left, not on the file alone. */
+const HASH_SIGNATURE_MODES: ReadonlySet<string> = new Set(["sha256", "sampled", "skipped", "link"]);
+const signatureMode = (signature: string): string => signature.split(":", 1)[0];
+
+/**
+ * Whether a path's content verifiably changed. A signature is only comparable with one computed by the SAME algorithm: a switch
+ * between sha256, sampled and budget-skipped says how much budget was left, not what the file holds, so it confirms nothing.
+ */
+function contentChanged(previous: ChangedPathState | undefined, next: ChangedPathState): boolean {
+  if (previous === undefined) return true;
+  if (previous.signature === next.signature) return false;
+  const [before, after] = [signatureMode(previous.signature), signatureMode(next.signature)];
+  return !(before !== after && HASH_SIGNATURE_MODES.has(before) && HASH_SIGNATURE_MODES.has(after));
+}
+
+/**
+ * The content identity and mtime of each changed path, so progress can be judged path by path instead of from the newest mtime anywhere.
+ * Only paths inside the declared `scope` are read (an empty scope owns everything): a path outside it can never date progress, so it
+ * must not spend the fingerprint budget or the path limit that an in-scope path needs.
+ */
+async function changedPathStates(root: string, status: Buffer, scope?: readonly string[]): Promise<Map<string, ChangedPathState>> {
+  const files = new Map<string, ChangedPathState>();
+  const budget = { remaining: MAX_FINGERPRINT_HASH_BYTES };
+  const candidates = changedPathsOf(status).filter(({ path }) => !scope?.length || findScopeViolations([path], scope).length === 0);
+  for (const { path } of candidates.slice(0, MAX_EDIT_MTIME_PATHS)) {
+    try {
+      const absolute = resolve(root, path);
+      const info = await lstat(absolute, { bigint: true });
+      files.set(path, { signature: await contentSignature(absolute, info, budget), mtimeMs: Number(info.mtimeNs / 1_000_000n) });
+    } catch {
+      // A deleted path (or one that changed under us) has no content to compare and dates no edit.
+      files.set(path, { signature: "gone" });
+    }
+  }
+  return files;
+}
+
+const SCOPE_GLOB_CHARACTER = /[*?[\]{}]/;
+
+/**
+ * Git pathspecs (anchored at the top level) that narrow a status listing to the declared scope. Only the static directory prefix
+ * of each entry is handed to git (`src/runtime/*.{ts,js}` becomes `src/runtime`): git's own glob dialect lacks braces and differs
+ * on `**`, so the full `matchesScope` semantics are applied afterwards to the paths git returns, never replaced by a pathspec.
+ * Empty when the scope cannot be narrowed (an entry with no static directory and a brace glob would need the whole tree).
+ */
+function scopePathspecs(scope: readonly string[]): string[] {
+  const prefixes = new Set<string>();
+  for (const entry of scope) {
+    const pattern = entry.trim().replace(/^\.?\//, "").replace(/\/+$/, "");
+    if (pattern === "") continue;
+    const segments = pattern.split("/");
+    const firstGlob = segments.findIndex((segment) => SCOPE_GLOB_CHARACTER.test(segment));
+    const prefix = (firstGlob === -1 ? segments : segments.slice(0, firstGlob)).join("/");
+    if (prefix !== "") prefixes.add(`:(top,literal)${prefix}`);
+    else if (pattern.includes("{")) return [];
+    else prefixes.add(`:(top,glob)${pattern}`);
+  }
+  return [...prefixes];
+}
+
+/**
+ * The changed paths of the checkout and their content state, for write-progress detection. It lists paths by NAME only (never
+ * patch contents through `git diff`, which can overflow its buffer on a large pending change and hide a real edit); when even the
+ * name listing overflows, it lists just the declared scope. Undefined when the checkout cannot be listed at all.
+ */
+export async function changedFileStates(
+  cwd: string, root: string, jobId: string | undefined, scope?: readonly string[],
+): Promise<ReadonlyMap<string, ChangedPathState> | undefined> {
+  const list = (pathspecs: readonly string[]) => runFilterFreeGit(
+    cwd, ["status", "--porcelain=v1", "-uall", "-z", IGNORE_SUBMODULES, ...(pathspecs.length ? ["--", ...pathspecs] : [])],
+    { jobId, timeout: GIT_SNAPSHOT_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+  );
+  try {
+    let status: Buffer;
+    try {
+      status = await list([]);
+    } catch (error) {
+      const pathspecs = scope?.length ? scopePathspecs(scope) : [];
+      if ((error as { code?: unknown }).code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || pathspecs.length === 0) throw error;
+      status = await list(pathspecs);
+    }
+    return await changedPathStates(root, status, scope);
+  } catch {
+    return undefined; // Timeouts, output limits and files changing mid-snapshot are inconclusive.
+  }
+}
+
+export async function treeFingerprint(cwd: string, root: string, jobId?: string, scope?: readonly string[]): Promise<TreeFingerprint | undefined> {
   // `status` and `diff` hash working-tree files through their clean filters, so every call runs with the filters disabled.
   const git = (...args: string[]) => runFilterFreeGit(cwd, args, { jobId, timeout: GIT_SNAPSHOT_TIMEOUT_MS, maxBuffer: 1024 * 1024 });
   try {
@@ -205,7 +576,8 @@ export async function treeFingerprint(cwd: string, root: string, jobId?: string)
         hash.update(`\0${info.ino}:${info.size}:${info.ctimeNs}`);
       }
     }
-    return { clean: status.length === 0, digest: hash.digest("hex") };
+    const files = status.length ? await changedPathStates(root, status, scope) : new Map<string, ChangedPathState>();
+    return { clean: status.length === 0, digest: hash.digest("hex"), files };
   } catch {
     return undefined; // Timeouts, output limits and files changing mid-snapshot are inconclusive.
   }
@@ -353,6 +725,8 @@ export interface StoredPlanItem {
   acceptance?: string[];
   output?: ContractKind;
   inputs?: ArtifactInputEdge[];
+  /** `depends_on` edges only an `inputs` edge asked for: a verdict read through them is evidence, never an approval gate. */
+  evidence_only_inputs?: string[];
   cwd_from?: string;
   prompt?: string;
   tournament_group?: string;
@@ -362,6 +736,10 @@ export interface StoredPlanItem {
   judge_permutation?: number;
   /** Normalized readonly access requirements; absent in plans saved before they existed. */
   requires?: SubtaskRequirements;
+  /** Per-subtask override of `defaults.native_subagents`; it can only tighten ("off"), never re-enable what the defaults turned off. */
+  native_subagents?: NativeSubagentPolicy;
+  /** Why the planner picked this route; copied onto every job of the subtask. */
+  selection_source?: SelectionSource;
 }
 
 export interface StoredPlan {
@@ -394,6 +772,8 @@ export interface StoredPlan {
   auto_advance?: boolean;
   auto_advance_paused?: boolean;
   tournament_groups?: Record<string, PlanTournamentGroup>;
+  /** Workflow review policy (tier and repair allowance); it caps the review rounds of every logical artifact. */
+  workflow_policy?: PersistedPlanRecord["workflow_policy"];
 }
 
 export interface IntegrateRequest {
@@ -436,7 +816,7 @@ export interface CancelPlanResult {
   paused_auto_advance: boolean;
 }
 
-export type WaitWakeReason = "terminal" | "all_terminal" | "change" | "deadline" | "cancelled";
+export type WaitWakeReason = "terminal" | "all_terminal" | "quorum" | "change" | "deadline" | "cancelled";
 
 export type { JobPhase };
 
@@ -450,6 +830,24 @@ export interface JobActivity {
   tool_calls?: number;
   /** Latest tool step, redacted, relativized and clipped to `MAX_LIVE_TARGET_BYTES`. */
   last_tool?: ProgressToolStep;
+  /** `until: "quorum"` only: the job is still running after the quorum was met. It is flagged, never cancelled. */
+  straggler?: boolean;
+  /** Warn-only: the job has spent at least `BUDGET_PRESSURE_RATIO` of its extensions or wall time. It never stops a job. */
+  budget_pressure?: BudgetPressure;
+}
+
+/** Why `until: "quorum"` woke (or did not): the completed jobs, the vendor families they cover and the straggler policy. */
+export interface QuorumStatus {
+  min_completed: number;
+  completed_count: number;
+  /** Known vendor families among the completed jobs. */
+  vendors: string[];
+  /** Vendor families the caller required (excluding the host's); empty means "at least two distinct known families". */
+  required_vendors: string[];
+  satisfied: boolean;
+  straggler_grace_sec: number;
+  /** Still-running jobs after the quorum was met. */
+  stragglers: string[];
 }
 
 export interface WaitForStatusResult {
@@ -462,6 +860,8 @@ export interface WaitForStatusResult {
   activity: Record<string, JobActivity>;
   /** Per-job event sequence numbers, so callers can build a cursor that never acknowledges jobs they did not show. */
   jobSeqs?: Record<string, JobSeqs>;
+  /** Set for `until: "quorum"`. */
+  quorum?: QuorumStatus;
 }
 
 export interface JobSeqs {
@@ -474,7 +874,15 @@ export interface WaitForStatusOptions {
   jobIds?: readonly string[];
   planId?: string;
   sinceVersion?: number;
-  until?: "any_change" | "any_terminal" | "all_terminal";
+  until?: StatusWaitUntil;
+  /** `until: "quorum"`: completed jobs needed before waking (default 2). */
+  minCompleted?: number;
+  /** `until: "quorum"`: seconds to keep holding after the quorum is met so stragglers can still finish (default 180). */
+  stragglerGraceSec?: number;
+  /** `until: "quorum"`: vendor families the completed jobs must cover (the host's own family is ignored); default: two distinct known ones. */
+  requiredVendors?: readonly string[];
+  /** `until: "quorum"`: the host's vendor family, which never counts toward independent coverage. */
+  hostVendor?: string;
   /** Opaque cursor from a previous result; ignored when it is malformed or from another runner boot. */
   cursor?: string;
   waitMs?: number;
@@ -553,6 +961,8 @@ export interface SavedSubtaskRef {
   cwd?: string;
   keepPathsInsideCwd?: boolean;
   mode?: RunMode;
+  /** The subtask's own `native_subagents` override, so a bare continuation keeps it. */
+  nativeSubagents?: NativeSubagentPolicy;
 }
 
 interface JobState {
@@ -623,6 +1033,20 @@ interface JobState {
   reviewedUpstream?: Record<string, ReviewedUpstream>;
   /** Plan subtask origin preserved across bare continuation hops (even with context_id) for saved `requires` enforcement. */
   savedSubtaskRef?: SavedSubtaskRef;
+  /** Set when this run is the (single) reroute allowed after a CONTENT_REFUSAL of the same logical subtask. */
+  refusalReroute?: boolean;
+  /** In-memory only: `performance.now()` of the last mutating edit/write/new-file/artifact event; gates write-job extensions. */
+  lastProductiveAt?: number;
+  /** The changed paths of the previous progress probe, compared path by path with the next one. */
+  progressFiles?: ReadonlyMap<string, ChangedPathState>;
+  /** In-memory only: monotonic ms at which the child was spawned (exec phase start). */
+  execStartedMs?: number;
+  /** In-memory only: per-command durations collected from streamed tool events. */
+  commandTimings?: CommandTimingCollector;
+  /** In-memory only: `performance.now()` at which the CLI process ended (exec phase end). */
+  execEndedMs?: number;
+  /** In-memory only: wall-clock ms spent capturing the worktree artifact and diff. */
+  captureMs?: number;
 }
 
 /** A staged integration: the staging worktree and the candidate jobs it combines. */
@@ -635,6 +1059,9 @@ interface StagedIntegration {
   commonDir?: string;
   created_at: string;
   cleaned_job_ids?: string[];
+  /** Snapshot-based stage only: tree of the target working state the stage starts from; apply requires the target to still match it. */
+  base_snapshot_tree?: string;
+  base_snapshot_commit?: string;
 }
 
 type RecordedWorktree = WorktreeInfo & { cleaned?: boolean };
@@ -647,6 +1074,37 @@ interface CandidateEntry {
 }
 
 /** Internal-only switches of `run()`. */
+/** Reservations one admission holds until its job is queued (`committed`); `releaseHold` gives them back otherwise. */
+interface RunHold {
+  refusal?: { key: string; planId?: string; subtaskId?: string; previous: number; viaLedger: boolean };
+  /** Review rounds this admission added (a reused round is never listed, so it is never released). */
+  rounds: Array<{ planId: string; artifactId: string; versionKey: string; jobId: string; maxRounds: number }>;
+  /** The queue slot this admission claimed before its ledger reservations (released when the job is queued or the run ends). */
+  claim?: QueuedSlotRequest;
+  /** The review round reservation deferred until the capacity checks passed. */
+  pendingRounds?: { plan: PersistedPlanRecord; item: StoredPlanItem; reviewed: Record<string, ReviewedUpstream> };
+  committed: boolean;
+  /** Opens the `client_request_id` admission gate for concurrent duplicates (idempotent); set while this admission owns the gate. */
+  openRequestGate?: () => void;
+}
+
+/** A logical subtask (or standalone continuation chain) whose latest attempt ended in CONTENT_REFUSAL. */
+/** The part of a refused job the reroute rules read; a job whose `meta.json` is gone is rebuilt from the plan ledger's refusal marker. */
+type RefusedJob = Pick<JobRecord, "job_id" | "harness" | "model"> & { error: StructuredError };
+
+interface RefusedAttempt {
+  job: RefusedJob;
+  planId?: string;
+  subtaskId?: string;
+}
+
+interface RefusalGate {
+  key: string;
+  planId?: string;
+  subtaskId?: string;
+  refusedJobId: string;
+}
+
 interface RunInternalOptions {
   /** auto_advance reroute: the plan's harness/model/effort may be replaced by a suggested alternative. */
   reroute?: boolean;
@@ -1563,6 +2021,7 @@ function storedPlanOf(record: PersistedPlanRecord): StoredPlan {
     intent: record.intent, host_vendor: record.host_vendor, preset: record.preset, created_at: record.created_at,
     waves: record.waves, workflow_kind: record.workflow_kind, auto_advance: record.auto_advance,
     auto_advance_paused: record.auto_advance_paused, tournament_groups: record.tournament_groups,
+    ...(record.workflow_policy ? { workflow_policy: record.workflow_policy } : {}),
     items: record.node_order.map((id) => {
       const { state: _state, ...node } = record.nodes[id];
       return { ...node };
@@ -1764,6 +2223,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }>();
   private readonly degradations = new Map<string, RuntimeDegradation>();
   private readonly queue: JobState[] = [];
+  /** Queue slots claimed by admissions that reserve ledger state before their job is queued; they count like queued jobs. */
+  private readonly admissionClaims = new Set<QueuedSlotRequest>();
+  /** `client_request_id` -> settles once the admission that owns it queued its job or ended; a concurrent duplicate waits on it. */
+  private readonly requestAdmissions = new Map<string, Promise<void>>();
   private readonly sharedWrites: SharedWriteLocks = new Map();
   /** Shared-write locks whose job could not terminate its process tree: escaped processes may still change the checkout. */
   private readonly poisonedSharedWrites: SharedWriteLocks = new Map();
@@ -1819,6 +2282,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private readonly directPlanAdmissions = new Map<string, number>();
   /** Expiry last written to each plan's ledger file by `extendPlanLifetime`. */
   private readonly persistedExpiry = new Map<string, number>();
+  /** Refusal reroutes admitted in this process per logical subtask (`plan\0subtask`); the ledger holds the persisted count. */
+  private readonly refusalReroutesUsed = new Map<string, number>();
+  /** One snapshot commit per plan wave and source checkout, shared by the parallel write worktrees that start from it. */
+  private readonly waveSnapshots = new Map<string, Promise<WaveSnapshot>>();
+  /** Git common dirs a wave snapshot was taken in, so `pruneDiskRuns` can expire their snapshot refs (bounded). */
+  private readonly snapshotCommonDirs = new Set<string>();
 
   constructor(private readonly options: RunnerOptions) {
     this.store = new JobStore(options.runsDir);
@@ -1941,7 +2410,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   async getPlanProgress(planId: string): Promise<PlanProgressSummary | undefined> {
     const plan = await this.getPersistedPlan(planId);
     if (!plan) return undefined;
-    return computePlanProgress(plan, this.liveJobsOf(planId));
+    return computePlanProgress(plan, this.liveJobsOf(planId), {
+      currentFingerprints: await this.currentFingerprints(plan), maxReviewRounds: this.maxReviewRounds(),
+    });
   }
 
   private liveJobsOf(planId: string): Map<string, JobRecord> {
@@ -1982,7 +2453,64 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
   }
 
+  /**
+   * Admission wrapper: ledger reservations made on the way (the single refusal reroute, review rounds) are given back when the
+   * run is refused before its job was queued, so a rejection never spends a reroute or a round.
+   */
   private async runInternal(input: RunJobRequest, internal: RunInternalOptions): Promise<JobRecord> {
+    const hold: RunHold = { rounds: [], committed: false };
+    try {
+      await this.enterRequestGate(input.client_request_id, hold);
+      return await this.admitRun(input, internal, hold);
+    } finally {
+      // Not queued (a refusal, or a replay that answered with an existing job): every reservation made on the way is given back.
+      hold.openRequestGate?.();
+      this.releaseClaim(hold);
+      if (!hold.committed) await this.releaseHold(hold);
+    }
+  }
+
+  /**
+   * Serializes the ADMISSION of calls that share a `client_request_id`: a concurrent duplicate waits here, before any capacity
+   * check, queue claim or review-round reservation, for the original to be queued (or to fail). It then deduplicates onto the
+   * original job instead of being refused QUEUE_FULL, or holding a slot and a round an independent reviewer needs.
+   */
+  private async enterRequestGate(clientRequestId: unknown, hold: RunHold): Promise<void> {
+    if (typeof clientRequestId !== "string" || clientRequestId === "") return;
+    for (let pending = this.requestAdmissions.get(clientRequestId); pending; pending = this.requestAdmissions.get(clientRequestId)) {
+      await pending;
+    }
+    let open!: () => void;
+    const gate = new Promise<void>((resolveGate) => { open = resolveGate; });
+    this.requestAdmissions.set(clientRequestId, gate);
+    hold.openRequestGate = () => {
+      if (this.requestAdmissions.get(clientRequestId) === gate) this.requestAdmissions.delete(clientRequestId);
+      open();
+    };
+  }
+
+  private releaseClaim(hold: RunHold): void {
+    if (hold.claim) this.admissionClaims.delete(hold.claim);
+    hold.claim = undefined;
+  }
+
+  private async releaseHold(hold: RunHold): Promise<void> {
+    const refusal = hold.refusal;
+    hold.refusal = undefined;
+    const rounds = hold.rounds.splice(0);
+    if (refusal) {
+      this.releaseMemoryRefusal(refusal.key);
+      if (refusal.viaLedger && refusal.planId !== undefined && refusal.subtaskId !== undefined) {
+        const { planId, subtaskId, previous } = refusal;
+        await this.trackLedger(planId, () => this.planLedger.releaseRefusalReroute(planId, subtaskId, previous));
+      }
+    }
+    for (const { planId, artifactId, versionKey, jobId, maxRounds } of rounds) {
+      await this.trackLedger(planId, () => this.planLedger.releaseReviewRound(planId, artifactId, versionKey, jobId, maxRounds));
+    }
+  }
+
+  private async admitRun(input: RunJobRequest, internal: RunInternalOptions, hold: RunHold): Promise<JobRecord> {
     const config = this.options.configManager.reloadIfChanged();
     if (config.cold_start_fallback) throw configInvalidError(this.options.configManager.userPath, config.config_warnings);
     const configRead = ++this.configReads;
@@ -1998,6 +2526,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const replayedWithoutPlan = normalizedInput.plan_id !== undefined && cachedPlan === undefined
       ? this.replayOfEvictedPlan(normalizedInput) : undefined;
     if (replayedWithoutPlan) {
+      // Found an already admitted job: the next duplicate need not queue behind this one's wait for that job to finish.
+      hold.openRequestGate?.();
       await replayedWithoutPlan.admission;
       if (input.async !== true) await this.waitForCompletion(replayedWithoutPlan, input.wait_ms, input.signal);
       return structuredClone(replayedWithoutPlan.record);
@@ -2019,14 +2549,20 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const savedRequiresSource = storedPlan === undefined
       ? await this.findParentSavedRequires(normalizedInput, parentState) : undefined;
     // cwd and prompt are hydrated before the fingerprint so explicit and omitted equivalents deduplicate identically.
+    // Option B: after a CONTENT_REFUSAL the host may name another model for the same plan subtask (the one allowed reroute);
+    // the independence and the one-reroute cap are enforced by `checkRefusalReroute` below, not by the plan-match rule.
+    const refusedAttempt = await this.findRefusedAttempt(normalizedInput, storedPlan, parentState);
+    const refusalReroute = refusedAttempt !== undefined && (normalizedInput.model !== undefined || normalizedInput.harness !== undefined);
     const request = this.hydrateRequest(
-      resolveRunRequest(normalizedInput, storedPlan, config, parentState?.record, internal.reroute === true, savedRequiresSource, env),
+      resolveRunRequest(normalizedInput, storedPlan, config, parentState?.record, internal.reroute === true || refusalReroute, savedRequiresSource, env),
       storedPlan, parentState?.record, config.defaults.require_plan_id,
     );
     await assertPlanCwdMatches(storedPlan, request);
     const fingerprint = request.client_request_id ? await requestFingerprint(request) : undefined;
     const existing = this.getReplay(request.client_request_id, fingerprint);
     if (existing) {
+      // Found an already admitted job: the next duplicate need not queue behind this one's wait for that job to finish.
+      hold.openRequestGate?.();
       await existing.admission;
       if (request.async !== true) await this.waitForCompletion(existing, request.wait_ms, request.signal);
       return structuredClone(existing.record);
@@ -2093,8 +2629,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const cwd = await validateCwd(request.cwd, this.options.allowedCwdRoots ?? allowedRootsFromEnv(env), jobId);
     // The parent must also have run in this directory, which is only known once the directory is validated.
     if (request.continue_from_job_id !== undefined) this.assertContinuationScope(request, cwd);
+    // Option B: a rerun of a subtask whose latest attempt was refused is the one allowed reroute, and only to an independent vendor.
+    const refusalGate = refusedAttempt
+      ? await this.checkRefusalReroute(refusedAttempt, storedPlan ?? (refusedAttempt.planId ? this.getPlan(refusedAttempt.planId) : undefined), harnessId, modelId, config)
+      : undefined;
     // Resolved before the requirements are normalized: a cwd_from reader works in its upstream worktree, not in `cwd`.
-    const upstream = plannedItem && request.plan_id ? await this.assertDependenciesMet(request.plan_id, plannedItem) : undefined;
+    const upstream = plannedItem && request.plan_id ? await this.assertDependenciesMet(request.plan_id, plannedItem, config.defaults.max_review_rounds, hold) : undefined;
     const readerWorktree = plannedItem?.cwd_from !== undefined
       ? await this.resolveCwdFrom(plannedItem, mode, upstream?.[plannedItem.cwd_from]?.job_id) : undefined;
     // Before any slot, worktree or CLI invocation: a run the harness cannot serve fails here with zero cost.
@@ -2103,7 +2643,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     });
     const cliLimits = await discoverCliLimits(harness.driver, harness, { ...this.options.cliLimits, env, cwd: cwd.realCwd });
     const concurrency = resolveHarnessConcurrency({ harnessId, harness, defaults: config.defaults, cliLimits });
-    const nativeSubagents = buildNativeSubagentsControl(concurrency, cliLimits, config.defaults.native_subagents);
+    // A bare continuation has no plan_id on the call: the saved subtask (resolved like `requires`) carries the override.
+    const nativeOverride = plannedItem?.native_subagents ?? savedRequiresSource?.item.native_subagents ??
+      (parentState?.savedSubtaskRef && parentState.savedSubtaskRef.contextId === request.context_id ? parentState.savedSubtaskRef.nativeSubagents : undefined);
+    const nativeSubagents = buildNativeSubagentsControl(concurrency, cliLimits, config.defaults.native_subagents, nativeOverride);
     const sessionKey = deriveSessionKey({
       scope: config.defaults.concurrency_scope, contextId: request.context_id, cwd, worktreesDir: this.options.worktreesDir ?? getWorktreesDir(),
     });
@@ -2114,9 +2657,29 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const sessionCap = this.adoptSessionCap(sessionKey, Math.floor(config.defaults.max_concurrency), configRead);
     const harnessCap = Math.min(concurrency.effective_cap, this.rememberHarnessConcurrency(sessionKey, harnessId, concurrency, configRead).effective_cap);
 
+    // Ledger reservations are made before the synchronous admission section (they are async, under the plan's cross-process
+    // lock) and given back by `runInternal` when any admission check below refuses the run, so a rejection never spends them.
+    const maxQueued = Math.max(0, Math.floor(config.defaults.max_queue_size));
+    const candidate: QueuedSlotRequest = { sessionKey, harnessId, sessionCap, harnessCap, ready: true };
+    const capacitySaturation = () => sessionCap < 1 ? this.noSlotsSaturation(candidate) : this.checkCapacity(candidate, hostCap, maxQueued);
+    // The queue slot is CLAIMED before any review round or reroute is reserved: the claim counts like a queued job for every other
+    // admission (checked and taken in one synchronous step), so a full queue refuses the run before it writes anything and two
+    // racing reviewers cannot both reserve on the strength of the same free slot. The claim is released when the job is queued or
+    // the run ends; a later refusal still gives back this job's own holds only.
+    const reservesLedger = refusalGate !== undefined || hold.pendingRounds !== undefined;
+    const earlySaturation = reservesLedger ? capacitySaturation() : undefined;
+    if (earlySaturation) throw this.queueFullError(earlySaturation, candidate, hostCap, maxQueued);
+    if (reservesLedger) {
+      hold.claim = candidate;
+      this.admissionClaims.add(candidate);
+    }
+    if (refusalGate) hold.refusal = await this.reserveRefusalReroute(refusalGate);
+    if (hold.pendingRounds) await this.reserveReviewRounds(hold, jobId, config.defaults.max_review_rounds);
+
     // Admission and reservations are synchronous after path validation.
     const concurrentReplay = this.getReplay(request.client_request_id, fingerprint);
     if (concurrentReplay) {
+      hold.openRequestGate?.();
       await concurrentReplay.admission;
       if (request.async !== true) await this.waitForCompletion(concurrentReplay, request.wait_ms, request.signal);
       return structuredClone(concurrentReplay.record);
@@ -2162,14 +2725,20 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
     // Re-checked synchronously: a writer or a cleanup may have claimed the upstream worktree during the awaits above.
     if (readerWorktree) this.assertReaderLeaseAvailable(readerWorktree);
-    const slots = sessionCap;
-    const maxQueued = Math.max(0, Math.floor(config.defaults.max_queue_size));
-    const candidate: QueuedSlotRequest = { sessionKey, harnessId, sessionCap: slots, harnessCap, ready: true };
-    const saturation = slots < 1 ? this.noSlotsSaturation(candidate) : this.checkCapacity(candidate, hostCap, maxQueued);
+    const saturation = capacitySaturation();
     if (saturation) throw this.queueFullError(saturation, candidate, hostCap, maxQueued);
 
+    // A bare continuation (no harness, no model) keeps the parent's route, so it also keeps why that route was chosen: a parent
+    // that ran a fallback route is not turned into an "override" just because the plan item names another route.
+    const parentRecord = parentState?.record;
+    const inheritedSource = normalizedInput.harness === undefined && normalizedInput.model === undefined &&
+      parentRecord?.harness === harnessId && parentRecord.model === modelId ? parentRecord.selection_source : undefined;
+    const selectionSource = inheritedSource ?? actualSelectionSource({
+      planned: plannedItem ?? savedRequiresSource?.item, harnessId, modelId, reroute: internal.reroute === true, refused: refusedAttempt,
+    });
     const borrowedWorktree = readerWorktree ?? continuation?.reusedWorktree;
-    const record: JobRecord = {
+    const launchedVendor = vendorOfRoute(config, harnessId, modelId);
+    const record: LaunchedJobRecord = {
       job_id: jobId,
       status: "queued",
       version: 1,
@@ -2191,6 +2760,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       ...(output ? { contract_kind: output } : {}),
       ...(scope?.length ? { scope: [...scope] } : {}),
       ...(requires ? { requires } : {}),
+      ...(selectionSource ? { selection_source: selectionSource } : {}),
+      ...(launchedVendor !== undefined ? { resolved_vendor: launchedVendor } : {}),
       exclude_harnesses: storedPlan?.exclude_harnesses?.length ? [...storedPlan.exclude_harnesses] : undefined,
       exclude_models: storedPlan?.exclude_models?.length ? [...storedPlan.exclude_models] : undefined,
       explicit_harnesses: storedPlan?.explicit_harnesses?.length ? [...storedPlan.explicit_harnesses] : undefined,
@@ -2208,6 +2779,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           "preserve its progress; pass fresh: true to start over instead."] : []),
         ...(continuation?.warnings ?? []),
         ...poisonedWarnings,
+        ...nativeOffOverrideWarnings(adapter, harness, mode, nativeOverride),
         // A saved plan subtask's normalization messages were already shown in its preview row.
         ...(plannedItem === undefined ? requiresMessages : []),
       ],
@@ -2223,6 +2795,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         cwd: storedPlan.cwd ?? cwd.realCwd,
         keepPathsInsideCwd: isolation === "worktree" || plannedItem?.cwd_from !== undefined,
         mode: plannedItem?.mode ?? mode,
+        ...(nativeOverride ? { nativeSubagents: nativeOverride } : {}),
       }
       : savedRequiresSource
         ? {
@@ -2233,6 +2806,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           cwd: savedRequiresSource.plan.cwd ?? cwd.realCwd,
           keepPathsInsideCwd: savedRequiresSource.item.isolation === "worktree" || savedRequiresSource.item.cwd_from !== undefined,
           mode: savedRequiresSource.item.mode,
+          ...(nativeOverride ? { nativeSubagents: nativeOverride } : {}),
         }
         : parentState?.savedSubtaskRef && parentState.savedSubtaskRef.contextId === request.context_id
           ? parentState.savedSubtaskRef
@@ -2246,10 +2820,13 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       abort: new AbortController(),
       changeSeq: ++this.seq, outputBytes: 0, livePhase: "queued", reservedWorktree: continuation?.reusedWorktree,
       readerWorktree, reviewedUpstream: upstream, rerouted: internal.reroute === true,
+      ...(refusalGate ? { refusalReroute: true } : {}),
       ...(savedSubtaskRef ? { savedSubtaskRef } : {}),
       ...(carriedPlanMcp ? { planMcp: carriedPlanMcp } : {}),
     };
     this.jobs.set(jobId, state);
+    hold.committed = true;
+    this.releaseClaim(hold);
     if (request.plan_id !== undefined && carriedPlanMcp) this.notePlanMcpTightening(request.plan_id, carriedPlanMcp);
     if (continuation?.reusedWorktree) this.activeWorktrees.add(continuation.reusedWorktree.path);
     if (readerWorktree) this.addReader(readerWorktree.path, jobId);
@@ -2269,6 +2846,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         mcpRequest: canonicalMcpRequest(request),
       });
     }
+    hold.openRequestGate?.();
     state.admission = this.initialize(state);
     this.notify();
     this.maybePruneDiskRuns();
@@ -2310,37 +2888,77 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     return meta?.job_id === jobId ? meta as JobRecord : undefined;
   }
 
-  /** Every producer a planned subtask needs (depends_on, inputs, cwd_from) must have completed with a usable result. */
-  private async assertDependenciesMet(planId: string, item: StoredPlanItem): Promise<Record<string, ReviewedUpstream> | undefined> {
+  /**
+   * Every producer a planned subtask needs (depends_on, inputs, cwd_from) must have completed with a usable result. A gating
+   * edge to a verdict also needs an approval. An edge that is ONLY an `inputs` edge to a verdict is evidence (a repair or a delta
+   * re-review reads a request_changes verdict): it needs a completed, valid verdict, never an approval.
+   */
+  private async assertDependenciesMet(
+    planId: string, item: StoredPlanItem, maxReviewRounds?: number, hold?: RunHold,
+  ): Promise<Record<string, ReviewedUpstream> | undefined> {
     const dependencies = dependenciesOf(item);
     if (dependencies.length === 0) return undefined;
     const ledger = await this.getPersistedPlan(planId);
     const nodes = ledger?.nodes ?? {};
     const jobs = this.liveJobsOf(planId);
-    const stale = ledger ? computePlanProgress(ledger, jobs).stale_reviews ?? [] : [];
+    const currentFingerprints = ledger ? await this.currentFingerprints(ledger) : {};
+    const stale = ledger ? computePlanProgress(ledger, jobs, { currentFingerprints, maxReviewRounds }).stale_reviews ?? [] : [];
+    const staleIds: ReadonlySet<string> = new Set(stale);
+    const config = this.options.configManager.reloadIfChanged();
     const reviewed: Record<string, ReviewedUpstream> = Object.create(null);
     const unmet: Array<{ subtask_id: string; reason: string }> = [];
+    const reviewsArtifacts = ledger !== undefined && Object.hasOwn(nodes, item.id) && isReviewNode(nodes[item.id]);
     for (const dependency of dependencies) {
       const node = Object.hasOwn(nodes, dependency) ? nodes[dependency] : undefined;
-      const gate = node && evaluateNodePrerequisite(node, nodes, jobs, { planId });
+      const evidenceOnly = isEvidenceOnlyEdge(item, dependency, node);
+      const gate = node && (evidenceOnly
+        ? evaluateEvidencePrerequisite(node, nodes, jobs, { planId })
+        : evaluateNodePrerequisite(node, nodes, jobs, { planId }));
       if (!node || !gate?.satisfied) {
         unmet.push({ subtask_id: dependency, reason: gate?.reason ?? `Dependency ${dependency} is missing.` });
         continue;
       }
-      const staleAncestor = stale.find((id) => hasUpstream(nodes, dependency, id));
+      // The same approval-edge walk `computePlanProgress` uses: an evidence-only edge is never crossed, so the original
+      // request_changes verdict behind a repair cannot demand a fresh approval from the nodes that read the repair.
+      const staleAncestor = evidenceOnly ? undefined : staleGatingAncestor(nodes, dependency, staleIds);
       if (staleAncestor !== undefined) {
-        const gate = evaluateNodePrerequisite(nodes[staleAncestor], nodes, jobs, { planId });
+        const gate = evaluateNodePrerequisite(nodes[staleAncestor], nodes, jobs, { planId, currentFingerprints });
         unmet.push({ subtask_id: dependency, reason: gate.reason ?? `Review ${staleAncestor} is stale.` });
         continue;
       }
       const jobId = node.state.latest_job_id ?? node.state.job_ids?.at(-1);
       const live = jobId ? jobs.get(jobId) : this.latestSubtaskState(planId, dependency)?.record;
+      const fingerprint = await this.artifactFingerprintOf(node, live, ledger?.cwd);
+      // An approval is bound to a verifiable artifact fingerprint: a shared checkout that cannot be frozen cannot be reviewed.
+      // A checkout that was fingerprinted before and cannot be read now (a broken or missing .git, a vanished checkout) is never
+      // trusted as a non-repository: a re-review of it fails closed whatever `isGitCheckout` says.
+      if (reviewsArtifacts && fingerprint === undefined && !isReviewNode(node) &&
+        (ledger !== undefined && recordedFingerprintOf(ledger, dependency) ||
+          (node.mode === "write" && node.isolation !== "worktree" && await this.isGitCheckout(ledger?.cwd)))) {
+        unmet.push({
+          subtask_id: dependency,
+          reason: `The artifact fingerprint of ${dependency} cannot be read (the checkout could not be snapshotted), so no approval can be bound to it.`,
+        });
+        continue;
+      }
+      // The exact job the review will see and the route that job REALLY ran on (not the planned or current binding), resolved now:
+      // a later refusal avoids the vendor that produced this artifact even after the author completed a newer attempt elsewhere.
+      const producer = live ?? (jobId ? await this.storedJob(jobId) : undefined);
+      // The vendor recorded at launch wins; only a job that predates that record falls back to today's catalog binding.
+      const producedVendor = producer
+        ? (producer as LaunchedJobRecord).resolved_vendor ?? vendorOfRoute(config, producer.harness, producer.model) : undefined;
       reviewed[dependency] = {
         job_id: live?.job_id ?? jobId,
+        ...(producer && producedVendor !== undefined ? { harness: producer.harness, model: producer.model, vendor: producedVendor } : {}),
         result_commit: live?.worktree?.result_commit ?? node.state.captured_commit,
+        ...(fingerprint !== undefined ? { artifact_fingerprint: fingerprint } : {}),
       };
     }
-    if (unmet.length === 0) return reviewed;
+    if (unmet.length === 0) {
+      // Reserved later, once the run passed its capacity checks (see `reserveReviewRounds`).
+      if (ledger && hold) hold.pendingRounds = { plan: ledger, item, reviewed };
+      return reviewed;
+    }
     throw {
       code: "DEPENDENCY_PENDING",
       message: `Subtask ${JSON.stringify(item.id)} cannot start yet: ` +
@@ -2349,6 +2967,356 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       failure_scope: "job",
       details: { unmet_dependencies: unmet },
     } satisfies StructuredError;
+  }
+
+  /** Whether `cwd` is inside a Git work tree (a non-repository checkout has no snapshot to fingerprint, by design). */
+  private async isGitCheckout(cwd: string | undefined): Promise<boolean> {
+    if (!cwd) return false;
+    try {
+      return (await runFilterFreeGit(cwd, ["rev-parse", "--is-inside-work-tree"], { timeout: GIT_SNAPSHOT_TIMEOUT_MS, maxBuffer: 4096 }))
+        .toString("utf8").trim() === "true";
+    } catch {
+      return false;
+    }
+  }
+
+  /** `defaults.max_review_rounds` of the current config (default 3). */
+  private maxReviewRounds(): number {
+    return this.options.configManager.reloadIfChanged().defaults.max_review_rounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
+  }
+
+  /** Tree of the shared checkout's working state, or undefined when it cannot be frozen (not a repository, a rebase, ...). */
+  private async sharedCheckoutTree(cwd: string | undefined): Promise<string | undefined> {
+    if (!cwd) return undefined;
+    try {
+      const taken = await snapshotTree(cwd, { createRef: false, ...(this.options.locksDir ? { locksDir: this.options.locksDir } : {}) });
+      return taken.ok ? taken.snapshot.tree : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The artifact fingerprint an approval binds to: the captured worktree digest for a worktree author, and the tree of the
+   * shared checkout for a shared write author (so a later host edit changes it). A readonly upstream has no artifact.
+   */
+  private async artifactFingerprintOf(node: PersistedPlanNode, live: JobRecord | undefined, cwd: string | undefined): Promise<string | undefined> {
+    if (node.isolation === "worktree") return live?.worktree?.artifact_digest ?? node.state.artifact_digest;
+    return node.mode === "write" ? this.sharedCheckoutTree(cwd) : undefined;
+  }
+
+  /** Current fingerprints of the shared-mode authors some review recorded a fingerprint for; worktree authors read their own digest. */
+  private async currentFingerprints(plan: PersistedPlanRecord): Promise<Record<string, string>> {
+    const wanted = new Set<string>();
+    for (const node of Object.values(plan.nodes)) {
+      for (const [upstreamId, seen] of Object.entries(node.state.reviewed_upstream ?? {})) {
+        const upstream = Object.hasOwn(plan.nodes, upstreamId) ? plan.nodes[upstreamId] : undefined;
+        if (seen.artifact_fingerprint !== undefined && upstream && upstream.isolation !== "worktree") wanted.add(upstreamId);
+      }
+    }
+    if (wanted.size === 0) return {};
+    const tree = await this.sharedCheckoutTree(plan.cwd);
+    return tree === undefined ? {} : Object.fromEntries([...wanted].map((id) => [id, tree]));
+  }
+
+  /**
+   * Reserves, under the ledger lock, the review round a review subtask starts for each artifact it reviews. A duplicate launch
+   * or a restart of the same artifact version reuses its round; a new version past the cap (`defaults.max_review_rounds`,
+   * tightened by the plan's workflow tier) is refused with REVIEW_EXHAUSTED and never approved automatically. After the budget is
+   * spent, a reviewer that already holds a blocking verdict on the exact version cannot relaunch it to overwrite that verdict.
+   * Runs only once the job passed its first capacity check (the queue is claimed before any round); every hold it takes is
+   * recorded in `hold` so a later refusal gives back this job's hold only: a version a peer reviewer holds stays reserved.
+   */
+  private async reserveReviewRounds(hold: RunHold, jobId: string, maxRounds?: number): Promise<void> {
+    const pending = hold.pendingRounds;
+    hold.pendingRounds = undefined;
+    if (!pending) return;
+    const { plan, item, reviewed } = pending;
+    const node = Object.hasOwn(plan.nodes, item.id) ? plan.nodes[item.id] : undefined;
+    if (!node || !isReviewNode(node)) return;
+    const cap = maxRounds ?? this.maxReviewRounds();
+    const artifacts = new Map<string, { seen: ReviewedUpstream; upstreamId: string }>();
+    for (const [upstreamId, seen] of Object.entries(reviewed)) {
+      const upstream = Object.hasOwn(plan.nodes, upstreamId) ? plan.nodes[upstreamId] : undefined;
+      if (!upstream || isReviewNode(upstream)) continue;
+      artifacts.set(logicalArtifactId(plan.nodes, upstreamId), { seen, upstreamId });
+    }
+    for (const [artifactId, { seen, upstreamId }] of artifacts) {
+      const versionKey = [seen.job_id ?? "", seen.result_commit ?? "", seen.artifact_fingerprint ?? ""].join("|");
+      let reservation: Awaited<ReturnType<PlanLedger["reserveReviewRound"]>>;
+      await this.writeLedger(plan.plan_id, async () => {
+        reservation = await this.planLedger.reserveReviewRound(plan.plan_id, artifactId, versionKey, cap, { reviewerId: item.id, upstreamId, jobId });
+      });
+      // Only this admission's own hold is listed (a version a peer or an earlier job holds is never given back with it).
+      if (reservation?.held) hold.rounds.push({ planId: plan.plan_id, artifactId, versionKey, jobId, maxRounds: cap });
+      if (reservation?.exhausted) {
+        const preserved = reservation.reason === "final_verdict";
+        throw {
+          code: "REVIEW_EXHAUSTED",
+          message: preserved
+            ? `Review ${JSON.stringify(item.id)} already holds the final blocking verdict on this version of artifact ${JSON.stringify(artifactId)} ` +
+              `after all ${reservation.max_rounds} review rounds; relaunching it would overwrite that verdict. Nothing is approved automatically: ` +
+              "stop and ask the user how to proceed."
+            : `Artifact ${JSON.stringify(artifactId)} used all ${reservation.max_rounds} review rounds (defaults.max_review_rounds and the workflow tier) ` +
+              "and still has open blockers or an approval that went stale. Nothing is approved automatically: stop and ask the user how to proceed.",
+          retryable: false, failure_scope: "job", safe_to_reroute: false,
+          details: {
+            artifact: artifactId, rounds_used: reservation.max_rounds, max_rounds: reservation.max_rounds,
+            ...(preserved ? { reason: "final_verdict_preserved", reviewer: item.id } : {}),
+          },
+        } satisfies StructuredError;
+      }
+    }
+  }
+
+  private isRefusal(job: JobRecord | RefusedJob | undefined): job is (JobRecord | RefusedJob) & { error: StructuredError } {
+    if (job === undefined || !("error" in job)) return false;
+    return ("status" in job ? job.status === "failed" : true) && job.error?.code === "CONTENT_REFUSAL";
+  }
+
+  /**
+   * The latest attempt of a plan subtask this process or the ledger knows. Another runner sharing the ledger may have queued a
+   * newer attempt than any job cached here, so the ledger's latest job wins whenever it is newer than the local one: a persisted
+   * refusal never misses the safety, remediation and reroute-reservation checks. When that latest attempt's metadata cannot be read,
+   * the ledger's refusal marker stands in for it; without a marker the attempt may still have been a refusal, so the run fails closed
+   * instead of falling back to an older local completion (unless the ledger itself records the latest attempt as completed).
+   */
+  private async latestAttemptOf(planId: string, subtaskId: string): Promise<JobRecord | RefusedJob | undefined> {
+    const ledger = await this.getPersistedPlan(planId);
+    const node = ledger && Object.hasOwn(ledger.nodes, subtaskId) ? ledger.nodes[subtaskId] : undefined;
+    const latestId = node?.state.latest_job_id ?? node?.state.job_ids?.at(-1);
+    const local = this.latestSubtaskState(planId, subtaskId)?.record;
+    if (!node || !latestId || latestId === local?.job_id) return local;
+    const persisted = await this.storedJob(latestId);
+    if (persisted) return local === undefined || jobTimeOf(persisted, "created") >= jobTimeOf(local, "created") ? persisted : local;
+    const marker = node.state.refusal;
+    if (marker?.job_id === latestId) return refusedJobOf(marker);
+    if (node.state.status === "completed") return local;
+    const inFlight = node.state.status === "queued" || node.state.status === "running";
+    throw failure("CONCURRENCY_LIMIT",
+      `The latest attempt ${latestId} of subtask ${JSON.stringify(subtaskId)} cannot be read (its job metadata is missing or unreadable), so a ` +
+      `retry cannot be checked against a possible content refusal. ${inFlight ? "Wait for that attempt to finish." : "Stop and inspect the run directory."}`,
+      inFlight);
+  }
+
+  /**
+   * The job that actually produced a plan subtask's artifact: its newest COMPLETED job, whether this process ran it or only the
+   * ledger recorded it (live, then the ledger's history; the newer of the two wins). `unresolved` is set when the ledger says the
+   * subtask completed but its latest job's metadata cannot be read, so the producing route is not known.
+   */
+  private async latestProducerOf(planId: string, subtaskId: string): Promise<{ job?: JobRecord; unresolved: boolean }> {
+    let live: JobRecord | undefined;
+    for (const state of this.jobs.values()) {
+      if (state.record.plan_id === planId && state.record.subtask_id === subtaskId && state.record.status === "completed") live = state.record;
+    }
+    const ledger = await this.getPersistedPlan(planId);
+    const node = ledger && Object.hasOwn(ledger.nodes, subtaskId) ? ledger.nodes[subtaskId] : undefined;
+    let persisted: JobRecord | undefined;
+    for (const jobId of [...(node?.state.job_ids ?? []), ...(node?.state.latest_job_id ? [node.state.latest_job_id] : [])].reverse()) {
+      const record = await this.storedJob(jobId);
+      if (record?.status === "completed") {
+        persisted = record;
+        break;
+      }
+    }
+    const latestId = node?.state.latest_job_id ?? node?.state.job_ids?.at(-1);
+    const unresolved = node?.state.status === "completed" && latestId !== undefined && (await this.storedJob(latestId)) === undefined;
+    const job = live === undefined || (persisted !== undefined && jobTimeOf(persisted) >= jobTimeOf(live)) ? persisted : live;
+    return { ...(job ? { job } : {}), unresolved };
+  }
+
+  /**
+   * Option B: the logical subtask this run continues when its latest attempt ended in CONTENT_REFUSAL. It is found for a plan
+   * subtask (named, or the only one of a single-item plan) and for a continuation of a refused job, plan or no plan.
+   */
+  private async findRefusedAttempt(
+    input: RunJobRequest, plan: StoredPlan | undefined, parent: JobState | undefined,
+  ): Promise<RefusedAttempt | undefined> {
+    const subtaskId = input.subtask_id ?? (plan?.items?.length === 1 ? plan.items[0].id : undefined);
+    if (plan && input.plan_id !== undefined && subtaskId !== undefined) {
+      const latest = await this.latestAttemptOf(input.plan_id, subtaskId);
+      if (this.isRefusal(latest)) return { job: latest, planId: input.plan_id, subtaskId };
+    }
+    const record = parent?.record;
+    if (this.isRefusal(record) && (input.plan_id === undefined || input.plan_id === record.plan_id) &&
+      (input.subtask_id === undefined || input.subtask_id === record.subtask_id)) {
+      return { job: record, ...(record.plan_id !== undefined ? { planId: record.plan_id } : {}), ...(record.subtask_id !== undefined ? { subtaskId: record.subtask_id } : {}) };
+    }
+    return undefined;
+  }
+
+  /** Refusal reroutes a standalone continuation chain already used: every job of the chain (this one included) that was a reroute. */
+  private chainRefusalReroutes(jobId: string): number {
+    let count = 0;
+    const seen = new Set<string>();
+    for (let current: string | undefined = jobId; current !== undefined && !seen.has(current); ) {
+      seen.add(current);
+      const state = this.jobs.get(current);
+      if (state?.refusalReroute) count += 1;
+      current = state?.record.continued_from;
+    }
+    return count;
+  }
+
+  /**
+   * What the refused review job was admitted against: its live state, else the ledger node while that job is still the latest attempt.
+   * Undefined when neither is known (the reroute then cannot prove independence).
+   */
+  private async reviewedUpstreamOf(job: Pick<JobRecord, "job_id">, planId: string, subtaskId: string): Promise<Record<string, ReviewedUpstream> | undefined> {
+    const live = this.lookupJob(job.job_id)?.reviewedUpstream;
+    if (live) return live;
+    const ledger = await this.getPersistedPlan(planId);
+    const node = ledger && Object.hasOwn(ledger.nodes, subtaskId) ? ledger.nodes[subtaskId] : undefined;
+    return node && latestJobIdOf(node.state) === job.job_id ? node.state.reviewed_upstream : undefined;
+  }
+
+  /**
+   * Vendors a reroute of a refused job must avoid: the refuser's ACTUAL route and, for a review subtask, every producer's
+   * planned route plus the route that really produced the reviewed artifact (the latest completed job, which a reroute may
+   * have changed). For each producer the review reads from, the EXACT job and route recorded when the review was admitted are
+   * avoided too (a newer author attempt completed meanwhile must not hide the vendor of the artifact the reviewer saw). A vendor
+   * that cannot be resolved, or whose recorded route no longer resolves to the recorded vendor in the current catalog, becomes
+   * UNKNOWN_VENDOR, which disqualifies every candidate.
+   */
+  private async refusalAvoidVendorSet(
+    config: ConfigSnapshot, refused: Pick<JobRecord, "job_id" | "harness" | "model">, plan: StoredPlan | undefined, subtaskId: string | undefined,
+  ): Promise<Set<string>> {
+    const avoid = new Set<string>([vendorOfRoute(config, refused.harness, refused.model) ?? UNKNOWN_VENDOR]);
+    const reviewItem = plan?.items?.find((entry) => entry.id === subtaskId);
+    const reviewedDependencies = new Set(reviewItem ? dependenciesOf(reviewItem) : []);
+    const reviewed = plan && subtaskId !== undefined && reviewedDependencies.size > 0
+      ? await this.reviewedUpstreamOf(refused, plan.plan_id, subtaskId) : undefined;
+    for (const producerId of refusalProducerIds(plan, subtaskId)) {
+      const planned = plan?.items?.find((entry) => entry.id === producerId);
+      if (planned) avoid.add(vendorOfRoute(config, planned.harness, planned.model) ?? UNKNOWN_VENDOR);
+      const actual = plan ? await this.latestProducerOf(plan.plan_id, producerId) : undefined;
+      if (actual?.job) avoid.add(vendorOfRoute(config, actual.job.harness, actual.job.model) ?? UNKNOWN_VENDOR);
+      // The route that really produced the artifact is unknown (its job metadata is missing): never fall back to the planned route alone.
+      if (actual?.unresolved) avoid.add(UNKNOWN_VENDOR);
+      if (!reviewedDependencies.has(producerId)) continue;
+      const seen = reviewed !== undefined && Object.hasOwn(reviewed, producerId) ? reviewed[producerId] : undefined;
+      if (seen?.job_id === undefined || seen.harness === undefined || seen.model === undefined || seen.vendor === undefined) {
+        avoid.add(UNKNOWN_VENDOR);
+        continue;
+      }
+      avoid.add(seen.vendor);
+      const currentVendor = vendorOfRoute(config, seen.harness, seen.model);
+      if (currentVendor !== seen.vendor) avoid.add(currentVendor ?? UNKNOWN_VENDOR).add(UNKNOWN_VENDOR);
+    }
+    return avoid;
+  }
+
+  /** Refusal reroutes already spent on a logical subtask (or standalone chain): the larger of the ledger's and this process's count. */
+  private async refusalReroutesSpent(planId: string | undefined, subtaskId: string | undefined, jobId: string): Promise<number> {
+    if (planId === undefined || subtaskId === undefined) return Math.max(this.chainRefusalReroutes(jobId), this.refusalReroutesUsed.get(refusalKey("", jobId)) ?? 0);
+    const ledger = await this.getPersistedPlan(planId);
+    const node = ledger && Object.hasOwn(ledger.nodes, subtaskId) ? ledger.nodes[subtaskId] : undefined;
+    return Math.max(node?.state.refusal_reroutes ?? 0, this.refusalReroutesUsed.get(refusalKey(planId, subtaskId)) ?? 0);
+  }
+
+  /**
+   * Option B gate. A new run of a subtask whose latest attempt ended in CONTENT_REFUSAL is the single allowed reroute, and only
+   * when that refusal itself was cleared for it (`safe_to_reroute` and `remediation: "reroute_independent_once"`): it must use
+   * another route of a known vendor that is neither the refuser's nor any producer's (the same rule the suggestions use), and a
+   * second one is refused. Returns the reservation to make once the plan lock is taken, or throws.
+   */
+  private async checkRefusalReroute(
+    refused: RefusedAttempt, plan: StoredPlan | undefined, harnessId: string, modelId: string, config: ConfigSnapshot,
+  ): Promise<RefusalGate> {
+    const { job: latest, planId, subtaskId } = refused;
+    const hint = latest.error?.details?.hint;
+    const details = (extra: Record<string, unknown>) => ({ ...extra, ...(hint !== undefined ? { hint } : {}) });
+    if (latest.error?.safe_to_reroute !== true || latest.error.remediation !== "reroute_independent_once") {
+      throw refusalStop("The refusal was not cleared for a reroute (the checkout may have been touched, or no independent vendor was available). " +
+        "Stop and report the refusal to the user.", details({ refused_model: latest.model }));
+    }
+    const standalone = planId === undefined || subtaskId === undefined;
+    const key = standalone ? refusalKey("", latest.job_id) : refusalKey(planId, subtaskId);
+    const used = await this.refusalReroutesSpent(planId, subtaskId, latest.job_id);
+    if (used >= MAX_REFUSAL_REROUTES) {
+      throw refusalStop("This subtask was already rerouted once after a content refusal. Stop: do not reroute again, shard it, or rephrase it; " +
+        "report the refusal to the user.", details({ ...(subtaskId !== undefined ? { rerouted_subtask: subtaskId } : {}) }));
+    }
+    if (latest.harness === harnessId && latest.model === modelId) {
+      throw refusalStop("The same model refused this content; an identical retry is refused again. Reroute once to an independent vendor, or stop.",
+        details({ refused_model: modelId }));
+    }
+    const avoid = await this.refusalAvoidVendorSet(config, latest, plan, subtaskId);
+    if (!isIndependentRefusalRoute(config, harnessId, modelId, avoid)) {
+      throw refusalStop(`Route ${harnessId}/${modelId} is not an independent vendor for this reroute: it must be a known vendor that is neither the refusing ` +
+        "model's nor any author's. Use error.suggested_alternatives[0], or stop.", details({ requested_model: modelId }));
+    }
+    return { key, ...(planId !== undefined ? { planId } : {}), ...(subtaskId !== undefined ? { subtaskId } : {}), refusedJobId: latest.job_id };
+  }
+
+  /**
+   * Spends the single refusal reroute. The in-memory claim is made first and synchronously (two admissions of this process
+   * cannot both pass), then the ledger write decides across processes and restarts under the plan lock against the refusal and
+   * the subtask's current state.
+   */
+  private async reserveRefusalReroute(gate: RefusalGate): Promise<NonNullable<RunHold["refusal"]>> {
+    const memory = this.refusalReroutesUsed.get(gate.key) ?? 0;
+    if (memory >= MAX_REFUSAL_REROUTES) {
+      throw refusalStop("This subtask was already rerouted once after a content refusal. Stop: do not reroute again, shard it, or rephrase it; " +
+        "report the refusal to the user.", gate.subtaskId !== undefined ? { rerouted_subtask: gate.subtaskId } : {});
+    }
+    this.refusalReroutesUsed.set(gate.key, memory + 1);
+    const { planId, subtaskId } = gate;
+    if (planId === undefined || subtaskId === undefined) return { key: gate.key, previous: memory, viaLedger: false };
+    type LedgerOutcome = Awaited<ReturnType<PlanLedger["reserveRefusalReroute"]>>;
+    const result: { value: LedgerOutcome } = { value: { ok: false, reason: "unknown" } };
+    try {
+      await this.writeLedger(planId, async () => {
+        result.value = await this.planLedger.reserveRefusalReroute(planId, subtaskId, gate.refusedJobId, MAX_REFUSAL_REROUTES);
+      });
+    } catch (error) {
+      this.releaseMemoryRefusal(gate.key);
+      throw error;
+    }
+    const outcome = result.value;
+    if (outcome.ok) return { key: gate.key, planId, subtaskId, previous: outcome.previous, viaLedger: true };
+    if (outcome.reason === "unknown") return { key: gate.key, planId, subtaskId, previous: memory, viaLedger: false };
+    this.releaseMemoryRefusal(gate.key);
+    if (outcome.reason === "spent") {
+      throw refusalStop("This subtask was already rerouted once after a content refusal. Stop: do not reroute again, shard it, or rephrase it; " +
+        "report the refusal to the user.", { rerouted_subtask: subtaskId });
+    }
+    throw failure("CONCURRENCY_LIMIT", "Another attempt of this subtask was queued after the refusal; wait for it instead of rerouting a second time.", true);
+  }
+
+  private releaseMemoryRefusal(key: string): void {
+    const count = (this.refusalReroutesUsed.get(key) ?? 0) - 1;
+    if (count > 0) this.refusalReroutesUsed.set(key, count);
+    else this.refusalReroutesUsed.delete(key);
+  }
+
+  /**
+   * Option B outcome of a refused job: never retry the same model, and recommend one reroute to a strictly independent
+   * vendor only when the checkout is untouched (safe_to_reroute), no refusal reroute was spent yet and such a route exists.
+   * The admission applies the same independence rule to the suggestions it later accepts. Otherwise the remediation is "stop"
+   * with no alternatives; the provider's hint stays in `details`.
+   */
+  private async applyRefusalPolicy(job: JobRecord, error: StructuredError): Promise<StructuredError> {
+    const config = this.options.configManager.reloadIfChanged();
+    const plan = job.plan_id ? this.getPlan(job.plan_id) : undefined;
+    let alternatives: NonNullable<StructuredError["suggested_alternatives"]> = [];
+    const spent = await this.refusalReroutesSpent(job.plan_id, job.subtask_id, job.job_id);
+    if (error.safe_to_reroute === true && spent < MAX_REFUSAL_REROUTES && !config.cold_start_fallback) {
+      const item = plan?.items?.find((entry) => entry.id === job.subtask_id);
+      const avoid = await this.refusalAvoidVendorSet(config, job, plan, job.subtask_id);
+      alternatives = suggestRuntimeAlternatives({
+        config, healthByHarness: this.cachedHealth(config), failedHarness: job.harness, failedModel: job.model,
+        role: job.role ?? item?.task_type, mode: job.mode, failureScope: "job", errorCode: "CONTENT_REFUSAL",
+        avoidVendors: avoid, runtimeDegradations: this.getRuntimeDegradations(),
+        excludeHarnesses: plan?.exclude_harnesses ?? job.exclude_harnesses, excludeModels: plan?.exclude_models ?? job.exclude_models,
+        errorDetails: error.details, ...(job.requires ? { requires: job.requires } : {}),
+      }).filter((alternative) => isIndependentRefusalRoute(config, alternative.harness, alternative.model, avoid));
+    }
+    const reroute = alternatives.length > 0;
+    return {
+      ...error, failure_scope: "job", retryable: false, retry_same_model: false,
+      remediation: reroute ? "reroute_independent_once" : "stop", suggested_alternatives: reroute ? alternatives : [],
+    };
   }
 
   /**
@@ -2403,10 +3371,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private recordNodeQueued(planId: string, subtaskId: string, jobId: string, rerouted: boolean): void {
     void this.trackNode(planId, subtaskId, (state) => {
       const history = [...new Set([...(state.job_ids ?? []), ...(state.latest_job_id ? [state.latest_job_id] : []), jobId])];
+      // The refusal budget belongs to the logical subtask: the ledger reservation already counted it, so it survives every
+      // new attempt (and a restart) here without being incremented again.
+      const refusals = Math.max(state.refusal_reroutes ?? 0, this.refusalReroutesUsed.get(refusalKey(planId, subtaskId)) ?? 0);
       return {
         latest_job_id: jobId, job_ids: history, status: "queued",
         ...(state.attempts !== undefined ? { attempts: state.attempts } : {}),
         ...(rerouted || state.reroutes !== undefined ? { reroutes: (state.reroutes ?? 0) + (rerouted ? 1 : 0) } : {}),
+        ...(refusals > 0 ? { refusal_reroutes: refusals } : {}),
       };
     });
   }
@@ -2429,13 +3401,25 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const reviewed = isReview ? this.lookupJob(jobId)?.reviewedUpstream : undefined;
     return this.trackNode(record.plan_id, record.subtask_id, (state) => {
       if (state.latest_job_id !== jobId) return undefined;
-      const { blocked_reason: _stall, ...rest } = state;
+      const { blocked_reason: _stall, refusal: _earlierRefusal, ...rest } = state;
+      const hint = record.error?.details?.hint;
       return {
         ...rest, status: record.status,
+        // Durable refusal facts: the reroute admission still works when this job's meta.json is later deleted.
+        ...(record.error?.code === "CONTENT_REFUSAL" ? {
+          refusal: {
+            job_id: jobId, harness: record.harness, model: record.model,
+            ...(record.error.safe_to_reroute !== undefined ? { safe_to_reroute: record.error.safe_to_reroute } : {}),
+            ...(record.error.remediation !== undefined ? { remediation: record.error.remediation } : {}),
+            ...(typeof hint === "string" ? { hint } : {}),
+          },
+        } : {}),
         ...(record.result?.contract ? { contract: record.result.contract } : {}),
         ...(verdict ? { verdict_decision: verdict } : {}),
         ...(record.verification ? { verification_status: record.verification.status } : {}),
         ...(worktree?.result_commit ? { captured_commit: worktree.result_commit } : {}),
+        ...(worktree?.artifact_digest ? { artifact_digest: worktree.artifact_digest } : {}),
+        ...(verdict ? { open_blocking: openBlockingCount(record.result?.structured) } : {}),
         has_changes: Boolean(worktree?.dirty || worktree?.result_commit),
         ...(reviewed ? { reviewed_upstream: reviewed } : {}),
       };
@@ -2492,7 +3476,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   ): Promise<LaunchReadyResult> {
     const plan = await this.getPersistedPlan(planId);
     if (!plan) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
-    const progress = computePlanProgress(plan, this.liveJobsOf(planId));
+    const progress = computePlanProgress(plan, this.liveJobsOf(planId), {
+      currentFingerprints: await this.currentFingerprints(plan), maxReviewRounds: this.maxReviewRounds(),
+    });
     const launched: JobRecord[] = [];
     const skipped: LaunchReadyResult["skipped"] = [];
     const runnable = progress.ready.flatMap((id) => {
@@ -2686,7 +3672,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const node = Object.hasOwn(plan.nodes, job.subtask_id!) ? plan.nodes[job.subtask_id!] : undefined;
     if (!node || node.state.latest_job_id !== job.job_id) return; // A newer attempt of this node owns the next step.
     if (job.status === "completed") {
-      if (!evaluateNodePrerequisite(node, plan.nodes, this.liveJobsOf(planId), { planId }).satisfied) return;
+      const currentFingerprints = await this.currentFingerprints(plan);
+      // A valid request_changes/block verdict is no approval, yet it unblocks the nodes that read it as evidence (a repair):
+      // those are judged by `computePlanProgress` when the ready nodes are launched below, so only a verdict that is not even
+      // a completed valid contract stops here.
+      const gate = node.output === "verdict"
+        ? evaluateEvidencePrerequisite(node, plan.nodes, this.liveJobsOf(planId), { planId })
+        : evaluateNodePrerequisite(node, plan.nodes, this.liveJobsOf(planId), { planId, currentFingerprints });
+      if (!gate.satisfied) return;
       // The wave's MCP tightening carries over, so the nodes it unblocks never get a wider MCP policy than it had; the
       // plan's merged tightening is re-read right before each of them is admitted.
       await this.enqueueReady(planId, generation, carriedMcp ?? {}, { followPlanMcp: true });
@@ -3053,6 +4046,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         await this.saveStaged(integrationId, {
           plan_id: planId, worktree: stage.worktree, job_ids: orderedIds, candidate_sha: stage.candidate_sha, status: "staged",
           commonDir: target.gitCommonDir, created_at: createdAt,
+          ...(stage.base_snapshot_tree !== undefined ? { base_snapshot_tree: stage.base_snapshot_tree } : {}),
+          ...(stage.base_snapshot_commit !== undefined ? { base_snapshot_commit: stage.base_snapshot_commit } : {}),
         });
       }
       if (planId !== undefined) {
@@ -3084,6 +4079,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       const apply = await applyIntegration({
         ...targetOptions, stagedWorktree: stagedEntry.worktree, sourceCandidates: list,
         allowApply: config.defaults.allow_integrate_apply, cleanup,
+        ...(stagedEntry.base_snapshot_tree !== undefined ? { baseSnapshotTree: stagedEntry.base_snapshot_tree } : {}),
       });
       response.apply = apply;
       warnings.push(...apply.cleanup_warnings);
@@ -3111,8 +4107,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   private async saveStaged(id: string, entry: StagedIntegration): Promise<void> {
-    const { path, branch, base_commit, result_commit, artifact_digest, artifact_status } = entry.worktree;
-    const descriptor = { ...entry, worktree: { path, branch, base_commit, result_commit, artifact_digest, artifact_status } };
+    const { path, branch, base_commit, result_commit, artifact_digest, artifact_status, snapshot } = entry.worktree;
+    // The target snapshot a stage starts from is part of what apply re-verifies, so it is persisted with the stage.
+    const descriptor = {
+      ...entry,
+      worktree: { path, branch, base_commit, result_commit, artifact_digest, artifact_status, ...(snapshot ? { snapshot } : {}) },
+    };
     // If Git already applied the change, retries in this process must see that outcome even if the disk write fails.
     if (entry.status !== "staged") this.rememberStaged(id, descriptor);
     await writePrivateJson(await this.privatePlanDirectory(".stages"), id, { integration_id: id, ...descriptor }, MAX_STAGE_DESCRIPTOR_BYTES);
@@ -3137,6 +4137,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (descriptor) {
       const { integration_id, plan_id, candidate_sha, status, commonDir, created_at, job_ids, cleaned_job_ids } = descriptor;
       const worktree = asJsonObject(descriptor.worktree);
+      const snapshotBase = this.readStagedSnapshot(descriptor, worktree);
+      if (snapshotBase === "invalid") return undefined;
       if (integration_id !== id || (plan_id !== undefined && !validPrivateId(plan_id)) ||
           typeof candidate_sha !== "string" || !COMMIT_ID.test(candidate_sha) ||
           (status !== "staged" && status !== "applied" && status !== "discarded") ||
@@ -3152,7 +4154,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         worktree: {
           path: worktree.path, branch: worktree.branch, base_commit: worktree.base_commit,
           result_commit: candidate_sha, artifact_digest: worktree.artifact_digest, artifact_status: "complete",
+          ...(snapshotBase ? { snapshot: snapshotBase.snapshot } : {}),
         },
+        ...(snapshotBase ? { base_snapshot_tree: snapshotBase.snapshot.tree, base_snapshot_commit: snapshotBase.snapshot.commit } : {}),
       };
       this.rememberStaged(id, staged);
       return staged;
@@ -3175,6 +4179,34 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     };
     this.rememberStaged(id, staged);
     return staged;
+  }
+
+  /**
+   * The target snapshot a persisted stage descriptor records, validated: all of `base_snapshot_tree`, `base_snapshot_commit` and
+   * `worktree.snapshot` must be present and agree with each other and with the stage's base commit, or all be absent (a stage
+   * of a clean target). Anything in between is a damaged descriptor: "invalid", never silently treated as a clean-target stage.
+   */
+  private readStagedSnapshot(
+    descriptor: Record<string, unknown>, worktree: Record<string, unknown> | undefined,
+  ): { snapshot: WorktreeSnapshotInfo } | undefined | "invalid" {
+    const raw = worktree?.snapshot;
+    const tree = descriptor.base_snapshot_tree;
+    const commit = descriptor.base_snapshot_commit;
+    if (raw === undefined && tree === undefined && commit === undefined) return undefined;
+    const snapshot = asJsonObject(raw);
+    if (!snapshot || typeof snapshot.commit !== "string" || typeof snapshot.tree !== "string" || typeof snapshot.head !== "string" ||
+      typeof snapshot.created_at !== "string" || ![snapshot.commit, snapshot.tree, snapshot.head].every((value) => COMMIT_ID.test(value as string)) ||
+      (snapshot.ref !== undefined && typeof snapshot.ref !== "string") || (snapshot.undo_ref !== undefined && typeof snapshot.undo_ref !== "string")) {
+      return "invalid";
+    }
+    if (tree !== snapshot.tree || commit !== snapshot.commit || worktree?.base_commit !== snapshot.commit) return "invalid";
+    return {
+      snapshot: {
+        commit: snapshot.commit, tree: snapshot.tree, head: snapshot.head, created_at: snapshot.created_at,
+        ...(snapshot.ref !== undefined ? { ref: snapshot.ref as string } : {}),
+        ...(snapshot.undo_ref !== undefined ? { undo_ref: snapshot.undo_ref as string } : {}),
+      },
+    };
   }
 
   /** Checks and reserves every path as one synchronous operation. No Git await may intervene. */
@@ -3234,6 +4266,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       const plan = await this.getPersistedPlan(planId) ?? (ledger?.plan_id === planId ? ledger : undefined);
       if (!plan) continue;
       const jobs = this.liveJobsOf(planId);
+      const currentFingerprints = await this.currentFingerprints(plan);
+      const exhausted = computePlanProgress(plan, jobs, { currentFingerprints, maxReviewRounds: this.maxReviewRounds() }).review_exhausted ?? [];
       const reviews = Object.values(plan.nodes).filter((node) =>
         node.output === "verdict" || node.output === "judge" || node.is_judge ||
         (node.mode === "readonly" && getRoleDefinition(node.task_type)?.category === "review"));
@@ -3244,10 +4278,20 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         if (node.output && record.result?.contract !== "valid") {
           throw failure("DEPENDENCY_PENDING", `Job ${record.job_id} has no valid ${node.output} contract.`, true);
         }
+        // Out of review rounds with open blockers: integration is refused outright, never waved through.
+        const artifactId = logicalArtifactId(plan.nodes, subtask);
+        if (exhausted.includes(artifactId)) {
+          throw {
+            code: "REVIEW_EXHAUSTED",
+            message: `Artifact ${JSON.stringify(artifactId)} is out of review rounds (defaults.max_review_rounds) with open blockers; ` +
+              "integration is refused and nothing is approved automatically. Escalate to the user.",
+            retryable: false, failure_scope: "job", safe_to_reroute: false, details: { artifact: artifactId },
+          } satisfies StructuredError;
+        }
         for (const review of reviews) {
           const downstream = hasUpstream(plan.nodes, review.id, subtask);
           if (!downstream && !hasUpstream(plan.nodes, subtask, review.id)) continue;
-          const verdict = evaluateNodePrerequisite(review, plan.nodes, jobs, { planId });
+          const verdict = evaluateNodePrerequisite(review, plan.nodes, jobs, { planId, currentFingerprints });
           if (!verdict.satisfied) throw failure("DEPENDENCY_PENDING", verdict.reason ?? `Review ${review.id} has not approved.`, true);
           if (!downstream) continue;
           const approved = review.state.reviewed_upstream?.[subtask];
@@ -3256,6 +4300,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
               (approved?.job_id !== undefined && approved.job_id !== record.job_id) ||
               (approved?.result_commit !== undefined && approved.result_commit !== record.worktree?.result_commit)) {
             throw failure("DEPENDENCY_PENDING", `Review ${review.id} does not approve this attempt of ${subtask}. Stage the reviewed result.`, true);
+          }
+          // The approval is bound to the artifact it saw: any edit after the verdict makes it stale until it is reviewed again.
+          const digest = record.worktree?.artifact_digest;
+          // A digest that cannot be read counts as changed: an approval is never trusted on missing evidence.
+          if (approved?.artifact_fingerprint !== undefined && approved.artifact_fingerprint !== digest) {
+            throw failure("DEPENDENCY_PENDING", digest === undefined
+              ? `Review ${review.id} approved ${subtask} at a fingerprint that cannot be re-read, so the approval cannot be verified. Run the review again.`
+              : `Review ${review.id} approved an earlier state of ${subtask}; it changed after the verdict. Run the review again.`, true);
           }
         }
       }
@@ -3375,10 +4427,24 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const settleMs = until === "any_terminal" ? timerDuration(options.settleMs ?? DEFAULT_SETTLE_MS, MAX_LONG_WAIT_MS) : 0;
     const cursorSeq = this.parseCursor(options.cursor);
     const startSeq = this.seq;
-    const initialStates = this.findStates(options);
+    let initialStates = this.findStates(options);
+    let savedHost: string | undefined;
+    if (until === "quorum") {
+      savedHost = await this.savedHostVendor(options, initialStates);
+      // The plan may have gained a job (a writer included) while the saved host vendor was resolved: its membership is read again,
+      // and a caller that gave up meanwhile is not held any longer.
+      signal?.throwIfAborted();
+      initialStates = this.findStates(options);
+    }
     const initial = new Map(initialStates.map((state) => [state.record.job_id, state.record.version]));
+    const quorumPolicy = until === "quorum" ? this.quorumPolicy(options, initialStates, savedHost) : undefined;
 
     const ready = (states: JobState[]): boolean => {
+      if (quorumPolicy) {
+        if (states.length === 0 || isAllTerminal(states)) return true;
+        const quorum = this.evaluateQuorum(states, quorumPolicy);
+        return quorum.satisfied && quorum.graceRemainingMs <= 0;
+      }
       if (until === "any_terminal") {
         if (states.length === 0) return true;
         if (cursorSeq === undefined) return states.some((state) => isTerminal(state.record));
@@ -3393,21 +4459,29 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     };
     const isChanged = (state: JobState): boolean => {
       if (cursorSeq !== undefined) return state.changeSeq > cursorSeq;
-      if (until === "any_terminal") return isTerminal(state.record);
+      if (until === "any_terminal" || until === "quorum") return isTerminal(state.record);
       return (sinceVersion !== undefined && state.record.version > sinceVersion) || state.changeSeq > startSeq;
     };
     const describe = (states: JobState[], wokeByEvent: boolean): WaitForStatusResult => {
       const jobs = structuredClone(states.map((state) => state.record));
       let wakeReason: WaitWakeReason = "deadline";
       if (isAllTerminal(states)) wakeReason = "all_terminal";
-      else if (wokeByEvent) wakeReason = until === "any_change" ? "change" : "terminal";
+      const activity = this.getJobActivity(jobs.map((job) => job.job_id));
+      const quorum = quorumPolicy && states.length > 0 ? this.evaluateQuorum(states, quorumPolicy) : undefined;
+      // A quorum wake needs completions that actually satisfy it: an empty plan (nothing completed) never reports one.
+      if (wakeReason !== "all_terminal" && wokeByEvent) {
+        wakeReason = until === "any_change" ? "change" : until === "quorum" ? (quorum?.satisfied ? "quorum" : "deadline") : "terminal";
+      }
+      // Jobs still running once the quorum is met are flagged, never cancelled: the host decides what to do with them.
+      for (const jobId of quorum?.status.stragglers ?? []) activity[jobId] = { ...(activity[jobId] ?? { output_bytes: 0 }), straggler: true };
       return {
         jobs,
         cursor: this.currentCursor(),
         changedJobIds: states.filter(isChanged).map((state) => state.record.job_id),
         wakeReason,
         heldMs: Math.round(performance.now() - startedAt),
-        activity: this.getJobActivity(jobs.map((job) => job.job_id)),
+        activity,
+        ...(quorum ? { quorum: quorum.status } : {}),
         jobSeqs: Object.fromEntries(states.map((state) => [
           state.record.job_id, { changeSeq: state.changeSeq, ...(state.terminalSeq === undefined ? {} : { terminalSeq: state.terminalSeq }) },
         ])),
@@ -3421,6 +4495,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
 
     return new Promise<WaitForStatusResult>((resolveWait, reject) => {
       let settleTimer: ReturnType<typeof setTimeout> | undefined;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
       let lastReportedSeq = startSeq;
       let finished = false;
       const deadlineTimer = setTimeout(() => finish(), waitMs);
@@ -3428,6 +4503,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         finished = true;
         clearTimeout(deadlineTimer);
         clearTimeout(settleTimer);
+        clearTimeout(graceTimer);
         this.watchers.delete(onUpdate);
         signal?.removeEventListener("abort", onAbort);
       };
@@ -3438,7 +4514,19 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         if (finished) return;
         const states = this.findStates(options);
         cleanup();
-        resolveWait(describe(states, ready(states)));
+        try {
+          // The plan may have gained a write job while this wait was held: a quorum never leaves a writer running.
+          if (quorumPolicy) this.assertQuorumReadonly(states);
+          resolveWait(describe(states, ready(states)));
+        } catch (cause) {
+          reject(cause);
+        }
+      };
+      // Quorum met (grace for the stragglers still running): wake when the grace ends, even if nothing else changes first.
+      const armGrace = (states: JobState[]) => {
+        if (!quorumPolicy || graceTimer !== undefined || states.length === 0) return;
+        const quorum = this.evaluateQuorum(states, quorumPolicy);
+        if (quorum.satisfied) graceTimer = setTimeout(() => finish(), Math.min(quorum.graceRemainingMs + QUORUM_GRACE_SLACK_MS, remainingMs()));
       };
       const onAbort = () => {
         if (finished) return;
@@ -3457,12 +4545,24 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       const onUpdate = () => {
         if (finished) return;
         const states = this.findStates(options);
+        if (quorumPolicy) {
+          try {
+            this.assertQuorumReadonly(states);
+          } catch (cause) {
+            cleanup();
+            reject(cause);
+            return;
+          }
+        }
         // Let tightly clustered completions arrive together, unless everything is already done.
         const deferred = until === "any_terminal" && settleMs > 0 && !isAllTerminal(states);
         const isReady = ready(states);
         // A wait that resolves right now needs no progress frame; the reply itself carries the change.
         if (!isReady || deferred) reportChange(states);
-        if (!isReady) return;
+        if (!isReady) {
+          armGrace(states);
+          return;
+        }
         if (deferred) {
           settleTimer ??= setTimeout(() => finish(), Math.min(settleMs, remainingMs()));
           return;
@@ -3471,7 +4571,83 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       };
       this.watchers.add(onUpdate);
       signal?.addEventListener("abort", onAbort, { once: true });
+      // The snapshot taken before this wait may already satisfy the quorum, with the straggler grace still running.
+      armGrace(initialStates);
     });
+  }
+
+  /** The vendor family saved with the plan of the watched jobs, for a status request that did not pass `host_vendor`. */
+  private async savedHostVendor(options: WaitForStatusOptions, states: readonly JobState[]): Promise<string | undefined> {
+    if (options.hostVendor?.trim()) return undefined;
+    const planId = options.planId ?? states.find((state) => state.record.plan_id !== undefined)?.record.plan_id;
+    if (planId === undefined) return undefined;
+    const plan = this.plans.get(planId) ?? await this.getPersistedPlan(planId);
+    return plan?.host_vendor?.trim() || undefined;
+  }
+
+  /** `until: "quorum"` is for readonly jobs: a quorum leaves stragglers running, and a write job must never be one. */
+  private assertQuorumReadonly(states: readonly JobState[]): void {
+    const writer = states.find((state) => state.record.mode === "write");
+    if (writer) {
+      throw invalidInputError(`until "quorum" is for readonly jobs: job ${writer.record.job_id} is a write job, and a write job must never ` +
+        'be left running as a straggler. Use until "all_terminal" (or "any_terminal") for it.');
+    }
+  }
+
+  /** Validates `until: "quorum"`. */
+  private quorumPolicy(options: WaitForStatusOptions, states: readonly JobState[], savedHostVendor?: string): QuorumPolicy {
+    this.assertQuorumReadonly(states);
+    const minCompleted = options.minCompleted ?? DEFAULT_QUORUM_MIN_COMPLETED;
+    const graceSec = options.stragglerGraceSec ?? DEFAULT_STRAGGLER_GRACE_SEC;
+    if (!Number.isInteger(minCompleted) || minCompleted < 1) throw invalidInputError("min_completed must be an integer of 1 or more.");
+    if (!Number.isFinite(graceSec) || graceSec < 0) throw invalidInputError("straggler_grace_sec must be a number of 0 or more.");
+    const host = (options.hostVendor?.trim() || savedHostVendor)?.toLowerCase();
+    return {
+      minCompleted, graceMs: Math.round(graceSec * 1_000), stragglerGraceSec: graceSec, config: this.options.configManager.reloadIfChanged(),
+      ...(host ? { hostVendor: host } : {}),
+      requiredVendors: [...new Set((options.requiredVendors ?? []).map((vendor) => vendor.trim().toLowerCase()))]
+        .filter((vendor) => isKnownVendor(vendor) && vendor !== host),
+    };
+  }
+
+  /** Vendor family of a job's model, or undefined when it cannot be told (an unknown vendor never counts as independent). */
+  private vendorOfJob(record: JobRecord, config: ConfigSnapshot): string | undefined {
+    const vendor = vendorOfRoute(config, record.harness, record.model) ?? vendorOfModel(config, record.model);
+    return vendor !== undefined && isKnownVendor(vendor) ? vendor : undefined;
+  }
+
+  /**
+   * The soft quorum: enough jobs completed AND the completed jobs cover the required independent vendor families (or two
+   * distinct known ones). Failed, cancelled and timed-out jobs never count. `graceRemainingMs` is how long the stragglers
+   * still get after the quorum was reached, counted from the finish of the job that completed it.
+   */
+  private evaluateQuorum(states: readonly JobState[], policy: QuorumPolicy): { satisfied: boolean; graceRemainingMs: number; status: QuorumStatus } {
+    // Only completed readonly jobs of a known vendor other than the host's count: an unknown or host-vendor result proves no independence.
+    const completed = states.filter((state) => state.record.status === "completed" && state.record.mode === "readonly" && (() => {
+      const vendor = this.vendorOfJob(state.record, policy.config);
+      return vendor !== undefined && vendor !== policy.hostVendor;
+    })()).sort((a, b) => Date.parse(a.record.finished_at ?? "") - Date.parse(b.record.finished_at ?? ""));
+    const covered = new Set<string>();
+    const covers = (): boolean => policy.requiredVendors.length > 0
+      ? policy.requiredVendors.every((vendor) => covered.has(vendor)) : covered.size >= 2;
+    let reachedAt: number | undefined;
+    completed.forEach((state, index) => {
+      covered.add(this.vendorOfJob(state.record, policy.config)!);
+      if (reachedAt === undefined && index + 1 >= policy.minCompleted && covers()) {
+        reachedAt = Date.parse(state.record.finished_at ?? "");
+      }
+    });
+    const satisfied = reachedAt !== undefined;
+    const stragglers = satisfied ? states.filter((state) => !isTerminal(state.record)).map((state) => state.record.job_id) : [];
+    const sinceReached = satisfied && Number.isFinite(reachedAt) ? Date.now() - reachedAt! : 0;
+    return {
+      satisfied,
+      graceRemainingMs: !satisfied || stragglers.length === 0 ? 0 : Math.max(0, policy.graceMs - sinceReached),
+      status: {
+        min_completed: policy.minCompleted, completed_count: completed.length, vendors: [...covered].sort(),
+        required_vendors: [...policy.requiredVendors], satisfied, straggler_grace_sec: policy.stragglerGraceSec, stragglers,
+      },
+    };
   }
 
   async cancelJob(jobId: string, options: { cleanupWorktree?: boolean; forceCleanup?: boolean } = {}): Promise<JobRecord | undefined> {
@@ -3555,6 +4731,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     });
     signal?.throwIfAborted();
     await this.prunePlans(run_retention_days, now);
+    await this.pruneSnapshotRefs(run_retention_days, now);
     return runs;
   }
 
@@ -4068,7 +5245,11 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
    * Returns what is saturated, or undefined when the job is admitted.
    */
   private checkCapacity(candidate: QueuedSlotRequest, hostCap: number, maxQueued: number): QueueSaturation | undefined {
-    const pending = this.queue.map((state) => this.slotRequest(state, true));
+    // Claimed slots of other admissions count like queued jobs (this admission's own claim is the candidate itself).
+    const pending = [
+      ...this.queue.map((state) => this.slotRequest(state, true)),
+      ...[...this.admissionClaims].filter((claim) => claim !== candidate),
+    ];
     const requests = [...pending, candidate];
     const plan = planAdmissions(requests, this.ledger.view(), hostCap);
     const candidateIndex = requests.length - 1;
@@ -4227,12 +5408,18 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     return { softSec: Math.min(request.timeout_sec ?? defaultSec, hardSec), hardSec, strict: request.strict_timeout === true, defaultSec };
   }
 
+  /** Extensions a job may receive: what fits before the hard cap, and for a write job also `defaults.max_extensions`. */
+  private extensionCap(state: JobState, execution: Execution, budget: { softSec: number; hardSec: number }): number {
+    const fits = maxExtensions({ ...budget, chunkSec: execution.defaults.timeout_extension_sec });
+    return state.record.mode === "write" ? Math.min(fits, Math.max(0, execution.defaults.max_extensions ?? DEFAULT_MAX_EXTENSIONS)) : fits;
+  }
+
   private initialTimeoutInfo(state: JobState, execution: Execution): JobTimeoutInfo {
     const { softSec, hardSec, strict } = this.timeoutBudget(state, execution);
     const { auto_extend_timeout, timeout_extension_sec } = execution.defaults;
     return {
       soft_sec: softSec, effective_sec: softSec, hard_sec: hardSec, idle_sec: 0, extensions_used: 0,
-      max_extensions: strict || !auto_extend_timeout ? 0 : maxExtensions({ softSec, hardSec, chunkSec: timeout_extension_sec }),
+      max_extensions: strict || !auto_extend_timeout ? 0 : this.extensionCap(state, execution, { softSec, hardSec }),
       auto_extend: auto_extend_timeout && !strict, strict, output_mode: "buffered",
     };
   }
@@ -4282,6 +5469,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         output_bytes: state.outputBytes,
         ...(live && state.livePhase !== undefined ? { phase: state.livePhase } : {}),
         ...(live ? this.readLiveProgress(state) : {}),
+        ...(state.record.status === "running" ? budgetPressureOf(state.record, now) : {}),
       };
     }
     return activity;
@@ -4426,9 +5614,17 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       policy: {
         outputMode: "buffered", softSec, hardSec, idleSec: defaults.idle_timeout_sec, autoExtend: defaults.auto_extend_timeout, strict,
         chunkSec: defaults.timeout_extension_sec, windowSec: defaults.activity_window_sec,
+        // A write job's soft limit only moves for real edit/artifact progress and at most `max_extensions` times.
+        ...(state.record.mode === "write" ? {
+          extensionGate: {
+            startedAt: started, maxExtensions: defaults.max_extensions ?? DEFAULT_MAX_EXTENSIONS, lastProductiveAt: () => state.lastProductiveAt,
+          },
+        } : {}),
       },
       startedAt: started,
       toolTrail: () => streamParser?.checkpoint?.().tool_trail,
+      // A buffered write job emits no tool events, so its progress is read from the checkout it edits.
+      ...(state.record.mode === "write" ? { probeProgress: () => this.probeWriteProgress(state, () => worktree, () => effectiveCwd, cwd.gitTopLevel) } : {}),
       onExtend: (progress) => this.recordExtension(state, warnings, progress),
       onKill: (kind, progress) => {
         if (state.stop) return;
@@ -4468,8 +5664,19 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         effectiveCwd = await realpath(worktreeCwd(reader));
       }
       if (!state.stop && !worktree && !reader && state.record.isolation === "worktree") {
+        // `defaults.worktree_seed` is validated BEFORE the wave's shared snapshot ref exists: a malformed seed rejects the job
+        // without leaving a snapshot ref behind.
+        const seedPaths = defaults.worktree_seed ?? [];
+        const preparedSeed = seedPaths.length > 0 && cwd.gitTopLevel
+          ? await prepareWorktreeSeed(cwd.gitTopLevel, { paths: seedPaths, mode: state.record.mode }, state.record.mode, { signal: state.abort.signal })
+          : undefined;
+        const snapshot = await this.waveSnapshotFor(state, execution);
+        warnings.push(...snapshot.warnings);
         const prepared = await createWorktree({
           ...cwd, jobId: state.record.job_id, mode: state.record.mode, baseRef: request.base_ref,
+          // The wave's one shared snapshot (or HEAD): createWorktree never takes a snapshot of its own per job.
+          ...(snapshot.base ? { snapshotBase: snapshot.base } : {}), dirtyWorktreeSnapshot: false,
+          ...(preparedSeed ? { preparedSeed } : seedPaths.length > 0 ? { worktreeSeed: { paths: seedPaths, mode: state.record.mode } } : {}),
           worktreesDir: this.options.worktreesDir, locksDir: this.options.locksDir, signal: state.abort.signal,
           // Reserved before Git creates the directory, so no other job can ever be started inside it.
           onReserve: (path) => this.reserveOwnWorktree(state, path),
@@ -4509,6 +5716,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       const baseChildEnv = buildChildEnv({
         baseEnv: env, nextDepth: getCurrentOrchDepth(env) + 1, jobId: state.record.job_id, maxDepth: defaults.orch_max_depth,
       });
+      // A write worktree builds into its own Cargo directory (outside the checkout), never one shared with other worktrees.
+      if (worktree && state.record.mode === "write") baseChildEnv.CARGO_TARGET_DIR = getWorktreeCargoTargetDir(worktree.path);
       if (!state.stop) {
         invocation = await raceAbort(adapter.buildInvocation({
           harnessId: state.record.harness,
@@ -4588,7 +5797,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       }
     } else if (worktree && state.record.mode === "write" && !error && !state.stop) {
       // A finished write job's result becomes one commit, so it no longer depends on loose files in the checkout.
+      const captureStarted = performance.now();
       const captured = await this.captureWriteArtifact(state, worktree, extraSecrets, warnings);
+      state.captureMs = Math.round(performance.now() - captureStarted);
       worktree = captured.worktree;
       worktreeDiff = captured.diff;
       error ??= captured.error;
@@ -4716,11 +5927,88 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         };
       }
     }
+    const phaseTimings = this.buildPhaseTimings(state);
     await this.finalize(state, {
       status, error, result, worktree, effective_cwd: effectiveCwd,
       ...(progress ? { progress } : {}),
+      ...(phaseTimings ? { phase_timings: phaseTimings } : {}),
       warnings: warnings.map((warning) => redactSecrets(warning, extraSecrets)),
     });
+  }
+
+  /**
+   * `defaults.dirty_worktree_snapshot` (opt-in): one snapshot of the dirty source checkout per plan wave, shared by the
+   * parallel worktrees of that wave. An explicit `base_ref`, a clean checkout, or any fallback keeps HEAD with a warning.
+   */
+  private waveSnapshotFor(state: JobState, execution: Execution): Promise<WaveSnapshot> {
+    const { cwd, request, defaults } = execution;
+    if (!defaults.dirty_worktree_snapshot) return Promise.resolve({ warnings: [] });
+    if (request.base_ref) {
+      return Promise.resolve({ warnings: ["An explicit base_ref was given; the worktree starts from it, not from a snapshot of uncommitted changes."] });
+    }
+    if (!cwd.isDirty || !cwd.gitTopLevel) return Promise.resolve({ warnings: [] });
+    const key = [state.record.plan_id ?? state.record.job_id, execution.plan?.item?.wave ?? 0, cwd.gitTopLevel].join("\0");
+    const cached = this.waveSnapshots.get(key);
+    if (cached) return cached;
+    const taken = this.takeWaveSnapshot(cwd.realCwd, cwd.gitCommonDir);
+    if (this.waveSnapshots.size >= MAX_WAVE_SNAPSHOTS) this.waveSnapshots.delete(this.waveSnapshots.keys().next().value!);
+    this.waveSnapshots.set(key, taken);
+    return taken;
+  }
+
+  private async takeWaveSnapshot(realCwd: string, gitCommonDir: string | undefined): Promise<WaveSnapshot> {
+    try {
+      const result = await snapshotTree(realCwd, this.options.locksDir ? { locksDir: this.options.locksDir } : {});
+      if (!result.ok) return { warnings: [result.warning, ...result.warnings] };
+      if (gitCommonDir && this.snapshotCommonDirs.size < MAX_SNAPSHOT_COMMON_DIRS) this.snapshotCommonDirs.add(gitCommonDir);
+      return result.cleanHead ? { warnings: result.warnings } : { base: result.snapshot, warnings: result.warnings };
+    } catch (cause) {
+      return { warnings: [`Could not snapshot the uncommitted changes; the worktree starts from HEAD: ${failureMessage(cause)}`] };
+    }
+  }
+
+  /**
+   * Expires snapshot/undo refs older than `run_retention_days`: first in the repositories this runner took wave snapshots in,
+   * then in every repository of the persisted undo-ref registry, which also covers repositories seen only before a restart
+   * (so it runs even when this process took no snapshot).
+   */
+  private async pruneSnapshotRefs(retentionDays: number, now: number): Promise<void> {
+    if (this.snapshotCommonDirs.size > 0) {
+      const keepRefs = new Set((await listWorktreeManifests(this.options.worktreesDir)).flatMap(({ snapshot }) => snapshot?.ref ? [snapshot.ref] : []));
+      for (const gitCommonDir of this.snapshotCommonDirs) {
+        try {
+          await pruneOrchRefs({ gitCommonDir, retentionDays, now, keepRefs, ...(this.options.locksDir ? { locksDir: this.options.locksDir } : {}) });
+        } catch (cause) {
+          if ((cause as NodeJS.ErrnoException | undefined)?.code === "ENOENT") this.snapshotCommonDirs.delete(gitCommonDir);
+          else logger.warn("Could not prune expired snapshot refs.", { error: asStructuredError(cause, []) });
+        }
+      }
+    }
+    try {
+      const registered = await pruneRegisteredOrchRefs({
+        retentionDays, now,
+        ...(this.options.worktreesDir ? { worktreesDir: this.options.worktreesDir } : {}),
+        ...(this.options.locksDir ? { locksDir: this.options.locksDir } : {}),
+      });
+      if (registered.ref_errors?.length) logger.warn("Could not prune some undo refs.", { errors: registered.ref_errors });
+    } catch (cause) {
+      logger.warn("Could not prune the registered undo refs.", { error: asStructuredError(cause, []) });
+    }
+  }
+
+  /** Where the job's wall time went; phases that never ran are left out. Command names were redacted when they were collected. */
+  private buildPhaseTimings(state: JobState): PhaseTimings | undefined {
+    const { created_at, started_at } = state.record;
+    const timings: PhaseTimings = {};
+    const queueMs = started_at === undefined ? NaN : Date.parse(started_at) - Date.parse(created_at);
+    if (Number.isFinite(queueMs)) timings.queue_ms = Math.max(0, Math.round(queueMs));
+    if (state.execStartedMs !== undefined) {
+      timings.exec_ms = Math.max(0, Math.round((state.execEndedMs ?? performance.now()) - state.execStartedMs));
+    }
+    if (state.captureMs !== undefined) timings.capture_ms = state.captureMs;
+    const commands = state.commandTimings?.snapshot();
+    if (commands) timings.command_durations_ms = commands;
+    return Object.keys(timings).length > 0 ? timings : undefined;
   }
 
   /** Called when an active job's soft deadline moved: updates the record, warns (bounded) and saves meta.json without blocking. */
@@ -4732,7 +6020,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     };
     if (progress.extensionsUsed <= MAX_EXTENSION_WARNINGS) {
       warnings.push(`Soft timeout extended to ${progress.effectiveSec}s because the job is still making progress ` +
-        `(extension ${progress.extensionsUsed} of at most ${progress.maxExtensions}; hard cap ${progress.hardSec}s).`);
+        `(extension ${progress.extensionsUsed} of at most ${state.record.timeout?.max_extensions ?? progress.maxExtensions}; hard cap ${progress.hardSec}s).`);
     }
     this.update(state, { timeout, warnings: [...warnings] });
     state.metaWrite = (state.metaWrite ?? Promise.resolve())
@@ -4970,6 +6258,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       await this.revalidateBeforeSpawn(state, cwd, worktree);
       if (state.stop) throw state.stop;
       state.spawnedAt = Date.now();
+      state.execStartedMs = performance.now();
+      state.commandTimings = new CommandTimingCollector(state.execStartedMs);
       const child = spawnDetached(invocation.command, invocation.args, { cwd, env });
       state.child = child;
       if (!state.stop) state.livePhase = "executing";
@@ -4979,14 +6269,22 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       const stallMode = defaults.stuck_detection;
       const detector = visibility === "streaming" && stallMode !== "off" ? new SemanticStuckDetector({ extraSecrets }) : undefined;
       const reportedStalls = new Set<string>();
+      let detectorFailed = false;
+      // One drain feeds the stall detector, the per-command timings and the write-extension progress signal.
       const feedDetector = () => {
-        if (!detector) return;
+        if (visibility !== "streaming") return;
         try {
           let signal: StuckSignalResult | undefined;
-          for (const event of parser.drainActionEvents?.() ?? []) signal = detector.recordAction(event) ?? signal;
-          for (const turn of parser.drainAssistantTurns?.() ?? []) signal = detector.recordAssistantTurn(turn) ?? signal;
-          if (signal) this.handleStall(state, signal, stallMode, reportedStalls, warnings);
+          for (const event of parser.drainActionEvents?.() ?? []) {
+            this.noteAction(state, event);
+            if (detector && !detectorFailed) signal = detector.recordAction(event) ?? signal;
+          }
+          if (detector && !detectorFailed) {
+            for (const turn of parser.drainAssistantTurns?.() ?? []) signal = detector.recordAssistantTurn(turn) ?? signal;
+            if (signal) this.handleStall(state, signal, stallMode, reportedStalls, warnings);
+          }
         } catch (cause) {
+          detectorFailed = true;
           logger.warn("The stall detector failed; stall detection is off for this job.", { jobId, error: asStructuredError(cause, extraSecrets) });
         }
       };
@@ -5032,6 +6330,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         child.on("error", (cause) => { spawnError = cause; });
         child.once("exit", (exitCode, signal) => {
           exited = { exitCode, signal };
+          state.execEndedMs ??= performance.now();
           if (!isTerminal(state.record)) state.livePhase = "finalizing";
           // The CLI is done: whatever the output streams still drain must never turn a finished job into a timeout.
           state.deadline?.freeze();
@@ -5134,6 +6433,48 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
   }
 
+  /** Records one streamed tool event: its (redacted) command timing, and productive progress for a write job's extension gate. */
+  /**
+   * Buffered write jobs only: compares the content state of every changed path of the checkout (listed by name from `git status`,
+   * never through a patch-producing `git diff`) with the previous probe; a verified content change is edit progress. A checkout
+   * that cannot be listed is no evidence either way, so it never counts as progress.
+   */
+  private async probeWriteProgress(
+    state: JobState, worktree: () => WorktreeInfo | undefined, cwd: () => string, gitTopLevel: string | undefined,
+  ): Promise<void> {
+    const current = worktree();
+    const root = current ? current.path : gitTopLevel;
+    if (!root) return;
+    const scope = state.record.scope;
+    const files = await changedFileStates(cwd(), root, state.record.job_id, scope);
+    if (!files) return;
+    const previous = state.progressFiles;
+    if (previous !== undefined) {
+      // The comparison is path by path and never gated on the aggregate digest: a write that lands between the digest's Git
+      // calls and the file reads would otherwise leave an unchanged digest next to a changed path, and be lost from the snapshot.
+      // Only a path whose content CHANGED since the previous probe, and that lies inside the subtask's declared scope, can date
+      // progress, and it is dated by its own mtime, never by when the probe noticed it. A path that was already dirty (however
+      // fresh its mtime), an edit outside the scope, a deletion or a revert is no progress.
+      let newestEditMs: number | undefined;
+      for (const [path, file] of files) {
+        if (file.mtimeMs === undefined || !contentChanged(previous.get(path), file)) continue;
+        if (scope?.length && findScopeViolations([path], scope).length > 0) continue;
+        if (newestEditMs === undefined || file.mtimeMs > newestEditMs) newestEditMs = file.mtimeMs;
+      }
+      if (newestEditMs !== undefined) {
+        const editedAt = performance.now() - Math.max(0, Date.now() - newestEditMs);
+        if (state.lastProductiveAt === undefined || editedAt > state.lastProductiveAt) state.lastProductiveAt = editedAt;
+      }
+    }
+    state.progressFiles = files;
+  }
+
+  private noteAction(state: JobState, event: NormalizedActionEvent): void {
+    const now = performance.now();
+    state.commandTimings?.record(event.tool, event.target, now);
+    if (state.record.mode === "write" && isProductiveAction(event)) state.lastProductiveAt = now;
+  }
+
   /**
    * Reports a detected stall once per pattern and count. In `terminate` mode a high-confidence loop stops the job through
    * the timeout path, so it keeps its checkpoint and gets a same-model `error.resume`.
@@ -5213,7 +6554,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const before = state.beforeSpawn;
     const root = state.execution?.cwd.gitTopLevel;
     if (!before || !root) return false;
-    const providerRejection = COOLDOWNS[error.code] !== undefined || error.code === "PROMPT_TOO_LARGE";
+    // A content refusal is a provider rejection too: it arrives before any tool can run, so a clean tree proves nothing was changed.
+    const providerRejection = COOLDOWNS[error.code] !== undefined || error.code === "PROMPT_TOO_LARGE" || error.code === "CONTENT_REFUSAL";
     if (!providerRejection) return false;
     // A sandbox that never started ran no tool at all (zero tool calls was checked above), so any text the CLI printed is its
     // diagnostic, not work; only an unchanged tree decides. Any other provider rejection with assistant output means tools
@@ -5228,8 +6570,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const scope = error.failure_scope ?? defaultFailureScope(error.code);
     // A result that could not be collected may still be sitting in the checkout: another model must not redo it blindly.
     const safe = error.safe_to_reroute !== false && error.code !== "ARTIFACT_COLLECTION_FAILED" && await this.isSafeToReroute(state, job, error);
-    return { ...error, raw_error: error.raw_error || error.stderr_tail?.trim() || error.message,
+    const described: StructuredError = { ...error, raw_error: error.raw_error || error.stderr_tail?.trim() || error.message,
       failure_scope: scope, safe_to_reroute: safe };
+    return error.code === "CONTENT_REFUSAL" ? this.applyRefusalPolicy(job, described) : described;
   }
 
   private async finalize(state: JobState, patch: Partial<JobRecord>): Promise<void> {
