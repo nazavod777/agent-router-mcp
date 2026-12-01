@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-01
+
+Git 2.53+/2.56+ compatibility and CI reliability patch; the offline suite now has **85 files and 4,652 tests** (+1 over `v0.4.0`).
+
+### Fixed
+
+- `validateCwd` treats a broken `.git` gitfile (`gitdir: /nonexistent/place`), which Git 2.56+ reports with exit 128, as a non-repository instead of failing with `INVALID_CWD`; a "dubious ownership" refusal still fails closed.
+- `snapshotTree` refuses to publish over a symbolic ref at `refs/orch/snapshots/<id>` on every Git version (Git 2.53+ rejects a dangling symref itself, older Git overwrote it).
+- Loaded-runner CI reliability: longer timeouts for multi-subprocess runtime-control and worktree-continuation tests, retrying temp-directory cleanup, and a best-of-three steady-state sample for the unchanged 45 ms offline-hint budget.
+
 ## [0.4.0] - 2026-12-01
 
 Strict `CONTENT_REFUSAL` handling with prospective review slicing, workflow review modes and risk-tier floors, subtask complexity routing, opt-in dirty worktree snapshots with snapshot-aware integration, dependency seeding, review-round caps, quorum waits, progress-gated deadline extensions, and Codex hardening.
@@ -133,7 +143,8 @@ First open-source release.
 - Settings UI: loopback-only binding, `Host` validation, one-time bootstrap token with a 5-minute TTL, `HttpOnly; SameSite=Strict` cookie, `Sec-Fetch-Site: same-origin`, and an `X-Orch-Token` required on all `/api/*` calls.
 - Zero telemetry: no outbound network requests from the router itself.
 
-[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/nazavod777/agent-router-mcp/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/nazavod777/agent-router-mcp/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.2.0...v0.3.0

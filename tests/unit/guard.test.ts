@@ -115,6 +115,11 @@ describe("working directory validation", () => {
     await expect(validateCwd(nested, [])).resolves.toMatchObject({ isDirty: true });
   });
 
+  it("treats a broken .git gitfile as a non-repository", async () => {
+    await writeFile(join(root, ".git"), "gitdir: /nonexistent/place\n");
+    await expect(validateCwd(root, [root])).resolves.toEqual({ realCwd: root, isGitRepo: false });
+  });
+
   it.skipIf(process.platform === "win32")("keeps validating when the dirty-status probe overflows its output buffer", async () => {
     execFileSync("git", ["init", "-q", root]);
     const realGit = resolveBinary("git");

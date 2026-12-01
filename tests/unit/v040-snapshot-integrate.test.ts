@@ -1486,8 +1486,7 @@ describe("v0.4.0 dirty snapshots, snapshot-aware integration and seeding", () =>
       // A snapshot never creates the branch a symbolic ref at its name points to.
       git(repo, "symbolic-ref", "refs/orch/snapshots/evil-snapshot", "refs/heads/ghost-snapshot");
       await writeFile(join(repo, "alpha.txt"), "WIP alpha\n");
-      const result = await snapshotTree(repo, { locksDir, snapshotId: "evil-snapshot" }).catch(() => undefined);
-      expect(result).toBeDefined();
+      await expect(snapshotTree(repo, { locksDir, snapshotId: "evil-snapshot" })).rejects.toThrow(/symbolic ref|dangling symref|already exists/i);
       expect(() => git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/ghost-snapshot")).toThrow();
       expect(git(repo, "rev-parse", "refs/heads/victim")).toBe(head);
     });

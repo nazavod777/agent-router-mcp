@@ -330,6 +330,16 @@ export async function revalidateCwd(validatedRealCwd: string, allowedRoots: read
   }
 }
 
+/**
+ * True when a Git probe failed because the directory is not (or no longer) a usable checkout: no Git binary entry, or a
+ * Git exit 128 such as "not a git repository" or, on Git 2.56+, a broken `.git` gitfile. A "dubious ownership" refusal is
+ * a security boundary and is never treated as "not a repository".
+ */
+function isNotUsableGitCheckout(error: unknown): boolean {
+  const { code, stderr } = error as { code?: number | string; stderr?: string };
+  return code === "ENOENT" || (code === 128 && !/dubious ownership/i.test(stderr ?? ""));
+}
+
 /** `jobId` marks every Git subprocess of the validation as part of that job (`ORCH_JOB_ID`), so process-tree cleanup finds it. */
 export async function validateCwd(
   cwd: string, allowedRoots = allowedRootsFromEnv(process.env), jobId?: string,
@@ -345,10 +355,7 @@ export async function validateCwd(
     try {
       gitTopLevel = await realpath(await gitProbe(realCwd, ["rev-parse", "--show-toplevel"], jobId));
     } catch (error) {
-      const { code, stderr } = error as { code?: number | string; stderr?: string };
-      if (code === "ENOENT" || (code === 128 && /not a git repository|must be run in a work tree/.test(stderr ?? ""))) {
-        return { realCwd, isGitRepo: false };
-      }
+      if (isNotUsableGitCheckout(error)) return { realCwd, isGitRepo: false };
       throw error;
     }
 
@@ -356,11 +363,18 @@ export async function validateCwd(
       gitProbe(realCwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], jobId),
       probeIsDirty(realCwd, jobId),
     ]);
+    let gitCommonDir: string;
+    try {
+      gitCommonDir = await realpath(resolve(realCwd, commonDir));
+    } catch (error) {
+      if (isNotUsableGitCheckout(error)) return { realCwd, isGitRepo: false };
+      throw error;
+    }
     return {
       realCwd,
       isGitRepo: true,
       gitTopLevel,
-      gitCommonDir: await realpath(resolve(realCwd, commonDir)),
+      gitCommonDir,
       relativeCwd: relative(gitTopLevel, realCwd),
       isDirty,
     };

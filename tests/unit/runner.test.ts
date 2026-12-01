@@ -2339,7 +2339,7 @@ describe("OrchestratorRunner", () => {
     return cwd;
   }
 
-  describe("write continuation worktrees", () => {
+  describe("write continuation worktrees", { timeout: 20_000 }, () => {
     async function createParent() {
       const cwd = await createRepo();
       const request = { ...runRequest, cwd, mode: "write", isolation: "worktree" } as const;
@@ -2381,7 +2381,7 @@ describe("OrchestratorRunner", () => {
       await expect(stat(worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
     });
 
-    it("creates a fresh worktree if the parent's checkout was deleted on disk", async () => {
+    it("creates a fresh worktree if the parent's checkout was deleted on disk", { timeout: 15_000 }, async () => {
       await configure();
       const { parent, request, worktreePath } = await createParent();
       await rm(worktreePath, { recursive: true });

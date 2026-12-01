@@ -422,7 +422,8 @@ describe("until: quorum on disk (agrmcp wait)", () => {
   });
 });
 
-describe("OrchestratorRunner v0.4.0 runtime controls", () => {
+// Multi-subprocess tests exceed the 5 s default on loaded macOS CI runners.
+describe("OrchestratorRunner v0.4.0 runtime controls", { timeout: 20_000 }, () => {
   let root: string;
   let repo: string;
   let runner: OrchestratorRunner;
@@ -538,7 +539,7 @@ describe("OrchestratorRunner v0.4.0 runtime controls", () => {
     try {
       await runner.shutdown();
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 

@@ -1180,6 +1180,8 @@ async function snapshotLocked(top: string, snapshotId: string, options: Snapshot
     if (!cleanHead && options.createRef !== false) {
       ref = `${SNAPSHOT_REF_PREFIX}${snapshotId}`;
       // An empty old value creates the ref only when it does not exist yet; `--no-deref` never follows a symbolic ref.
+      // Git 2.53+ itself rejects a dangling symref here while older Git overwrote it; refuse on every version.
+      if (await isSymbolicRef(top, ref, opts)) throw new Error(`Refusing to publish snapshot over symbolic ref ${JSON.stringify(ref)}.`);
       await git(top, ["update-ref", "--no-deref", ref, commit, ""], opts);
     }
     return {
@@ -2031,6 +2033,16 @@ async function replaceManifest(path: string, manifest: WorktreeManifest): Promis
     await rename(temp, path);
   } catch (error) {
     await unlink(temp).catch(() => {});
+    throw error;
+  }
+}
+
+async function isSymbolicRef(cwd: string, ref: string, opts: GitOptions): Promise<boolean> {
+  try {
+    await git(cwd, ["symbolic-ref", "--quiet", ref], opts);
+    return true;
+  } catch (error) {
+    if (hasCode(error, 1)) return false;
     throw error;
   }
 }

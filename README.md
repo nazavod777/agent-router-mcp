@@ -52,7 +52,7 @@
 | 🧠 **Anti-hype default catalog** | 43 models from 12 labs, 25 roles, and 8 universal presets with honest weaknesses, cross-vendor review, automatic uninstalled-CLI fallback, and zero `max` effort traps |
 | 🎛️ **Technical Ledger Settings UI** | zero-dependency visual editor (`agrmcp settings`) with operational tables, live harness health and delegation readiness, a master-detail preset matrix, full `[defaults]` editing, a model-discovery review drawer, driver-aware harness and model fields, custom themed dropdowns, a persistent Save bar with status, save-rule cues, a favicon, `/` search, a read-only **Runs & Plans** tab, and a strict offline nonce CSP |
 | 🛡️ **Guarded execution** | argv-only spawn (no shell), `ORCH_DEPTH` anti-recursion, binary identity checks (`fx`/`agent`), `readonly` enforcement, process-group & grandchild cleanup, secret redaction, and bounded outputs |
-| 🧪 **Offline test suite** | 4,651 tests across 85 files covering all 17 drivers, Windows process-tree / sandbox / env-case / T3 Code profile cases, mock-CLI integration, Plan DAG / workflows / contracts / Best-of-N / stuck detection / Worktree Refinery, `agrmcp setup` / `agrmcp mcp` config editors, per-session concurrency and activity-aware timeouts, Web UI security & Runs dashboard, catalog budgeting, docs TOML examples, `agrmcp wait` / `runs` / `stats` / `worktrees`, CLI limit discovery, model discovery, config quarantine, checkpoints, lenient MCP input, `CONTENT_REFUSAL` rerouting, review modes and tiers, dirty-tree snapshots, quorum waits, and real `stdio` MCP protocol smoke checks |
+| 🧪 **Offline test suite** | 4,652 tests across 85 files covering all 17 drivers, Windows process-tree / sandbox / env-case / T3 Code profile cases, mock-CLI integration, Plan DAG / workflows / contracts / Best-of-N / stuck detection / Worktree Refinery, `agrmcp setup` / `agrmcp mcp` config editors, per-session concurrency and activity-aware timeouts, Web UI security & Runs dashboard, catalog budgeting, docs TOML examples, `agrmcp wait` / `runs` / `stats` / `worktrees`, CLI limit discovery, model discovery, config quarantine, checkpoints, lenient MCP input, `CONTENT_REFUSAL` rerouting, review modes and tiers, dirty-tree snapshots, quorum waits, and real `stdio` MCP protocol smoke checks |
 
 ## 🎯 What it solves
 
@@ -551,7 +551,7 @@ npm run build && npm run typecheck && npm test
 | 🔒 **Settings UI security** | Host header rebinding, one-time token → cookie, Origin/CSRF/Content-Type/size cap, 409 conflicts, dynamic `supported_drivers`, reset backups, discovery preview/import with 409 conflict and 410 expiry recovery |
 | 📡 **MCP stdio smoke** | Real JSON-RPC `stdio` server spawn, `tools/list`, 17-harness `orch_catalog` pagination under 24 KB, `orch_plan_preview`, `orch_run` → `orch_status` |
 
-The offline suite contains **4,651 tests across 85 files**, including Windows process-tree, sandbox, env-case, and T3 Code profile coverage.
+The offline suite contains **4,652 tests across 85 files**, including Windows process-tree, sandbox, env-case, and T3 Code profile coverage.
 
 ## 🗂️ Layout
 
@@ -568,7 +568,7 @@ The offline suite contains **4,651 tests across 85 files**, including Windows pr
 | <img src="assets/c-mcp.svg" height="20" align="absmiddle" alt="MCP"> | `src/mcp/` & `src/cli/` | `stdio` MCP server, 7 tool handlers, the unified `agrmcp` CLI, `agrmcp setup` / `agrmcp mcp` installer, `agrmcp models discover`, `agrmcp runs` / `stats` / `worktrees`, lenient input validation |
 | 🎛️ | `src/settings-ui/` | Hardened localhost HTTP server & zero-dep HTML/JS visual editor, including the read-only Runs & Plans tab |
 | 🎨 | [`DESIGN.md`](DESIGN.md) | Settings UI visual design tokens, layout, and interaction contract |
-| 🧪 | `tests/` | 4,651 offline tests across 85 files (unit, DAG/workflows/contracts/Refinery/stuck-detector, `agrmcp wait`/`runs`/`stats`/`worktrees`, docs examples, adapters, model discovery, UI security & dashboard, MCP smoke) |
+| 🧪 | `tests/` | 4,652 offline tests across 85 files (unit, DAG/workflows/contracts/Refinery/stuck-detector, `agrmcp wait`/`runs`/`stats`/`worktrees`, docs examples, adapters, model discovery, UI security & dashboard, MCP smoke) |
 | 🎨 | `assets/` | README SVGs |
 | 🤖 | `AGENTS.md` | Short instructions for AI coding agents: which job they are doing, hard guardrails, quick playbooks |
 | 🤖 | `CLAUDE.md` | Points Claude Code at `AGENTS.md` |

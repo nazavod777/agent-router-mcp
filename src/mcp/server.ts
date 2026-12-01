@@ -27,7 +27,7 @@ function createServer(deps: OrchestratorMcpDependencies) {
   const configManager = deps.configManager ?? new ConfigManager();
   const adapterRegistry = deps.adapterRegistry ?? new AdapterRegistry();
   const runner = deps.runner ?? new OrchestratorRunner<PlanPreviewResult>({ configManager, adapterRegistry });
-  const server = new McpServer({ name: "agent-router-mcp", version: "0.4.0" }, { instructions });
+  const server = new McpServer({ name: "agent-router-mcp", version: "0.4.1" }, { instructions });
   registerOrchestratorTools(server, { ...deps, configManager, adapterRegistry, runner });
   return { server, runner };
 }
