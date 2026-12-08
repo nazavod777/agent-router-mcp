@@ -1,6 +1,9 @@
 import { getRoleDefinition, resolveRoleId } from "../roles/registry.js";
-import type { ReviewMode, SubtaskRequirements, WorkflowTier } from "../types.js";
+import type { IsolationMode, ReviewMode, SubtaskRequirements, WorkflowTier } from "../types.js";
 import type { ArtifactInputEdge, PlanSubtaskInput, TournamentDiversity } from "./preview.js";
+
+/** P3: class-wide repair sweep brief re-exported cleanly from `delta-packet.ts` (lazy severity rank avoids init cycles). */
+export { buildRepairBrief, type RepairBriefInput } from "../runtime/delta-packet.js";
 
 /**
  * Declarative workflow templates.
@@ -222,8 +225,12 @@ interface StageBrief {
    * criteria (unified layout), so stage prompts do not repeat those a second time. Undefined: render `acceptance`.
    */
   acceptance?: readonly string[];
+  /** Acceptance IDs of `acceptance` from the pipeline-wide assignment (unified layout), so every stage cites the same IDs. */
+  acceptanceIds?: readonly string[];
   /** Whether any deliverable listed in `deliverables` carries its own acceptance criteria. */
   hasDeliverableAcceptance?: boolean;
+  /** Whether the deliverable criteria in `deliverables` carry their acceptance IDs in parentheses. */
+  deliverableIdsAbove?: boolean;
   /** True when the entry node's stored prompt itself had to cut the shared request to fit the byte cap. */
   entryTruncated?: boolean;
 }
@@ -314,6 +321,24 @@ function validateWorkflow(workflow: WorkflowSpec): void {
   validateReviewTier(workflow);
   validateExplorerRoles(workflow);
   validateDeliverables(workflow);
+  validateAcceptanceIds(workflow);
+}
+
+/**
+ * Refuses a duplicate explicit `[A<n>]` acceptance ID in every criteria list a pipeline numbers: the workflow's own, each
+ * per-deliverable pipeline's (shared plus its own), or the one unified list. Runs even when no stage prompt is generated.
+ */
+function validateAcceptanceIds(workflow: WorkflowSpec): void {
+  acceptanceCriterionIds(workflow.acceptance);
+  const deliverables = workflow.deliverables;
+  if (deliverables === undefined) return;
+  if ((workflow.layout ?? "per_deliverable") === "unified") {
+    unifiedAcceptanceIds(workflow);
+    return;
+  }
+  deliverables.forEach((entry, index) => {
+    acceptanceCriterionIds([...(workflow.acceptance ?? []), ...(entry.acceptance ?? [])], `workflow.deliverables[${index}].acceptance`);
+  });
 }
 
 function invalidField(message: string, field: string, details: Record<string, unknown> = {}): WorkflowSpecError {
@@ -774,33 +799,168 @@ const NO_ACCEPTANCE_NOTE = "No explicit acceptance criteria were given; judge ag
 const DELIVERABLE_ACCEPTANCE_NOTE = "Also verify each deliverable's Acceptance criteria listed above.";
 const DELIVERABLE_ACCEPTANCE_ONLY_NOTE = "Acceptance criteria: each deliverable's Acceptance criteria listed above.";
 
+/** A criterion that already names its own acceptance ID ("[A3] retries 3 times") keeps it. */
+const EXPLICIT_ACCEPTANCE_ID = /^\[(A\d+)\]/;
+/** Longest piece of a criterion quoted in a duplicate-ID diagnosis. */
+const MAX_QUOTED_CRITERION_CHARS = 120;
+
+function nonBlankCriteria(criteria: readonly string[] | undefined): string[] {
+  return (criteria ?? []).map((entry) => entry.trim()).filter(Boolean);
+}
+
+/**
+ * Stable acceptance IDs of the non-blank criteria, in listed order. Pass 1 reserves every explicit `[A<n>]` prefix and
+ * refuses the same explicit ID on two criteria (INVALID_INPUT on `field`); pass 2 gives each remaining criterion the
+ * smallest `A<n>` (n = 1, 2, ...) not yet taken, so `["[A2] x", "y"]` yields `["A2", "A1"]`, never a repeated ID. Authors
+ * cite these in `requirements_covered`, reviewers in `requirement_id`, so every round refers to a criterion by one ID.
+ */
+export function acceptanceCriterionIds(criteria: readonly string[] | undefined, field = "workflow.acceptance"): string[] {
+  const listed = nonBlankCriteria(criteria);
+  const explicit = listed.map((entry) => EXPLICIT_ACCEPTANCE_ID.exec(entry)?.[1]);
+  const reserved = new Set<string>();
+  explicit.forEach((id, index) => {
+    if (id === undefined) return;
+    if (reserved.has(id)) {
+      const first = explicit.indexOf(id);
+      throw invalidField(`Acceptance criteria ${first + 1} and ${index + 1} both declare the explicit acceptance ID [${id}] ` +
+        `(${JSON.stringify(listed[index].slice(0, MAX_QUOTED_CRITERION_CHARS))}); give every criterion its own ID or drop the prefix.`,
+      field, { acceptance_id: id, criteria_positions: [first + 1, index + 1] });
+    }
+    reserved.add(id);
+  });
+  let next = 1;
+  return explicit.map((id) => {
+    if (id !== undefined) return id;
+    while (reserved.has(`A${next}`)) next++;
+    const allocated = `A${next}`;
+    reserved.add(allocated);
+    return allocated;
+  });
+}
+
+/**
+ * One acceptance-ID assignment shared by every stage of a unified deliverables pipeline: the IDs of the shared criteria,
+ * and per deliverable the IDs of its own criteria aligned with `acceptance` (undefined for a blank entry). It is computed
+ * once over the same order the pipeline's `acceptance` list uses (shared criteria first, then each deliverable's).
+ */
+interface UnifiedAcceptanceIds {
+  shared: readonly string[];
+  byDeliverable: ReadonlyMap<string, readonly (string | undefined)[]>;
+  all: readonly string[];
+}
+
+function unifiedAcceptanceIds(workflow: WorkflowSpec): UnifiedAcceptanceIds {
+  const deliverables = workflow.deliverables ?? [];
+  const shared = nonBlankCriteria(workflow.acceptance);
+  const all = acceptanceCriterionIds([...shared, ...deliverables.flatMap((entry) => nonBlankCriteria(entry.acceptance))], "workflow.deliverables.acceptance");
+  let cursor = shared.length;
+  const byDeliverable = new Map(deliverables.map((entry) =>
+    [entry.id, (entry.acceptance ?? []).map((criterion) => (criterion.trim() ? all[cursor++] : undefined))] as const));
+  return { shared: all.slice(0, shared.length), byDeliverable, all };
+}
+
+/** How an acceptance block names its IDs. */
+interface AcceptanceBlockOptions {
+  /** The deliverable sections in the same prompt already list each deliverable's own criteria. */
+  deliverableCriteriaAbove?: boolean;
+  /** Precomputed IDs of `criteria` (a unified pipeline's shared map); computed from `criteria` alone otherwise. */
+  ids?: readonly string[];
+  /** The deliverable criteria above carry their own ID in parentheses. */
+  deliverableIdsAbove?: boolean;
+  /** Shortest wording, for a prompt that would not fit the stored-prompt byte cap otherwise. */
+  compact?: boolean;
+}
+
+const ACCEPTANCE_ID_CITATION = "Cite them as requirement_id in must_fix and advisories (reviewers) and as requirements_covered[].id (authors).";
+const DELIVERABLE_IDS_ABOVE_NOTE = "Each deliverable's criteria above carry their acceptance ID in parentheses.";
+
+/**
+ * Line naming the acceptance IDs. It follows the list instead of prefixing each bullet, so the criteria themselves stay
+ * verbatim in the prompt.
+ */
+function acceptanceIdLine(ids: readonly string[], options: AcceptanceBlockOptions): string {
+  if (options.compact) return `Acceptance IDs: ${ids.join(", ")}${options.deliverableIdsAbove ? "; deliverable IDs in parentheses above" : ""}.`;
+  return `Acceptance IDs, in the order listed: ${ids.join(", ")}.${options.deliverableIdsAbove ? ` ${DELIVERABLE_IDS_ABOVE_NOTE}` : ""} ` +
+    ACCEPTANCE_ID_CITATION;
+}
+
 /**
  * The acceptance block for `criteria`. With `deliverableCriteriaAbove`, the deliverable sections in the same prompt
  * already list each deliverable's own criteria, so the block names only these and points at those.
  */
-function acceptanceBlock(criteria: readonly string[] | undefined, deliverableCriteriaAbove = false): string {
-  const listed = (criteria ?? []).map((entry) => entry.trim()).filter(Boolean);
-  if (listed.length === 0) return deliverableCriteriaAbove ? DELIVERABLE_ACCEPTANCE_ONLY_NOTE : NO_ACCEPTANCE_NOTE;
-  return ["Acceptance criteria:", ...listed.map((entry) => `- ${entry}`), ...(deliverableCriteriaAbove ? [DELIVERABLE_ACCEPTANCE_NOTE] : [])]
-    .join("\n");
+function acceptanceBlock(criteria: readonly string[] | undefined, options: AcceptanceBlockOptions = {}): string {
+  const listed = nonBlankCriteria(criteria);
+  if (listed.length === 0) {
+    if (!options.deliverableCriteriaAbove) return NO_ACCEPTANCE_NOTE;
+    if (!options.deliverableIdsAbove) return DELIVERABLE_ACCEPTANCE_ONLY_NOTE;
+    return `${DELIVERABLE_ACCEPTANCE_ONLY_NOTE}\n${options.compact ? "Acceptance IDs: in parentheses above." : `${DELIVERABLE_IDS_ABOVE_NOTE} ${ACCEPTANCE_ID_CITATION}`}`;
+  }
+  return [
+    "Acceptance criteria:", ...listed.map((entry) => `- ${entry}`), ...(options.deliverableCriteriaAbove ? [DELIVERABLE_ACCEPTANCE_NOTE] : []),
+    acceptanceIdLine(options.ids ?? acceptanceCriterionIds(listed), options),
+  ].join("\n");
+}
+
+/**
+ * Closing guidance of every first-round reviewer: one exhaustive pass, nits kept out of the blocking ledger. Kept short:
+ * a coherence prompt repeats every deliverable in full and may already sit near the stored-prompt byte cap.
+ */
+const ROUND_ONE_REVIEW_GUIDANCE =
+  "Round 1 is exhaustive: report ALL blocking findings now (critical and high always block); put non-blocking nits in advisories.";
+const REPLY_IN_ENGLISH = "Reply in English.";
+/** Reviewer instruction used instead of a stage's own closing when the full prompt would not fit the stored-prompt byte cap. */
+const COMPACT_REVIEW_CLOSING =
+  "Judge the work in <upstream_artifacts> against the task and each acceptance criterion; do not edit files; approve only " +
+  "when every criterion is met, otherwise name each problem with its evidence.";
+
+/** A stage's closing instruction, plus the shorter one used when the full prompt would not fit the stored-prompt byte cap. */
+interface StageClosing {
+  full: string;
+  compact: string;
+}
+
+/** A first-round reviewer's closing instruction followed by the shared round-one guidance and the reply language. */
+function reviewClosing(closing: string): StageClosing {
+  const tail = `${ROUND_ONE_REVIEW_GUIDANCE} ${REPLY_IN_ENGLISH}`;
+  return { full: `${closing} ${tail}`, compact: `${COMPACT_REVIEW_CLOSING} ${tail}` };
 }
 
 /** A stage's acceptance block: the shared criteria only when the stage brief already carries the deliverables' own. */
-function stageAcceptanceBlock(workflow: TemplateSpec): string {
+function stageAcceptanceBlock(workflow: TemplateSpec, compact: boolean): string {
   const brief = workflow.stageBrief;
   return brief?.acceptance !== undefined
-    ? acceptanceBlock(brief.acceptance, brief.hasDeliverableAcceptance === true)
-    : acceptanceBlock(workflow.acceptance);
+    ? acceptanceBlock(brief.acceptance, {
+      deliverableCriteriaAbove: brief.hasDeliverableAcceptance === true, ids: brief.acceptanceIds,
+      deliverableIdsAbove: brief.deliverableIdsAbove === true, compact,
+    })
+    : acceptanceBlock(workflow.acceptance, { compact });
+}
+
+/**
+ * The first rendering that fits the stored-prompt byte cap, trying `renders` in order (each with as much of the request
+ * as fits); the last, most compact one when none fits, so the planner reports the oversized prompt as before.
+ */
+function fitFirstRendering(request: string | undefined, renders: readonly ((excerpt: string | undefined) => string)[], cutNote: string): string {
+  let prompt = "";
+  for (const render of renders) {
+    prompt = fitStagePrompt(request, render, cutNote);
+    if (fitsStoredPrompt(prompt)) return prompt;
+  }
+  return prompt;
 }
 
 /**
  * Joins the stage instruction, the task, the acceptance criteria and the closing instruction into one stored prompt that
- * stays within the stored-prompt byte cap by clipping only the shared request.
+ * stays within the stored-prompt byte cap: first by clipping only the shared request, then by compact acceptance-ID and
+ * closing wording. Every acceptance criterion and deliverable section is always kept in full.
  */
-function stagePrompt(context: StageContext, workflow: TemplateSpec, opening: string, closing: string): string {
-  const acceptance = stageAcceptanceBlock(workflow);
-  return fitStagePrompt(context.request, (excerpt) => [opening, renderContext(context, excerpt), acceptance, closing].join("\n\n"),
-    requestCutNote(workflow));
+function stagePrompt(context: StageContext, workflow: TemplateSpec, opening: string, closing: string | StageClosing): string {
+  const closings = typeof closing === "string" ? { full: closing, compact: closing } : closing;
+  const variants: ReadonlyArray<[boolean, string]> = [[false, closings.full], [true, closings.full], [true, closings.compact]];
+  return fitFirstRendering(context.request, variants.map(([compact, close]) => {
+    const acceptance = stageAcceptanceBlock(workflow, compact);
+    return (excerpt: string | undefined) => [opening, renderContext(context, excerpt), acceptance, close].join("\n\n");
+  }), requestCutNote(workflow));
 }
 
 /** The mode a template's reviewers run in; "sequential" unless the workflow asked otherwise. */
@@ -817,33 +977,33 @@ function reviewPrompts(workflow: TemplateSpec): { specReview?: string; codeRevie
     return {
       unifiedReview: stagePrompt(context, workflow,
         "Review the change made for this task in one pass: first its spec compliance, then its code quality.",
-        "The author's diff is in <upstream_artifacts>; your working directory is the author's worktree, so read the changed " +
+        reviewClosing("The author's diff is in <upstream_artifacts>; your working directory is the author's worktree, so read the changed " +
           "files there. First check each acceptance criterion one by one and flag anything required that is missing, wrong, or " +
           "outside the task. Then look for correctness bugs, unhandled errors and edge cases, missing or weak tests, and code " +
           "that does not fit the surrounding style. Report every blocking finding in this one review, with file, line and " +
-          "severity. Do not edit files. Approve only when every criterion is met and no blocking defect remains."),
+          "severity. Do not edit files. Approve only when every criterion is met and no blocking defect remains.")),
     };
   }
   return {
     specReview: stagePrompt(context, workflow,
       "Review whether the change made for this task does what the task and its acceptance criteria require.",
-      "The author's diff is in <upstream_artifacts>; your working directory is the author's worktree, so read the changed " +
+      reviewClosing("The author's diff is in <upstream_artifacts>; your working directory is the author's worktree, so read the changed " +
         "files there. Check each acceptance criterion one by one and flag anything required that is missing, wrong, or " +
         "outside the task. Do not edit files. Approve only when every criterion is met; otherwise request changes and " +
-        "name each unmet criterion with file and line evidence."),
+        "name each unmet criterion with file and line evidence.")),
     codeReview: mode === "parallel"
       ? stagePrompt(context, workflow,
         "Review the code quality of the change made for this task.",
-        "<upstream_artifacts> holds the author's diff; your working directory is the author's worktree. A separate reviewer " +
+        reviewClosing("<upstream_artifacts> holds the author's diff; your working directory is the author's worktree. A separate reviewer " +
           "checks spec compliance at the same time, so do not judge acceptance criteria unless a gap hides a defect. Look for " +
           "correctness bugs, unhandled errors and edge cases, missing or weak tests, and code that does not fit the " +
-          "surrounding style. Do not edit files. Give every finding a file, line and severity.")
+          "surrounding style. Do not edit files. Give every finding a file, line and severity."))
       : stagePrompt(context, workflow,
         "Review the code quality of the change made for this task.",
-        "<upstream_artifacts> holds the author's diff and the spec compliance review's verdict; your working directory is the " +
+        reviewClosing("<upstream_artifacts> holds the author's diff and the spec compliance review's verdict; your working directory is the " +
           "author's worktree. Look for correctness bugs, unhandled errors and edge cases, missing or weak tests, and code " +
           "that does not fit the surrounding style; do not repeat spec compliance findings unless they hide a defect. Do not " +
-          "edit files. Give every finding a file, line and severity."),
+          "edit files. Give every finding a file, line and severity.")),
   };
 }
 
@@ -864,10 +1024,10 @@ function visualReviewStage(workflow: TemplateSpec, authorId: string): PlanSubtas
     ...(context === undefined ? {} : {
       prompt: stagePrompt(context, workflow,
         "Review the user interface produced for this task: layout, visual polish, interaction and accessibility.",
-        "The author's diff is in <upstream_artifacts>; your working directory is the author's worktree, so inspect the changed UI " +
+        reviewClosing("The author's diff is in <upstream_artifacts>; your working directory is the author's worktree, so inspect the changed UI " +
           "files there (render them in a browser when one is available). Check layout at narrow and wide widths, spacing, " +
           "typography, color contrast, keyboard focus and accessible names. Do not edit files. Approve only when the UI meets the " +
-          "task and its acceptance criteria; otherwise request changes and name each problem with file and line evidence."),
+          "task and its acceptance criteria; otherwise request changes and name each problem with file and line evidence.")),
     }),
   };
 }
@@ -918,9 +1078,9 @@ function specDrivenPrompts(workflow: TemplateSpec): { critic?: string; implement
   return {
     critic: stagePrompt(context, workflow,
       "Critique the specification written for this task before anyone implements it.",
-      "The specification is in <upstream_artifacts>. Check that it covers every acceptance criterion, names the files and " +
+      reviewClosing("The specification is in <upstream_artifacts>. Check that it covers every acceptance criterion, names the files and " +
         "interfaces to change, handles failure and edge cases, and includes a test plan. Do not edit files. Approve when " +
-        "it is ready to implement; otherwise request changes and list each gap."),
+        "it is ready to implement; otherwise request changes and list each gap.")),
     implement: stagePrompt(context, workflow,
       "Implement the specification written for this task.",
       `The specification is in <upstream_artifacts>; follow it. ${scopeRule}Add or update tests for the changed behavior, ` +
@@ -966,10 +1126,10 @@ function verifyPrompt(workflow: TemplateSpec): string | undefined {
   if (context === undefined) return undefined;
   return stagePrompt(context, workflow,
     "Independently verify the research result produced for this task.",
-    "The research result is in <upstream_artifacts>. Check every factual claim against primary sources or the material it " +
+    reviewClosing("The research result is in <upstream_artifacts>. Check every factual claim against primary sources or the material it " +
       "cites; look for contradictions, unsupported assumptions and traps such as outdated data, wrong units, or model and " +
       "version mismatches; and check each acceptance criterion one by one. Do not edit files. Approve only when the result " +
-      "is correct and meets every criterion; otherwise request changes and list each problem with its evidence.");
+      "is correct and meets every criterion; otherwise request changes and list each problem with its evidence."));
 }
 
 /** Readonly research, then an independent cross-vendor verification of it; nothing writes. */
@@ -1058,13 +1218,23 @@ function terminalIds(nodes: readonly PlanSubtaskInput[]): string[] {
   return nodes.map((node) => node.id).filter((id) => !referenced.has(id));
 }
 
-/** One deliverable in full: heading, its own request, scope and acceptance criteria. */
-function deliverableSection(entry: WorkflowDeliverable): string {
+/** " (A3)" after a criterion, unless the criterion already opens with its explicit `[A3]`. */
+function criterionIdSuffix(criterion: string, id: string | undefined): string {
+  return id === undefined || criterion.trim().startsWith(`[${id}]`) ? "" : ` (${id})`;
+}
+
+/**
+ * One deliverable in full: heading, its own request, scope and acceptance criteria. With `ids` (aligned with the
+ * deliverable's `acceptance`), each criterion keeps its exact text and is followed by its acceptance ID in parentheses.
+ */
+function deliverableSection(entry: WorkflowDeliverable, ids?: readonly (string | undefined)[]): string {
   return nonBlank([
     `## Deliverable ${entry.id}: ${entry.title.trim()}`,
     entry.prompt,
     entry.scope && entry.scope.length > 0 ? `Scope: ${entry.scope.join(", ")}` : undefined,
-    entry.acceptance && entry.acceptance.length > 0 ? ["Acceptance:", ...entry.acceptance.map((criterion) => `- ${criterion}`)].join("\n") : undefined,
+    entry.acceptance && entry.acceptance.length > 0
+      ? ["Acceptance:", ...entry.acceptance.map((criterion, index) => `- ${criterion}${criterionIdSuffix(criterion, ids?.[index])}`)].join("\n")
+      : undefined,
   ]).join("\n");
 }
 
@@ -1126,29 +1296,35 @@ function coherenceInputs(pipelines: readonly (readonly PlanSubtaskInput[])[], te
 /** Readonly review of all deliverables as one set, fed by both the deliverable outputs and terminal verdicts before it. */
 function coherenceNode(
   workflow: WorkflowSpec, pipelines: readonly (readonly PlanSubtaskInput[])[], terminals: readonly string[], layout: WorkflowLayout,
-  entryTruncated = false,
+  entryTruncated = false, unifiedIds?: UnifiedAcceptanceIds,
 ): PlanSubtaskInput {
   const deliverables = workflow.deliverables!;
   const context = taskContext(baseSpec(workflow));
   const hasDeliverableAcceptance = deliverables.some((entry) => (entry.acceptance?.length ?? 0) > 0);
   const inputs = coherenceInputs(pipelines, terminals);
   const inputList = [...new Set(inputs.map((edge) => edge.from))].join(", ");
-  const prompt = fitStagePrompt(context?.request, (excerpt) => [
+  const sections = deliverables.map((entry) => deliverableSection(entry, unifiedIds?.byDeliverable.get(entry.id)));
+  const closing = reviewClosing((layout === "unified"
+    ? `<upstream_artifacts> holds the outputs and final verdicts of the unified pipeline (${inputList}). Check every listed deliverable and `
+    : `<upstream_artifacts> holds the outputs and final verdicts of each deliverable's pipeline (${inputList}). Synthesize them and `) +
+    "check that the deliverables are consistent with each other: shared assumptions, names, values and settings agree, nothing " +
+    "in one contradicts another, and together they integrate into one coherent result that meets the shared acceptance " +
+    "criteria. Do not edit files. Approve only when the set is coherent; otherwise request changes and name each " +
+    "inconsistency with the deliverable IDs involved.");
+  const render = (compact: boolean) => (excerpt: string | undefined): string => [
     layout === "unified"
       ? "Review the deliverables below together, as one set, after the unified pipeline produced and reviewed them."
       : "Review the deliverables below together, as one set, after each one passed its own pipeline.",
     ...(context === undefined ? [] : nonBlank([renderContext(context, excerpt)])),
     ["Deliverables:", ...deliverables.map((entry) => `- ${entry.id}: ${entry.title.trim()}`)].join("\n"),
-    ...deliverables.map(deliverableSection),
-    acceptanceBlock(workflow.acceptance, hasDeliverableAcceptance),
-    (layout === "unified"
-      ? `<upstream_artifacts> holds the outputs and final verdicts of the unified pipeline (${inputList}). Check every listed deliverable and `
-      : `<upstream_artifacts> holds the outputs and final verdicts of each deliverable's pipeline (${inputList}). Synthesize them and `) +
-      "check that the deliverables are consistent with each other: shared assumptions, names, values and settings agree, nothing " +
-      "in one contradicts another, and together they integrate into one coherent result that meets the shared acceptance " +
-      "criteria. Do not edit files. Approve only when the set is coherent; otherwise request changes and name each " +
-      "inconsistency with the deliverable IDs involved.",
-  ].join("\n\n"), entryTruncated ? REQUEST_CUT_TO_LIMIT_NOTE : REQUEST_CUT_NOTE);
+    ...sections,
+    acceptanceBlock(workflow.acceptance, {
+      deliverableCriteriaAbove: hasDeliverableAcceptance, ids: unifiedIds?.shared,
+      deliverableIdsAbove: unifiedIds !== undefined && hasDeliverableAcceptance, compact,
+    }),
+    compact ? closing.compact : closing.full,
+  ].join("\n\n");
+  const prompt = fitFirstRendering(context?.request, [render(false), render(true)], entryTruncated ? REQUEST_CUT_TO_LIMIT_NOTE : REQUEST_CUT_NOTE);
   return {
     id: COHERENCE_NODE_ID, title: titled(workflow, "Cross-deliverable coherence review"), task_type: "second_opinion", mode: "readonly",
     output: "verdict", depends_on: [...terminals], inputs, ...forward(workflow, { acceptance: true }), prompt,
@@ -1163,32 +1339,44 @@ function perDeliverable(workflow: WorkflowSpec): PlanSubtaskInput[] {
   return wantsCoherence(workflow) ? [...nodes, coherenceNode(workflow, pipelines, pipelines.flatMap(terminalIds), "per_deliverable")] : nodes;
 }
 
+/** Entry-prompt line mapping the pipeline's acceptance list (shared criteria first, then each deliverable's) to its IDs. */
+function unifiedEntryIdLine(acceptanceIds: UnifiedAcceptanceIds): string | undefined {
+  if (acceptanceIds.all.length === 0) return undefined;
+  const marked = acceptanceIds.all.length > acceptanceIds.shared.length ? ` ${DELIVERABLE_IDS_ABOVE_NOTE}` : "";
+  return `Acceptance IDs, in the order of the acceptance criteria list: ${acceptanceIds.all.join(", ")}.${marked} ` +
+    "Cite them as requirements_covered[].id.";
+}
+
 /** One pipeline whose title, request, scope and acceptance criteria enumerate every deliverable. */
-function unifiedSpec(workflow: WorkflowSpec): TemplateSpec {
+function unifiedSpec(workflow: WorkflowSpec, acceptanceIds: UnifiedAcceptanceIds): TemplateSpec {
   const deliverables = workflow.deliverables!;
   const ids = deliverables.map((entry) => entry.id).join(", ");
   const parent = workflow.title?.trim();
   const section = [
     `Produce all ${deliverables.length} deliverables below as one cohesive result and keep them consistent with each other.`,
-    ...deliverables.map(deliverableSection),
+    ...deliverables.map((entry) => deliverableSection(entry, acceptanceIds.byDeliverable.get(entry.id))),
   ].join("\n\n");
+  const hasDeliverableAcceptance = deliverables.some((item) => (item.acceptance?.length ?? 0) > 0);
   // A deliverable without its own scope inherits the workflow scope; with neither, the work is not confined at all.
   const unscoped = workflow.scope === undefined && deliverables.some((entry) => entry.scope === undefined);
   const scope = unscoped ? undefined : [...new Set([...(workflow.scope ?? []), ...deliverables.flatMap((entry) => entry.scope ?? [])])];
   const acceptance = [
-    ...(workflow.acceptance ?? []),
-    ...deliverables.flatMap((entry) => (entry.acceptance ?? []).map((criterion) => `[${entry.id}] ${criterion}`)),
+    ...(workflow.acceptance ?? []).filter((criterion) => criterion.trim() !== ""),
+    ...deliverables.flatMap((entry) =>
+      (entry.acceptance ?? []).filter((criterion) => criterion.trim() !== "").map((criterion) => `[${entry.id}] ${criterion}`)),
   ];
-  // Reserve space for the full deliverables section so a large shared prompt never fails the 65,536-byte limit.
-  const entry = fitSharedAheadOfDeliverables(workflow.prompt, section);
+  // Reserve space for the full deliverables section so a large shared prompt never fails the 65,536-byte limit. The
+  // entry also names the whole ID assignment, because its stored prompt does not repeat the shared criteria.
+  const entryIdLine = unifiedEntryIdLine(acceptanceIds);
+  const entry = fitSharedAheadOfDeliverables(workflow.prompt, entryIdLine ? `${section}\n\n${entryIdLine}` : section);
   return {
     ...baseSpec(workflow),
     title: parent ? `${parent} [${ids}]` : `Deliverables ${ids}`,
     prompt: entry.prompt,
     // `section` already lists each deliverable's own criteria, so stage prompts repeat only the shared ones.
     stageBrief: {
-      request: workflow.prompt, deliverables: section, acceptance: workflow.acceptance ?? [],
-      hasDeliverableAcceptance: deliverables.some((item) => (item.acceptance?.length ?? 0) > 0), entryTruncated: entry.truncated,
+      request: workflow.prompt, deliverables: section, acceptance: workflow.acceptance ?? [], acceptanceIds: acceptanceIds.shared,
+      hasDeliverableAcceptance, deliverableIdsAbove: hasDeliverableAcceptance, entryTruncated: entry.truncated,
     },
     scope: scope && scope.length > 0 ? scope : undefined,
     acceptance: acceptance.length > 0 ? acceptance : undefined,
@@ -1196,10 +1384,12 @@ function unifiedSpec(workflow: WorkflowSpec): TemplateSpec {
 }
 
 function unified(workflow: WorkflowSpec): PlanSubtaskInput[] {
-  const spec = unifiedSpec(workflow);
+  // One ID assignment for the whole pipeline: author, reviewers and coherence all cite the same [A1..An].
+  const acceptanceIds = unifiedAcceptanceIds(workflow);
+  const spec = unifiedSpec(workflow, acceptanceIds);
   const nodes = TEMPLATES[workflow.kind](spec);
   return wantsCoherence(workflow)
-    ? [...nodes, coherenceNode(workflow, [nodes], terminalIds(nodes), "unified", spec.stageBrief?.entryTruncated === true)]
+    ? [...nodes, coherenceNode(workflow, [nodes], terminalIds(nodes), "unified", spec.stageBrief?.entryTruncated === true, acceptanceIds)]
     : nodes;
 }
 
@@ -1234,8 +1424,19 @@ export function expandWorkflow(workflow: WorkflowSpec, extraSubtasks?: PlanSubta
 
 /** What a follow-up review round needs to know about the repair it checks. */
 export interface DeltaReviewInput {
-  /** The write node whose worktree holds the repair; every follow-up reviewer inspects it through `cwd_from`. */
+  /** The write node that holds the repair; with "worktree" isolation every follow-up reviewer inspects it through `cwd_from`. */
   repair_id: string;
+  /**
+   * How the repair ran (default "worktree"). "worktree": reviewers open the repair's worktree through `cwd_from`. "shared":
+   * the repair edited the shared checkout, which leaves no worktree behind, so `cwd_from` is omitted and reviewers read the
+   * shared checkout plus the saved repair diff.
+   */
+  repair_isolation?: IsolationMode;
+  /**
+   * Earned confirmation round: one unified reviewer (`review_r<round>`) that only confirms the remaining open blockers are
+   * fixed and nothing regressed; `review_mode` is ignored. See `buildConfirmationReviewSubtask`.
+   */
+  confirmation?: boolean;
   /** Review nodes of the previous round: their verdicts carry the open `must_fix` ledger the repair has to close. */
   prior_review_ids: string[];
   /** The review round being scheduled, 2 or more (round 1 is the exhaustive first review). */
@@ -1252,9 +1453,13 @@ export interface DeltaReviewInput {
   id_prefix?: string;
 }
 
-function deltaIds(round: number, prefix: string | undefined): { spec: string; code: string; unified: string } {
+const REPAIR_ISOLATION_MODES = ["worktree", "shared"] as const satisfies readonly IsolationMode[];
+/** Local ID stem of the earned confirmation reviewer (`review_r<round>`). */
+const CONFIRMATION_NODE_STEM = "review";
+
+function deltaIds(round: number, prefix: string | undefined): { spec: string; code: string; unified: string; confirmation: string } {
   const local = (id: string): string => (prefix ? `${prefix}.${id}_r${round}` : `${id}_r${round}`);
-  return { spec: local("spec_review"), code: local("code_review"), unified: local(UNIFIED_REVIEW_NODE_ID) };
+  return { spec: local("spec_review"), code: local("code_review"), unified: local(UNIFIED_REVIEW_NODE_ID), confirmation: local(CONFIRMATION_NODE_STEM) };
 }
 
 function validateDeltaReview(input: DeltaReviewInput): void {
@@ -1276,13 +1481,69 @@ function validateDeltaReview(input: DeltaReviewInput): void {
   for (const field of ["repair_scope", "acceptance"] as const) {
     if (input[field] !== undefined && !isStringList(input[field])) throw invalidField(`delta review ${field} must be a list of strings.`, `delta_review.${field}`);
   }
+  if (input.repair_isolation !== undefined && !(REPAIR_ISOLATION_MODES as readonly string[]).includes(input.repair_isolation)) {
+    throw invalidField(`delta review repair_isolation must be one of ${REPAIR_ISOLATION_MODES.join(", ")}.`, "delta_review.repair_isolation",
+      { repair_isolation: input.repair_isolation });
+  }
+  if (input.confirmation !== undefined && typeof input.confirmation !== "boolean") {
+    throw invalidField("delta review confirmation must be true or false.", "delta_review.confirmation");
+  }
+}
+
+/**
+ * Where a follow-up reviewer reads the repair: through `cwd_from` for a worktree repair, from the shared checkout otherwise.
+ * `artifacts` says truthfully what <upstream_artifacts> carries: a shared repair may leave no captured diff behind, so its
+ * reviewers are told to inspect the shared checkout directly against the prior verdicts when no diff is attached.
+ */
+function repairLocation(input: DeltaReviewInput): {
+  cwdFrom: Pick<PlanSubtaskInput, "cwd_from">; artifacts: (verdictsLabel: string) => string;
+} {
+  if ((input.repair_isolation ?? "worktree") === "shared") {
+    return {
+      cwdFrom: {},
+      artifacts: (verdictsLabel) => `<upstream_artifacts> carries ${verdictsLabel} and the repair diff if one was captured; ` +
+        "your working directory is the shared checkout containing the repair. If no diff artifact is attached, inspect the " +
+        "shared checkout directly against the prior verdicts.",
+    };
+  }
+  return {
+    cwdFrom: { cwd_from: input.repair_id },
+    artifacts: (verdictsLabel) => `<upstream_artifacts> holds the repair diff and ${verdictsLabel}; your working directory is the repair's worktree.`,
+  };
+}
+
+/** The earned confirmation reviewer: one unified readonly node that only confirms the open blockers are closed. */
+function confirmationReviewNode(input: DeltaReviewInput, scopeList: readonly string[], titledRound: (base: string) => string): PlanSubtaskInput {
+  const { repair_id: repairId, round, prior_review_ids: prior } = input;
+  const location = repairLocation(input);
+  const prompt = [
+    `This is review round ${round}, the final earned confirmation round of a repair, not a fresh review.`,
+    location.artifacts(`the previous verdicts (${prior.join(", ")})`),
+    "Verify ONLY that each blocking must_fix finding still open in the previous verdicts is fixed, and that the repair " +
+      "introduced no regressions" + (scopeList.length > 0 ? ` inside ${scopeList.join(", ")}.` : "."),
+    "List the finding IDs you confirm fixed in closed[]: a prior open blocker closes only when listed there (an omitted one stays " +
+      "open and vetoes approve). Report in must_fix only blockers that are still open (provenance " +
+      "prior_open) or that the repair broke (provenance regression), with file, line and evidence.",
+    "Do not reopen findings that were already closed and do not widen the scope; put any non-blocking nits in advisories. " +
+      "Do not edit files.",
+    REPLY_IN_ENGLISH,
+  ].join(" ");
+  return {
+    id: deltaIds(round, input.id_prefix).confirmation, title: titledRound("Confirmation review"), task_type: "review",
+    mode: "readonly", output: "verdict", delta_review: true, depends_on: [repairId], inputs: [diffOf(repairId), ...prior.map(structuredOf)],
+    ...location.cwdFrom,
+    ...(scopeList.length > 0 ? { scope: [...scopeList] } : {}),
+    ...(input.acceptance && input.acceptance.length > 0 ? { acceptance: [...input.acceptance] } : {}),
+    prompt,
+  };
 }
 
 /**
  * Follow-up review nodes for round 2 and later. Each reads the repair's worktree and diff and carries the previous round's
  * verdicts, so the reviewer judges the repair diff against the open `must_fix` ledger instead of re-reading the whole change.
  * The node set mirrors the first round's `review_mode`: one unified node, or a spec_review and a code_review (the code review
- * after the spec review in "sequential", beside it in "parallel").
+ * after the spec review in "sequential", beside it in "parallel"). `confirmation: true` instead builds the single earned
+ * confirmation reviewer; `repair_isolation: "shared"` drops `cwd_from` and keeps the diff and verdict inputs.
  */
 export function buildDeltaReviewSubtasks(input: DeltaReviewInput): PlanSubtaskInput[] {
   validateDeltaReview(input);
@@ -1293,17 +1554,23 @@ export function buildDeltaReviewSubtasks(input: DeltaReviewInput): PlanSubtaskIn
   const scopeList = (input.repair_scope ?? []).map((entry) => entry.trim()).filter(Boolean);
   const label = input.title?.trim();
   const titledRound = (base: string): string => `${base} (round ${round})${label ? `: ${label}` : ""}`;
+  if (input.confirmation === true) return [confirmationReviewNode(input, scopeList, titledRound)];
+  const location = repairLocation(input);
   const shared = {
-    mode: "readonly" as const, cwd_from: repairId, output: "verdict" as const,
+    mode: "readonly" as const, ...location.cwdFrom, output: "verdict" as const, delta_review: true,
     ...(scopeList.length > 0 ? { scope: scopeList } : {}),
     ...(input.acceptance && input.acceptance.length > 0 ? { acceptance: [...input.acceptance] } : {}),
   };
   const deltaContext = [
     `This is review round ${round}: a delta re-review of a repair, not a fresh review.`,
-    `<upstream_artifacts> holds the repair diff and the previous round's verdicts (${prior.join(", ")}); your working directory is the repair's worktree.`,
+    location.artifacts(`the previous round's verdicts (${prior.join(", ")})`),
     scopeList.length > 0 ? `Look only at the repair diff inside ${scopeList.join(", ")} and what it affects.` : "Look only at the repair diff and what it affects.",
     "First confirm that each open must_fix finding from the previous verdicts is fixed; then check the repair for new defects it introduced.",
+    "List the finding IDs you confirm fixed in closed[]: every prior open blocker MUST be listed there to close (an omitted one stays",
+    "open and vetoes approve). Mark each must_fix item's provenance (prior_open, regression or new_in_delta);",
+    "put nits and findings outside the repair diff in advisories[] (provenance out_of_delta), not in must_fix, unless they are critical or high.",
     "Do not re-report findings that were already closed. Do not edit files.",
+    REPLY_IN_ENGLISH,
   ].join(" ");
   const verdictInputs = [diffOf(repairId), ...prior.map(structuredOf)];
   const node = (id: string, task_type: string, title: string, depends_on: string[], inputs: ArtifactInputEdge[], focus: string): PlanSubtaskInput => ({
@@ -1320,4 +1587,17 @@ export function buildDeltaReviewSubtasks(input: DeltaReviewInput): PlanSubtaskIn
     sequential ? [...verdictInputs, structuredOf(ids.spec)] : verdictInputs,
     "Delta-review the repair for code quality: correctness, edge cases, tests and style of the changed lines.");
   return [specNode, codeNode];
+}
+
+/** The earned confirmation reviewer of round `input.round` as one plan subtask (`<prefix.>review_r<round>`). */
+export function buildConfirmationReviewSubtask(input: Omit<DeltaReviewInput, "confirmation" | "review_mode">): PlanSubtaskInput {
+  return buildDeltaReviewSubtasks({ ...input, confirmation: true })[0];
+}
+
+/**
+ * The recommended round >= 2 pattern: ONE unified cross-vendor delta reviewer (`<prefix.>unified_review_r<round>`, `delta_review:
+ * true`, so it keeps the deep model at "medium" effort unless an explicit effort overrides it).
+ */
+export function buildUnifiedDeltaReviewSubtask(input: Omit<DeltaReviewInput, "review_mode" | "confirmation">): PlanSubtaskInput {
+  return buildDeltaReviewSubtasks({ ...input, review_mode: "unified" })[0];
 }

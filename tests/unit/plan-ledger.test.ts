@@ -3,17 +3,60 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { threadId } from "node:worker_threads";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigManager } from "../../src/config/resolver.js";
 import { buildPlanPreview, type PlanSubtaskInput } from "../../src/planner/preview.js";
-import { JobStore, openRegularFile } from "../../src/runtime/job-store.js";
+import { JobStore, currentHostId, openRegularFile } from "../../src/runtime/job-store.js";
 import {
-  MAX_PLAN_BYTES, PlanLedger, buildPersistedPlanRecord, computePlanProgress, evaluateNodePrerequisite,
-  validateSerializedPlanSize, type PersistedPlanNode, type PersistedPlanRecord, type PlanNodeState,
+  MAX_PLAN_BYTES, PlanLedger, buildPersistedPlanRecord, computePlanProgress, evaluateNodePrerequisite, reclaimGuardPath,
+  reclaimStalePlanLock, reviewedWriteProducers, syncDirectory, validateSerializedPlanSize, type PersistedPlanNode,
+  type PersistedPlanRecord, type PlanLockInstance, type PlanNodeState,
 } from "../../src/runtime/plan-ledger.js";
 import type { JobRecord } from "../../src/types.js";
+
+/**
+ * Pass-through `node:fs/promises` with fault injection and observation: opening `deniedDirectory` as a directory (the fsync
+ * path) fails with EACCES, as does opening the file `deniedFile`; `link` fails with `linkError` while it is set; `onLink` runs
+ * right after every successful `link`; `opens` records paths and flags while set.
+ */
+const fsFaults = vi.hoisted(() => ({
+  deniedDirectory: undefined as string | undefined,
+  deniedFile: undefined as string | undefined,
+  linkError: undefined as string | undefined,
+  onLink: undefined as ((existing: string, created: string) => Promise<void>) | undefined,
+  opens: undefined as Array<{ path: string; flags: unknown }> | undefined,
+}));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const fs = await import("node:fs");
+  const denied = (path: unknown) => Object.assign(new Error(`EACCES: permission denied, open '${String(path)}'`), { code: "EACCES" });
+  const open = (async (path: Parameters<typeof actual.open>[0], flags?: Parameters<typeof actual.open>[1], mode?: Parameters<typeof actual.open>[2]) => {
+    fsFaults.opens?.push({ path: String(path), flags });
+    const directoryOpen = typeof flags === "number" && fs.constants.O_DIRECTORY !== undefined && (flags & fs.constants.O_DIRECTORY) !== 0;
+    if (directoryOpen && fsFaults.deniedDirectory !== undefined && String(path) === fsFaults.deniedDirectory) throw denied(path);
+    if (!directoryOpen && fsFaults.deniedFile !== undefined && String(path) === fsFaults.deniedFile) throw denied(path);
+    return actual.open(path, flags, mode);
+  }) as typeof actual.open;
+  const link = (async (existing: Parameters<typeof actual.link>[0], created: Parameters<typeof actual.link>[1]) => {
+    if (fsFaults.linkError !== undefined) {
+      throw Object.assign(new Error(`${fsFaults.linkError}: operation not supported, link '${String(existing)}'`), { code: fsFaults.linkError });
+    }
+    await actual.link(existing, created);
+    await fsFaults.onLink?.(String(existing), String(created));
+  }) as typeof actual.link;
+  return { ...actual, open, link, default: { ...actual, open, link } };
+});
+
+afterEach(() => {
+  fsFaults.deniedDirectory = undefined;
+  fsFaults.deniedFile = undefined;
+  fsFaults.linkError = undefined;
+  fsFaults.onLink = undefined;
+  fsFaults.opens = undefined;
+});
 
 const NOW = Date.parse("2026-11-26T00:00:00Z");
 const DAY_MS = 86_400_000;
@@ -137,6 +180,17 @@ describe("PlanLedger", () => {
     await expect(ledger.listPlans()).resolves.toEqual([]);
     await expect(new PlanLedger(alias).savePlan(realPlan)).rejects.toThrow("real directory");
     expect(await readFile(outside, "utf8")).toBe(JSON.stringify(realPlan));
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    ["a symlink to a directory", async () => { await mkdir(join(root, "elsewhere")); await symlink(join(root, "elsewhere"), dir, "dir"); }, /real directory, not a symlink/],
+    ["a regular file", async () => { await writeFile(dir, "not a directory"); }, /real directory, not a file/],
+  ])("M29: fails closed when the plans directory is %s instead of reading it as empty", async (_label, arrange, message) => {
+    await arrange();
+    await expect(ledger.loadPlan("some-plan")).rejects.toThrow(message);
+    await expect(ledger.listPlans()).rejects.toThrow(message);
+    await expect(ledger.updatePlan("some-plan", () => undefined)).rejects.toThrow(message);
+    await expect(ledger.savePlan(plan())).rejects.toThrow();
   });
 
   it("serializes updates across instances while preserving concurrent integration and node state", async () => {
@@ -404,14 +458,347 @@ describe("PlanLedger", () => {
 
     it.each([
       ["a dead owner PID", async () => JSON.stringify({ pid: await deadProcessId(), token: "crashed" }), 0],
+      ["a dead owner PID recorded on this host", async () => JSON.stringify({ pid: await deadProcessId(), token: "crashed", host_id: currentHostId() }), 0],
       ["no readable owner and an old mtime", async () => "", 60 * 60_000],
-      ["a live PID older than any ledger write could take", async () => JSON.stringify({ pid: process.pid, token: "reused" }), 60 * 60_000],
+      ["an earlier process that had this PID", async () => JSON.stringify({
+        pid: process.pid, token: "previous-incarnation", thread_id: threadId, process_origin: performance.timeOrigin - 60_000,
+      }), 0],
     ])("reclaims a stale lock with %s", async (_label, owner, ageMs) => {
       const record = await savedPlanWithForeignLock(await owner(), ageMs);
       await expect(ledger.updateNode(record.plan_id, "work", { status: "completed" }))
         .resolves.toMatchObject({ nodes: { work: { state: { status: "completed" } } } });
-      // The stale lock, its tombstone and our own lock are all gone.
+      // The stale lock, the reclaim guard and our own lock are all gone.
       expect(await readdir(join(dir, ".locks"))).toEqual([]);
+    });
+
+    it.each([
+      ["a live foreign PID, however old the lock", async () => JSON.stringify({ pid: await liveProcessId(), token: "paused" }), 60 * 60_000],
+      ["this live process without an incarnation record", async () => JSON.stringify({ pid: process.pid, token: "same-process" }), 60 * 60_000],
+      ["a dead PID recorded on another host", async () => JSON.stringify({ pid: await deadProcessId(), token: "remote", host_id: "another-host" }), 60 * 60_000],
+      ["a fresh lock without a readable owner", async () => "", 0],
+    ])("never reclaims a lock held by %s", async (_label, owner, ageMs) => {
+      const content = await owner();
+      const record = await savedPlanWithForeignLock(content, ageMs);
+      const impatient = new PlanLedger(dir, { lockWaitMs: 60 });
+      await expect(impatient.updateNode(record.plan_id, "work", { status: "completed" })).rejects.toThrow("Timed out waiting");
+      expect(await readFile(lockPath(record.plan_id), "utf8")).toBe(content);
+      expect((await readdir(join(dir, ".locks"))).sort()).toEqual([`${record.plan_id}.lock`]);
+    });
+
+    it("never follows a symlinked lock to read a dead owner, and never touches the link target", async () => {
+      const record = plan();
+      await ledger.savePlan(record);
+      const target = join(root, "decoy-owner.json");
+      const decoy = JSON.stringify({ pid: await deadProcessId(), token: "decoy" });
+      await writeFile(target, decoy);
+      await symlink(target, lockPath(record.plan_id));
+      const impatient = new PlanLedger(dir, { lockWaitMs: 60 });
+      await expect(impatient.updateNode(record.plan_id, "work", { status: "completed" })).rejects.toThrow("Timed out waiting");
+      expect((await lstat(lockPath(record.plan_id))).isSymbolicLink()).toBe(true);
+      expect(await readFile(target, "utf8")).toBe(decoy);
+    });
+
+    it("never parses an oversized lock file as an owner record", async () => {
+      const content = JSON.stringify({ pid: await deadProcessId(), token: "padded", padding: "x".repeat(8_192) });
+      const record = await savedPlanWithForeignLock(content);
+      const impatient = new PlanLedger(dir, { lockWaitMs: 60 });
+      await expect(impatient.updateNode(record.plan_id, "work", { status: "completed" })).rejects.toThrow("Timed out waiting");
+      expect(await readFile(lockPath(record.plan_id), "utf8")).toBe(content);
+    });
+
+    it("lets exactly one of many concurrent contenders reclaim a stale lock and never removes the winner's live lock", async () => {
+      const record = await savedPlanWithForeignLock(JSON.stringify({ pid: await deadProcessId(), token: "crashed" }));
+      // Separate module instances have separate in-process queues, like separate processes: only the lock file orders them.
+      const contenders = await Promise.all(Array.from({ length: 6 }, async () => {
+        vi.resetModules();
+        const module = await import("../../src/runtime/plan-ledger.js");
+        return new module.PlanLedger(dir, { lockWaitMs: 10_000 });
+      }));
+      const results = await Promise.all(contenders.map((contender, index) =>
+        contender.updateNode(record.plan_id, "work", { attempts: index + 1 })));
+      expect(results.every((saved) => saved !== undefined)).toBe(true);
+      expect(await readdir(join(dir, ".locks"))).toEqual([]);
+    });
+
+    describe("M28: stale reclaim guards are ownership-safe", () => {
+      async function staleLockInstance(record: PersistedPlanRecord, token: string): Promise<PlanLockInstance> {
+        const info = await lstat(lockPath(record.plan_id));
+        return { dev: info.dev, ino: info.ino, mtimeMs: info.mtimeMs, token };
+      }
+
+      it("passes over a crashed reclaimer's guard and a legacy guard, with exactly one contender inside at a time", async () => {
+        const deadOwner = await deadProcessId();
+        const record = await savedPlanWithForeignLock(JSON.stringify({ pid: deadOwner, token: "crashed", host_id: currentHostId() }));
+        const path = lockPath(record.plan_id);
+        const instance = await staleLockInstance(record, "crashed");
+        const crashedGuard = reclaimGuardPath(path, instance, 0);
+        await writeFile(crashedGuard, JSON.stringify({ pid: deadOwner, token: "crashed-reclaimer", host_id: currentHostId() }), { mode: 0o600 });
+        // A guard left by an older version under the fixed name is never consulted (nor deleted).
+        await writeFile(`${path}.reclaim`, JSON.stringify({ pid: deadOwner, token: "legacy-reclaimer" }), { mode: 0o600 });
+        const contenders = await Promise.all(Array.from({ length: 8 }, async () => {
+          vi.resetModules();
+          return import("../../src/runtime/plan-ledger.js");
+        }));
+        let inside = 0;
+        let maxInside = 0;
+        let entered = 0;
+        await Promise.all(contenders.map((module, index) => module.withLedgerFileLock(path, 10_000, "contended lock", async () => {
+          inside++;
+          entered++;
+          maxInside = Math.max(maxInside, inside);
+          // Elapsed time is the point: holding the critical section briefly gives the other contenders a window to collide.
+          await sleep(5 + index);
+          inside--;
+        })));
+        expect(entered).toBe(8);
+        expect(maxInside).toBe(1);
+        expect(await readdir(join(dir, ".locks"))).toEqual([`${record.plan_id}.lock.reclaim`]);
+      });
+
+      it("never deletes a guard whose reclaimer is alive, and never reclaims under it", async () => {
+        const record = await savedPlanWithForeignLock(JSON.stringify({ pid: await deadProcessId(), token: "crashed", host_id: currentHostId() }));
+        const path = lockPath(record.plan_id);
+        const guard = reclaimGuardPath(path, await staleLockInstance(record, "crashed"), 0);
+        const guardOwner = JSON.stringify({ pid: await liveProcessId(), token: "live-reclaimer", host_id: currentHostId() });
+        await writeFile(guard, guardOwner, { mode: 0o600 });
+        const impatient = new PlanLedger(dir, { lockWaitMs: 60 });
+        await expect(impatient.updateNode(record.plan_id, "work", { status: "completed" })).rejects.toThrow("Timed out waiting");
+        expect(await readFile(guard, "utf8")).toBe(guardOwner);
+        expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({ token: "crashed" });
+      });
+
+      it("keys guards by the exact lock instance, so a guard of an earlier lock never blocks a later one", async () => {
+        const record = await savedPlanWithForeignLock(JSON.stringify({ pid: await deadProcessId(), token: "crashed", host_id: currentHostId() }));
+        const path = lockPath(record.plan_id);
+        const instance = await staleLockInstance(record, "crashed");
+        expect(reclaimGuardPath(path, { ...instance, token: "other" }, 0)).not.toBe(reclaimGuardPath(path, instance, 0));
+        expect(reclaimGuardPath(path, { ...instance, ino: instance.ino + 1 }, 0)).not.toBe(reclaimGuardPath(path, instance, 0));
+        expect(reclaimGuardPath(path, instance, 1)).not.toBe(reclaimGuardPath(path, instance, 0));
+        // A live guard of another (long gone) instance with the same lock name changes nothing for this one.
+        await writeFile(reclaimGuardPath(path, { ...instance, token: "earlier" }, 0),
+          JSON.stringify({ pid: await liveProcessId(), token: "earlier-reclaimer", host_id: currentHostId() }), { mode: 0o600 });
+        await expect(ledger.updateNode(record.plan_id, "work", { status: "completed" }))
+          .resolves.toMatchObject({ nodes: { work: { state: { status: "completed" } } } });
+        expect(await readdir(join(dir, ".locks"))).toHaveLength(1);
+      });
+
+      it("publishes a guard atomically with its full owner record, never as an empty file created in place", async () => {
+        const record = await savedPlanWithForeignLock(JSON.stringify({ pid: await deadProcessId(), token: "crashed", host_id: currentHostId() }));
+        const path = lockPath(record.plan_id);
+        const guard = reclaimGuardPath(path, await staleLockInstance(record, "crashed"), 0);
+        const published: string[] = [];
+        fsFaults.opens = [];
+        // The very first moment the guard name exists, it already holds the complete record (read without the writer's help).
+        fsFaults.onLink = async (_existing, created) => { if (created === guard) published.push(await readFile(guard, "utf8")); };
+        await expect(ledger.updateNode(record.plan_id, "work", { status: "completed" }))
+          .resolves.toMatchObject({ nodes: { work: { state: { status: "completed" } } } });
+        expect(published).toHaveLength(1);
+        expect(JSON.parse(published[0])).toMatchObject({ pid: process.pid, token: expect.any(String), host_id: currentHostId() });
+        // The guard name is only ever opened to read it back (re-verification), never created in place.
+        const creates = (flags: unknown) => typeof flags === "string" ? /[wax]/.test(flags) : typeof flags === "number" && (flags & constants.O_CREAT) !== 0;
+        expect(fsFaults.opens.filter(({ path: opened, flags }) => opened === guard && creates(flags))).toEqual([]);
+        expect(fsFaults.opens.some(({ path: opened, flags }) => opened.startsWith(`${guard}.tmp.`) && creates(flags))).toBe(true);
+        expect(await readdir(join(dir, ".locks"))).toEqual([]);
+      });
+
+      async function staleSetup() {
+        const record = await savedPlanWithForeignLock(JSON.stringify({ pid: await deadProcessId(), token: "crashed", host_id: currentHostId() }));
+        const path = lockPath(record.plan_id);
+        const instance = await staleLockInstance(record, "crashed");
+        return { path, instance, guard: reclaimGuardPath(path, instance, 0) };
+      }
+
+      it("unlinks the stale lock when neither its guard nor the lock changed (control)", async () => {
+        const { path, instance } = await staleSetup();
+        await expect(reclaimStalePlanLock(path, instance, { beforeUnlink: async () => undefined })).resolves.toBe(true);
+        expect(await readdir(join(dir, ".locks"))).toEqual([]);
+      });
+
+      it("never unlinks a newer lock that replaced the stale one after it was judged stale", async () => {
+        const { path, instance } = await staleSetup();
+        const newer = JSON.stringify({ pid: await liveProcessId(), token: "newer-holder", host_id: currentHostId() });
+        const reclaimed = await reclaimStalePlanLock(path, instance, {
+          beforeUnlink: async () => {
+            await rm(path);
+            await writeFile(path, newer, { mode: 0o600 });
+          },
+        });
+        expect(reclaimed).toBe(false);
+        expect(await readFile(path, "utf8")).toBe(newer);
+        expect(await readdir(join(dir, ".locks"))).toEqual([basename(path)]);
+      });
+
+      it("backs off without unlinking when its guard was replaced by another contender's guard", async () => {
+        const { path, instance, guard } = await staleSetup();
+        const takeover = JSON.stringify({ pid: await liveProcessId(), token: "contender", host_id: currentHostId() });
+        const reclaimed = await reclaimStalePlanLock(path, instance, {
+          beforeUnlink: async () => {
+            await rm(guard);
+            await writeFile(guard, takeover, { mode: 0o600 });
+          },
+        });
+        expect(reclaimed).toBe(false);
+        expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({ token: "crashed" });
+        // The contender's guard is not ours to remove.
+        expect(await readFile(guard, "utf8")).toBe(takeover);
+      });
+
+      it.each(["ENOTSUP", "EOPNOTSUPP", "EXDEV", "EPERM", "ENOSYS"])(
+        "fails the takeover closed when link() fails with %s, never publishing a guard (empty or not) in place",
+        async (code) => {
+          const record = await savedPlanWithForeignLock(JSON.stringify({ pid: await deadProcessId(), token: "crashed", host_id: currentHostId() }));
+          const path = lockPath(record.plan_id);
+          const guard = reclaimGuardPath(path, await staleLockInstance(record, "crashed"), 0);
+          fsFaults.linkError = code;
+          fsFaults.opens = [];
+          await expect(reclaimStalePlanLock(path, await staleLockInstance(record, "crashed")))
+            .rejects.toMatchObject({ code: "RECLAIM_UNSUPPORTED", message: expect.stringContaining(code) });
+          // Neither a guard nor its private temporary file is left, and the guard name was never created in place.
+          expect(await readdir(join(dir, ".locks"))).toEqual([basename(path)]);
+          const creates = (flags: unknown) => typeof flags === "string" ? /[wax]/.test(flags) : typeof flags === "number" && (flags & constants.O_CREAT) !== 0;
+          expect(fsFaults.opens.filter(({ path: opened, flags }) => opened === guard && creates(flags))).toEqual([]);
+          // The stale lock stays; a plan write behind it fails with the explicit error instead of taking it over.
+          expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({ token: "crashed" });
+          await expect(ledger.updateNode(record.plan_id, "work", { status: "completed" })).rejects.toMatchObject({ code: "RECLAIM_UNSUPPORTED" });
+          expect(await readdir(join(dir, ".locks"))).toEqual([basename(path)]);
+          // Where hard links work again, the same stale lock is reclaimed normally.
+          fsFaults.linkError = undefined;
+          await expect(ledger.updateNode(record.plan_id, "work", { status: "completed" }))
+            .resolves.toMatchObject({ nodes: { work: { state: { status: "completed" } } } });
+          expect(await readdir(join(dir, ".locks"))).toEqual([]);
+        },
+      );
+    });
+
+    describe("M9: releaseReviewRound never mistakes an unreadable plan for an absent one", () => {
+      async function heldRound() {
+        const record = plan();
+        await ledger.savePlan(record);
+        await expect(ledger.reserveReviewRound(record.plan_id, "work", "v1", 3, { jobId: "job-a" }))
+          .resolves.toMatchObject({ round: 1 });
+        return record;
+      }
+      const holdersOf = async (planId: string) => (await ledger.loadPlan(planId))?.review_rounds?.work?.holders?.v1;
+
+      it("rejects with EACCES when the existing plan file cannot be opened, leaving the hold intact", async () => {
+        const record = await heldRound();
+        expect(await holdersOf(record.plan_id)).toEqual(["job-a"]);
+        fsFaults.deniedFile = join(dir, `${record.plan_id}.json`);
+        await expect(ledger.releaseReviewRound(record.plan_id, "work", "v1", "job-a", 3)).rejects.toMatchObject({ code: "EACCES" });
+        fsFaults.deniedFile = undefined;
+        // Nothing was written: the hold is still there, so a caller keeps its pending-release marker and retries.
+        expect(await holdersOf(record.plan_id)).toEqual(["job-a"]);
+        expect(await readdir(join(dir, ".locks"))).toEqual([]);
+        await expect(ledger.releaseReviewRound(record.plan_id, "work", "v1", "job-a", 3)).resolves.toBeUndefined();
+        expect(await holdersOf(record.plan_id)).toBeUndefined();
+        expect((await ledger.loadPlan(record.plan_id))?.review_rounds?.work?.versions).toEqual([]);
+      });
+
+      it("rejects a plan file that is corrupt instead of treating it as absent", async () => {
+        const record = await heldRound();
+        const path = join(dir, `${record.plan_id}.json`);
+        await writeFile(path, "{ not json", { mode: 0o600 });
+        await expect(ledger.releaseReviewRound(record.plan_id, "work", "v1", "job-a", 3)).rejects.toThrow("is not valid JSON");
+        expect(await readFile(path, "utf8")).toBe("{ not json");
+      });
+
+      it("is a no-op only for a plan that provably does not exist (ENOENT)", async () => {
+        const record = await heldRound();
+        await expect(ledger.releaseReviewRound("plan_missing_for_m9", "work", "v1", "job-a", 3)).resolves.toBeUndefined();
+        expect(await readdir(dir)).not.toContain("plan_missing_for_m9.json");
+        await rm(join(dir, `${record.plan_id}.json`));
+        await expect(ledger.releaseReviewRound(record.plan_id, "work", "v1", "job-a", 3)).resolves.toBeUndefined();
+        expect(await readdir(dir)).not.toContain(`${record.plan_id}.json`);
+      });
+    });
+
+    describe("F15: crash recovery gives back the review round an interrupted job held", () => {
+      const interrupted = (planId: string, jobId: string) =>
+        ({ job_id: jobId, status: "failed" as const, plan_id: planId, subtask_id: "work", finished_at: new Date(NOW).toISOString() });
+
+      it("releases the crashed job's reservation, so the next version is not refused with round_cap", async () => {
+        const record = plan();
+        await ledger.savePlan(record);
+        await expect(ledger.reserveReviewRound(record.plan_id, "work", "v1", 1, { jobId: "job-1" }))
+          .resolves.toMatchObject({ round: 1, exhausted: false, added: true, held: true });
+        await ledger.updateNode(record.plan_id, "work", { latest_job_id: "job-1", job_ids: ["job-1"], status: "running" });
+        // Negative control: while the crashed job still holds round 1, a new version is out of rounds.
+        await expect(ledger.reserveReviewRound(record.plan_id, "work", "v2", 1, { jobId: "job-2" }))
+          .resolves.toMatchObject({ exhausted: true, reason: "round_cap" });
+
+        await expect(ledger.reconcileInterruptedJob(interrupted(record.plan_id, "job-1"))).resolves.toBe(true);
+        const recovered = await ledger.loadPlan(record.plan_id);
+        expect(recovered?.nodes.work.state.status).toBe("failed");
+        expect(recovered?.review_rounds?.work).toEqual({ versions: [] });
+        await expect(ledger.reserveReviewRound(record.plan_id, "work", "v2", 1, { jobId: "job-2" }))
+          .resolves.toMatchObject({ round: 1, exhausted: false, added: true });
+        // Idempotent: a repeated reconciliation changes nothing, the new hold included.
+        await expect(ledger.reconcileInterruptedJob(interrupted(record.plan_id, "job-1"))).resolves.toBe(false);
+        expect((await ledger.loadPlan(record.plan_id))?.review_rounds?.work).toEqual({ versions: ["v2"], holders: { v2: ["job-2"] } });
+      });
+
+      it("R2-F9: releases a crashed job's hold even after a newer attempt replaced it as the node's latest job", async () => {
+        const record = plan();
+        await ledger.savePlan(record);
+        await ledger.reserveReviewRound(record.plan_id, "work", "v1", 1, { jobId: "job-1" });
+        await ledger.updateNode(record.plan_id, "work", { latest_job_id: "job-1", job_ids: ["job-1"], status: "running" });
+        await ledger.updateNode(record.plan_id, "work", { latest_job_id: "job-2", job_ids: ["job-2"], status: "running" });
+        // Negative control: while the crashed job-1 still holds round 1, a new version is out of rounds.
+        await expect(ledger.reserveReviewRound(record.plan_id, "work", "v2", 1, { jobId: "job-3" }))
+          .resolves.toMatchObject({ exhausted: true, reason: "round_cap" });
+
+        await expect(ledger.reconcileInterruptedJob(interrupted(record.plan_id, "job-1"))).resolves.toBe(true);
+        const recovered = await ledger.loadPlan(record.plan_id);
+        expect(recovered?.review_rounds?.work).toEqual({ versions: [] });
+        // The node belongs to the newer attempt and is left alone.
+        expect(recovered?.nodes.work.state).toMatchObject({ latest_job_id: "job-2", status: "running" });
+        await expect(ledger.reserveReviewRound(record.plan_id, "work", "v2", 1, { jobId: "job-3" }))
+          .resolves.toMatchObject({ round: 1, exhausted: false, added: true });
+        // Idempotent: nothing more to give back.
+        await expect(ledger.reconcileInterruptedJob(interrupted(record.plan_id, "job-1"))).resolves.toBe(false);
+      });
+
+      it("keeps a version another job still holds, and never releases holds of a node it does not fail", async () => {
+        const record = plan();
+        await ledger.savePlan(record);
+        await ledger.reserveReviewRound(record.plan_id, "work", "v1", 3, { jobId: "job-1" });
+        await ledger.reserveReviewRound(record.plan_id, "work", "v1", 3, { jobId: "job-peer" });
+        await ledger.updateNode(record.plan_id, "work", { latest_job_id: "job-1", job_ids: ["job-1"], status: "running" });
+        await expect(ledger.reconcileInterruptedJob(interrupted(record.plan_id, "job-1"))).resolves.toBe(true);
+        expect((await ledger.loadPlan(record.plan_id))?.review_rounds?.work).toEqual({ versions: ["v1"], holders: { v1: ["job-peer"] } });
+
+        // A completed node (its verdict landed) keeps every hold of its job.
+        const done = plan();
+        await ledger.savePlan(done);
+        await ledger.reserveReviewRound(done.plan_id, "work", "v1", 3, { jobId: "job-done" });
+        await ledger.updateNode(done.plan_id, "work", { latest_job_id: "job-done", job_ids: ["job-done"], status: "completed" });
+        await expect(ledger.reconcileInterruptedJob(interrupted(done.plan_id, "job-done"))).resolves.toBe(false);
+        expect((await ledger.loadPlan(done.plan_id))?.review_rounds?.work).toEqual({ versions: ["v1"], holders: { v1: ["job-done"] } });
+      });
+    });
+
+    describe.skipIf(process.platform === "win32")("M29: a refused directory fsync fails the plan write on POSIX", () => {
+      it("rejects savePlan and updateNode when opening the plans directory fails with EACCES, and releases the lock", async () => {
+        const record = plan();
+        await ledger.savePlan(record);
+        fsFaults.deniedDirectory = dir;
+        await expect(ledger.savePlan(record)).rejects.toMatchObject({ code: "EACCES" });
+        await expect(ledger.updateNode(record.plan_id, "work", { status: "completed" })).rejects.toMatchObject({ code: "EACCES" });
+        expect(await readdir(join(dir, ".locks"))).toEqual([]);
+        fsFaults.deniedDirectory = undefined;
+        await expect(ledger.updateNode(record.plan_id, "work", { status: "completed" }))
+          .resolves.toMatchObject({ nodes: { work: { state: { status: "completed" } } } });
+      });
+
+      it("syncDirectory propagates EACCES on POSIX and tolerates it only as a Windows directory limitation", async () => {
+        await mkdir(dir, { recursive: true });
+        fsFaults.deniedDirectory = dir;
+        await expect(syncDirectory(dir, "linux")).rejects.toMatchObject({ code: "EACCES" });
+        await expect(syncDirectory(dir, "darwin")).rejects.toMatchObject({ code: "EACCES" });
+        await expect(syncDirectory(dir, "win32")).resolves.toBeUndefined();
+        fsFaults.deniedDirectory = undefined;
+        await expect(syncDirectory(dir, "linux")).resolves.toBeUndefined();
+      });
     });
 
     it("lists and prunes plans while ignoring the lock directory and leftover lock files", async () => {
@@ -627,6 +1014,194 @@ describe("computePlanProgress", () => {
       const progress = computePlanProgress(record);
       expect(progress.stale_reviews).toEqual(["review"]);
       expect(progress.next_actions).toEqual([]);
+    });
+  });
+
+  describe("M33: lineage exhaustion reaches reviews behind readonly intermediaries", () => {
+    function intermediaryPlan() {
+      const record = plan([
+        { id: "author", title: "Author", task_type: "implementation", mode: "write", isolation: "worktree" },
+        { id: "digest", title: "Summarize the change", task_type: "implementation", mode: "readonly", depends_on: ["author"] },
+        { id: "review", title: "Review", task_type: "review", depends_on: ["digest"], output: "verdict", prompt: "Review it." },
+      ]);
+      record.nodes.author.state = {
+        latest_job_id: "job-author-2", status: "completed", verification_status: "passed", has_changes: true, captured_commit: "c".repeat(40),
+      };
+      record.nodes.digest.state = { latest_job_id: "job-digest-2", status: "completed" };
+      return record;
+    }
+    const exhaustedAuthor = { lineageExhaustion: { tracked: ["author"], exhausted: ["author"] } };
+
+    it("walks transitively to the write producer", () => {
+      const record = intermediaryPlan();
+      expect(reviewedWriteProducers(record.nodes, "review")).toEqual(["author"]);
+      expect(reviewedWriteProducers(record.nodes, "author")).toEqual([]);
+    });
+
+    it("never marks the review ready nor suggests integrating the exhausted author", () => {
+      const record = intermediaryPlan();
+      // Control: without lineage exhaustion the review is ready.
+      expect(computePlanProgress(record).ready).toEqual(["review"]);
+      const progress = computePlanProgress(record, undefined, exhaustedAuthor);
+      expect(progress.review_exhausted).toEqual(["author"]);
+      expect(progress.ready).toEqual([]);
+      expect(progress.blocked.review).toEqual([expect.stringContaining('REVIEW_EXHAUSTED: artifact "author"')]);
+      expect(progress.next_actions).toEqual([]);
+      // A lineage that tracks the author without exhausting it leaves the review ready.
+      expect(computePlanProgress(record, undefined, { lineageExhaustion: { tracked: ["author"], exhausted: [] } }).ready).toEqual(["review"]);
+    });
+
+    it("never proposes re-running a stale review of the exhausted author", () => {
+      const record = intermediaryPlan();
+      record.nodes.review.state = {
+        latest_job_id: "job-review-1", status: "completed", contract: "valid", verdict_decision: "approve",
+        reviewed_upstream: { digest: { job_id: "job-digest-1" } },
+      };
+      expect(computePlanProgress(record).next_actions.map(({ tool, args }) => [tool, args.subtask_id])).toContainEqual(["orch_run", "review"]);
+      const progress = computePlanProgress(record, undefined, exhaustedAuthor);
+      expect(progress.stale_reviews).toEqual(["review"]);
+      expect(progress.next_actions).toEqual([]);
+    });
+
+    it.each([
+      ["a new attempt", { latest_job_id: "job-author-2" }, "earlier attempt of author"],
+      ["a new captured commit of the same job", { latest_job_id: "job-author-1", captured_commit: "d".repeat(40) }, "earlier artifact of author"],
+    ])("sees %s of a transitive producer recorded in reviewed_upstream behind an unchanged intermediary", (_label, authorPatch, reason) => {
+      const record = intermediaryPlan();
+      record.nodes.review.state = {
+        latest_job_id: "job-review-1", status: "completed", contract: "valid", verdict_decision: "approve",
+        reviewed_upstream: {
+          digest: { job_id: "job-digest-2" }, author: { job_id: "job-author-1", result_commit: "c".repeat(40) },
+        },
+      };
+      // Control: the review saw exactly the current author and intermediary.
+      record.nodes.author.state = { ...record.nodes.author.state, latest_job_id: "job-author-1" };
+      expect(computePlanProgress(record).stale_reviews).toEqual([]);
+      record.nodes.author.state = { ...record.nodes.author.state, ...authorPatch };
+      const progress = computePlanProgress(record);
+      expect(progress.stale_reviews).toEqual(["review"]);
+      expect(progress.next_actions).toEqual([{
+        tool: "orch_run", args: { plan_id: record.plan_id, subtask_id: "review", async: true, prompt: "Review it." },
+        reason: expect.stringContaining("run it again"),
+      }]);
+      // The stale reason names the transitive producer, not the unchanged intermediary.
+      const gated = plan([
+        { id: "author", title: "Author", task_type: "implementation", mode: "write", isolation: "worktree" },
+        { id: "digest", title: "Summarize the change", task_type: "implementation", mode: "readonly", depends_on: ["author"] },
+        { id: "review", title: "Review", task_type: "review", depends_on: ["digest"], output: "verdict", prompt: "Review it." },
+        { id: "next", title: "Next", task_type: "implementation", depends_on: ["review"] },
+      ]);
+      for (const id of ["author", "digest", "review"]) gated.nodes[id].state = record.nodes[id].state;
+      expect(computePlanProgress(gated).blocked.next).toEqual([expect.stringContaining(reason)]);
+      // Exhaustion of that producer still turns the rerun into an escalation.
+      expect(computePlanProgress(record, undefined, exhaustedAuthor).next_actions).toEqual([]);
+    });
+
+    it("walks a 65-hop readonly intermediary chain to block the review when the upstream author is exhausted", () => {
+      const items: Parameters<typeof plan>[0] = [
+        { id: "author", title: "Author", task_type: "implementation", mode: "write", isolation: "worktree" },
+      ];
+      let prev = "author";
+      for (let i = 1; i <= 65; i++) {
+        const id = `r${i}`;
+        items.push({ id, title: `Step ${i}`, task_type: "implementation", mode: "readonly", depends_on: [prev] });
+        prev = id;
+      }
+      items.push({ id: "review", title: "Review", task_type: "review", depends_on: [prev], output: "verdict", prompt: "Review it." });
+      const record = plan(items);
+      record.nodes.author.state = {
+        latest_job_id: "job-author-1", status: "completed", verification_status: "passed", has_changes: true, captured_commit: "c".repeat(40),
+      };
+      for (let i = 1; i <= 65; i++) {
+        record.nodes[`r${i}`].state = { latest_job_id: `job-r${i}`, status: "completed" };
+      }
+      expect(reviewedWriteProducers(record.nodes, "review")).toEqual(["author"]);
+      const progress = computePlanProgress(record, undefined, exhaustedAuthor);
+      expect(progress.ready).toEqual([]);
+      expect(progress.next_actions).toEqual([]);
+      expect(progress.review_exhausted).toContain("author");
+    });
+
+    it("detects plan-cap exhaustion behind a 65-hop readonly intermediary chain even without LineageLedger exhaustion data", () => {
+      const items: Parameters<typeof plan>[0] = [
+        { id: "author", title: "Author", task_type: "implementation", mode: "write", isolation: "worktree" },
+      ];
+      let prev = "author";
+      for (let i = 1; i <= 65; i++) {
+        const id = `r${i}`;
+        items.push({ id, title: `Step ${i}`, task_type: "implementation", mode: "readonly", depends_on: [prev] });
+        prev = id;
+      }
+      items.push({ id: "review", title: "Review", task_type: "review", depends_on: [prev], output: "verdict", prompt: "Review it." });
+      const record = plan(items);
+      record.nodes.author.state = {
+        latest_job_id: "job-author-3", status: "completed", verification_status: "passed", has_changes: true, captured_commit: "c".repeat(40),
+      };
+      for (let i = 1; i <= 65; i++) {
+        record.nodes[`r${i}`].state = { latest_job_id: `job-r${i}`, status: "completed" };
+      }
+      record.nodes.review.state = {
+        latest_job_id: "job-review-3", status: "completed", contract: "valid", verdict_decision: "request_changes",
+        reviewed_upstream: { author: { job_id: "job-author-3", result_commit: "c".repeat(40) } },
+      };
+      record.review_rounds = { author: { versions: ["job-author-1|a|", "job-author-2|b|", `job-author-3|${"c".repeat(40)}|`] } };
+      // Author reruns -> review goes stale at the 3-round plan cap (no LineageLedger options passed).
+      record.nodes.author.state = {
+        latest_job_id: "job-author-4", status: "completed", verification_status: "passed", has_changes: true, captured_commit: "d".repeat(40),
+      };
+      const progress = computePlanProgress(record);
+      expect(progress.stale_reviews).toEqual(["review"]);
+      expect(progress.review_exhausted).toEqual(["author"]);
+      expect(progress.ready).toEqual([]);
+      expect(progress.next_actions).toEqual([]);
+    });
+  });
+
+  describe("M33: the coherence review is blocked only by its own lineage's exhaustion", () => {
+    function coherencePlan() {
+      const record = plan([
+        { id: "api", title: "Build the API", task_type: "implementation", mode: "write", isolation: "worktree" },
+        { id: "ui", title: "Build the UI", task_type: "implementation", mode: "write", isolation: "worktree" },
+        { id: "api-review", title: "Review the API", task_type: "review", depends_on: ["api"], output: "verdict", prompt: "Review the API." },
+        { id: "coherence", title: "Cross-deliverable coherence review", task_type: "second_opinion", mode: "readonly",
+          depends_on: ["api", "ui"], output: "verdict", prompt: "Check coherence." },
+      ]);
+      for (const id of ["api", "ui"]) {
+        record.nodes[id].state = {
+          latest_job_id: `job-${id}`, status: "completed", verification_status: "passed", has_changes: true, captured_commit: "c".repeat(40),
+        };
+      }
+      return record;
+    }
+
+    it("stays ready when one deliverable's lineage is exhausted, while that deliverable's own review is blocked", () => {
+      const record = coherencePlan();
+      const progress = computePlanProgress(record, undefined, { lineageExhaustion: { tracked: ["api"], exhausted: ["api"] } });
+      expect(progress.review_exhausted).toEqual(["api"]);
+      expect(progress.ready).toEqual(["coherence"]);
+      expect(progress.blocked["api-review"]).toEqual([expect.stringContaining('REVIEW_EXHAUSTED: artifact "api"')]);
+      expect(progress.blocked).not.toHaveProperty("coherence");
+      expect(progress.next_actions.map(({ args }) => args.subtask_id)).toEqual(["coherence"]);
+    });
+
+    it("is blocked once its own coherence lineage is exhausted", () => {
+      const record = coherencePlan();
+      const progress = computePlanProgress(record, undefined, { lineageExhaustion: { tracked: ["coherence"], exhausted: ["coherence"] } });
+      expect(progress.ready).toEqual(["api-review"]);
+      expect(progress.blocked.coherence).toEqual([expect.stringContaining('REVIEW_EXHAUSTED: artifact "coherence"')]);
+    });
+
+    it("re-runs a stale coherence review after a deliverable changed even while another deliverable is exhausted", () => {
+      const record = coherencePlan();
+      record.nodes.coherence.state = {
+        latest_job_id: "job-coherence-1", status: "completed", contract: "valid", verdict_decision: "approve",
+        reviewed_upstream: { api: { job_id: "job-api" }, ui: { job_id: "job-ui-0" } },
+      };
+      const progress = computePlanProgress(record, undefined, { lineageExhaustion: { tracked: ["api"], exhausted: ["api"] } });
+      expect(progress.stale_reviews).toEqual(["coherence"]);
+      expect(progress.next_actions.map(({ args }) => args.subtask_id)).toContain("coherence");
+      const own = computePlanProgress(record, undefined, { lineageExhaustion: { tracked: ["coherence"], exhausted: ["coherence"] } });
+      expect(own.next_actions.map(({ args }) => args.subtask_id)).not.toContain("coherence");
     });
   });
 

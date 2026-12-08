@@ -8,6 +8,9 @@ import type { BuildInvocationInput, CliAdapter } from "../../src/adapters/types.
 import { ConfigManager } from "../../src/config/resolver.js";
 import { OrchestratorRunner, type RunJobRequest } from "../../src/runtime/runner.js";
 import type { ProgressCheckpoint } from "../../src/types.js";
+import { ClaudeAdapter } from "../../src/adapters/claude.js";
+/** The stock Claude adapter's declared envelopes; the fake adapter below only replaces how the CLI is spawned. */
+const STOCK_CLAUDE = new ClaudeAdapter();
 
 const IDLE_SCRIPT = "setInterval(() => {}, 1_000)";
 const OK_SCRIPT = 'console.log(JSON.stringify("done"))';
@@ -43,6 +46,8 @@ describe("progress-preserving retries", () => {
     const adapter: CliAdapter = {
       driver: "claude",
       securityGuarantees: { readonly: "tool_allowlist", write: "unsandboxed" },
+      executionEnvelopes: STOCK_CLAUDE.executionEnvelopes,
+      ecosystemEnvelopes: STOCK_CLAUDE.ecosystemEnvelopes,
       mapEffort: (effort) => effort,
       async probe() { throw new Error("No live probe expected"); },
       async buildInvocation(input) {

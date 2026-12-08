@@ -1,7 +1,16 @@
 import { readFileSync } from "node:fs";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AdapterRegistry } from "../../src/adapters/registry.js";
+import { ConfigManager } from "../../src/config/resolver.js";
+import { createOrchestratorMcpServer } from "../../src/mcp/server.js";
+import type { ToolDependencies } from "../../src/mcp/tools.js";
+import type { ReviewExhaustedDetails } from "../../src/types.js";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const read = (file: string): string => readFileSync(join(ROOT, file), "utf8");
@@ -36,12 +45,32 @@ const SHARED_RULES = {
   "safe_to_reroute gate on every reroute": [
     /every reroute, including CONTENT_REFUSAL, requires safe_to_reroute: ?true/i,
   ],
-  "3-round review budget and REVIEW_EXHAUSTED": [
+  "Ceiling-4 review convergence and REVIEW_EXHAUSTED": [
     /Round 1 review must be exhaustive/i,
     /consolidate (all|every) blocking must_fix[^.]*(into )?one repair/i,
     /delta re-review scoped to the repair diff and the open must_fix ledger, while every stale required review still runs against the current artifact/i,
-    /Hard budget: 3 review rounds per artifact \(defaults\.max_review_rounds = 3\)/,
-    /REVIEW_EXHAUSTED: escalate to the user[^.]*never auto-approve/,
+    /Ceiling-4 convergence: base 3 review rounds per artifact lineage \(defaults\.max_review_rounds = 3; fast tier hard 2 with no bonus\)/,
+    /at most \+1 earned confirmation round \(absolute ceiling 4\) by one unified cross-vendor delta reviewer/,
+    /granted only when round K shrinks strictly to 1-2 grounded non-high blockers with at least 1 closed, at most 1 new, no block decision, valid verdicts and a changed repair digest/,
+    /any non-approve confirmation ends in REVIEW_EXHAUSTED \(confirmation_failed\)/,
+  ],
+  "S1/S2 early stops and the structured escalation packet": [
+    /S1 no_op_repair \(the repair left the reviewed artifact unchanged\)/,
+    /S2 stalled \(round n >= 3 with zero blockers closed in 2 consecutive rounds\) return REVIEW_EXHAUSTED at once/,
+    /REVIEW_EXHAUSTED carries a structured escalation packet \(details: lineage_id, reason, rounds_used, base_rounds, ceiling, earned_round, blockers_per_round, closed_per_round, open_blockers, last_fingerprint, reviewers, next_step: "ask_user"\): escalate to the user with the open blockers and never auto-approve/,
+    /Under a tight byte budget orch_run, orch_integrate and orch_status still return a typed REVIEW_EXHAUSTED \(a compact packet with details_truncated: true, ledger_path only when whole; at minimum the canonical pointer: lineage_id, reason, ledger_file, retrieval: "<plans_dir>\/lineage\/<ledger_file>", full_packet_path when the complete packet was offloaded, and next_step: "ask_user", never ledger_path on the minimal reply; every pointer path is whole or absent, never clipped\)/,
+    /The review whose outcome exhausted its lineage carries the packet, or under a tight budget that pointer, in result\.review_exhausted, so the exhaustion packet is retrievable from orch_status as well as orch_run and orch_integrate/,
+  ],
+  "P11 shared-write diffs and scoped fingerprints": [
+    /a shared-checkout write records result\.touched_paths and a bounded, redacted before→after result\.diff_excerpt \(also its part: "diff" artifact/i,
+    /approval binds to the versioned scoped fingerprint s1:<sha256> over the sorted \(path, blob OID or absent\) pairs of its touched paths and scope/,
+    /an unrelated edit elsewhere in the checkout keeps the approval, an in-scope edit makes it stale/,
+    /An empty or unreadable set falls back to the whole-tree fingerprint, and legacy unprefixed fingerprints compare exactly as before/,
+  ],
+  "durable lineage and the integrate gate": [
+    /Critical\/high always block \(nits go in advisories\)/,
+    /durable repo-scoped lineage tracking spans fresh plans, standalone reviews and continuations \(continue_from_job_id never resets rounds\)/,
+    /orch_integrate check, stage and apply refuse candidates of exhausted lineages \(discard keeps them exhausted; a successful apply closes the applied lineage\)/,
   ],
   "review tiers and review_mode": [
     /spec_review and code_review in parallel \(review_mode: ?"parallel"\) on the same immutable artifact/,
@@ -75,6 +104,26 @@ const SHARED_RULES = {
   "dirty-tree rule with opt-in snapshot": [
     /dirty[^.]{0,80}(dependent shared writes sequentially|sequentially in shared mode)/i,
     /(dirty_worktree_snapshot is opt-in|opt-in defaults\.dirty_worktree_snapshot) \(default false\)/,
+  ],
+  "Wave 1 R >= 2 delta packet injection": [
+    /[Oo]n an R >= 2 review of a tracked lineage the server injects a compact <delta_review_packet>/,
+    /the true inter-round diff \(?prev_round_tree -> curr_tree\)?, the full open-blocker checklist, closed IDs/,
+    /R >= 2 rules (that )?supersed(e|ing) the Round-1 exhaustive guidance/,
+  ],
+  "Wave 1 attestation-based closure": [
+    /a prior open blocker closes ONLY when listed in closed\[\]; an omitted prior blocker stays open and vetoes approve \(no silent closure by omission\)/,
+  ],
+  "Wave 1 right-sized R >= 2 delta review": [
+    /R1 stays deep and exhaustive; R >= 2 uses ONE unified cross-vendor delta reviewer/,
+    /delta_review: true/,
+    /right-sized to effort:? "medium" on the same deep cross-vendor model unless an explicit effort/,
+  ],
+  "class-wide repair sweep with pre-review tests": [
+    /class-wide repair sweep/,
+    /group (the )?open blockers by bug class \/ invariant and fix EVERY sibling call-site/,
+    /one shared helper over N branch patches/,
+    /typecheck and (the )?targeted tests BEFORE every review wave/,
+    /negative control/,
   ],
 } satisfies Record<string, RegExp[]>;
 
@@ -124,10 +173,142 @@ const SINGLE_RULE_MUTATIONS: Array<{ name: string; target: RegExp; replacement: 
     rule: "review tiers and review_mode",
   },
   {
-    name: "drops the per-artifact round cap",
-    target: /3 review rounds per artifact/g,
+    name: "drops the per-lineage round cap",
+    target: /3 review rounds per artifact lineage/g,
     replacement: "3 review rounds",
-    rule: "3-round review budget and REVIEW_EXHAUSTED",
+    rule: "Ceiling-4 review convergence and REVIEW_EXHAUSTED",
+  },
+  {
+    name: "grants the fast tier a bonus round",
+    target: /fast tier hard 2 with no bonus/g,
+    replacement: "fast tier 2 plus a bonus",
+    rule: "Ceiling-4 review convergence and REVIEW_EXHAUSTED",
+  },
+  {
+    name: "raises the absolute ceiling",
+    target: /absolute ceiling 4/g,
+    replacement: "absolute ceiling 5",
+    rule: "Ceiling-4 review convergence and REVIEW_EXHAUSTED",
+  },
+  {
+    name: "lets a failed confirmation round pass",
+    target: /any non-approve confirmation ends in REVIEW_EXHAUSTED \(confirmation_failed\)/g,
+    replacement: "a failed confirmation is approved",
+    rule: "Ceiling-4 review convergence and REVIEW_EXHAUSTED",
+  },
+  {
+    name: "drops the S2 stall condition",
+    target: /S2 stalled \(round n >= 3 with zero blockers closed in 2 consecutive rounds\)/g,
+    replacement: "S2 stalled",
+    rule: "S1/S2 early stops and the structured escalation packet",
+  },
+  {
+    name: "points the escalation packet at an automatic retry",
+    target: /next_step: ?"ask_user"/g,
+    replacement: 'next_step: "retry"',
+    rule: "S1/S2 early stops and the structured escalation packet",
+  },
+  {
+    name: "drops base_rounds from the escalation packet",
+    target: /base_rounds, /g,
+    replacement: "",
+    rule: "S1/S2 early stops and the structured escalation packet",
+  },
+  {
+    name: "drops earned_round from the escalation packet",
+    target: /earned_round, /g,
+    replacement: "",
+    rule: "S1/S2 early stops and the structured escalation packet",
+  },
+  {
+    name: "drops the per-round blocker history from the escalation packet",
+    target: /blockers_per_round, closed_per_round, /g,
+    replacement: "",
+    rule: "S1/S2 early stops and the structured escalation packet",
+  },
+  {
+    name: "drops last_fingerprint from the escalation packet",
+    target: /last_fingerprint, /g,
+    replacement: "",
+    rule: "S1/S2 early stops and the structured escalation packet",
+  },
+  {
+    name: "lets a tight byte budget drop the typed REVIEW_EXHAUSTED",
+    target: /still return a typed REVIEW_EXHAUSTED/g,
+    replacement: "may return OVERSIZED instead of REVIEW_EXHAUSTED",
+    rule: "S1/S2 early stops and the structured escalation packet",
+  },
+  {
+    name: "points the minimal REVIEW_EXHAUSTED reply at ledger_path instead of the canonical pointer",
+    target: /ledger_file, retrieval: "<plans_dir>\/lineage\/<ledger_file>", full_packet_path when the complete packet was offloaded, and next_step: "ask_user", never ledger_path on the minimal reply/g,
+    replacement: 'ledger_path and next_step: "ask_user"',
+    rule: "S1/S2 early stops and the structured escalation packet",
+  },
+  {
+    name: "drops the offloaded full_packet_path from the pointer",
+    target: /, full_packet_path when the complete packet was offloaded/g,
+    replacement: "",
+    rule: "S1/S2 early stops and the structured escalation packet",
+  },
+  {
+    name: "lets a tight orch_status drop the exhaustion packet",
+    target: /retrievable from orch_status as well as orch_run and orch_integrate/g,
+    replacement: "retrievable from orch_run and orch_integrate only",
+    rule: "S1/S2 early stops and the structured escalation packet",
+  },
+  {
+    name: "allows clipped pointer paths",
+    target: /every pointer path is whole or absent, never clipped/g,
+    replacement: "pointer paths may be clipped",
+    rule: "S1/S2 early stops and the structured escalation packet",
+  },
+  {
+    name: "drops the before→after shared-write diff",
+    target: /before→after /g,
+    replacement: "",
+    rule: "P11 shared-write diffs and scoped fingerprints",
+  },
+  {
+    name: "unversions the scoped fingerprint",
+    target: /scoped fingerprint s1:<sha256>/g,
+    replacement: "scoped fingerprint <sha256>",
+    rule: "P11 shared-write diffs and scoped fingerprints",
+  },
+  {
+    name: "breaks legacy whole-tree fingerprint compatibility",
+    target: /legacy unprefixed fingerprints compare exactly as before/g,
+    replacement: "legacy unprefixed fingerprints are rejected",
+    rule: "P11 shared-write diffs and scoped fingerprints",
+  },
+  {
+    name: "makes an unrelated edit invalidate the approval",
+    target: /an unrelated edit elsewhere in the checkout keeps the approval/g,
+    replacement: "any edit in the checkout invalidates the approval",
+    rule: "P11 shared-write diffs and scoped fingerprints",
+  },
+  {
+    name: "drops the successful-apply lineage closure",
+    target: /; a successful apply closes the applied lineage/g,
+    replacement: "",
+    rule: "durable lineage and the integrate gate",
+  },
+  {
+    name: "lets discard clear exhaustion",
+    target: /discard keeps them exhausted/g,
+    replacement: "discard clears exhaustion",
+    rule: "durable lineage and the integrate gate",
+  },
+  {
+    name: "lets orch_integrate accept exhausted lineages",
+    target: /refuse candidates of exhausted lineages/g,
+    replacement: "accept candidates of exhausted lineages",
+    rule: "durable lineage and the integrate gate",
+  },
+  {
+    name: "lets a continuation reset the rounds",
+    target: /continue_from_job_id never resets rounds/g,
+    replacement: "continue_from_job_id starts fresh rounds",
+    rule: "durable lineage and the integrate gate",
   },
   {
     name: "drops the native_subagents enforcing-driver qualifier",
@@ -140,6 +321,30 @@ const SINGLE_RULE_MUTATIONS: Array<{ name: string; target: RegExp; replacement: 
     target: /review_mode: ?"(unified|parallel)"/g,
     replacement: "SWAP",
     rule: "tier-to-review_mode mapping",
+  },
+  {
+    name: "lets an omitted prior blocker close silently",
+    target: /an omitted prior blocker stays open and vetoes approve/g,
+    replacement: "an omitted prior blocker is closed",
+    rule: "Wave 1 attestation-based closure",
+  },
+  {
+    name: "computes the delta packet diff cumulatively from the base",
+    target: /prev_round_tree -> curr_tree/g,
+    replacement: "base_tree -> curr_tree",
+    rule: "Wave 1 R >= 2 delta packet injection",
+  },
+  {
+    name: "downgrades the R >= 2 delta reviewer to a lighter model",
+    target: /on the same deep cross-vendor model/g,
+    replacement: "on a lighter model",
+    rule: "Wave 1 right-sized R >= 2 delta review",
+  },
+  {
+    name: "runs the pre-review tests only before integration",
+    target: /BEFORE every review wave/g,
+    replacement: "before integration",
+    rule: "class-wide repair sweep with pre-review tests",
   },
   {
     name: "assigns high_stakes to unified and moves the sequential qualifier to a separate sentence",
@@ -248,6 +453,12 @@ describe("v0.4.0 protocol consistency across SKILL.md, MCP instructions, and the
     expect(all.filter((pattern) => !pattern.test(stale))).toHaveLength(all.length);
   });
 
+  it("SKILL.md repair loop prescribes the class-wide sweep instead of \"fix only that\"", () => {
+    const skill = SURFACES[0][1];
+    expect(skill).not.toMatch(/fix only that/i);
+    expect(skill).toMatch(/class-wide repair sweep \(buildRepairBrief\)/);
+  });
+
   it("keeps the SKILL.md dirty-tree sequential shared rule intact", () => {
     const skill = SURFACES[0][1];
     expect(skill).toContain("(in a dirty git tree, run dependent shared writes sequentially via orch_run)");
@@ -281,5 +492,184 @@ describe("v0.4.0 protocol consistency across SKILL.md, MCP instructions, and the
 
   it("narrows the SKILL.md NON_ZERO_EXIT recovery so it never covers CONTENT_REFUSAL", () => {
     expect(SURFACES[0][1]).toMatch(/NON_ZERO_EXIT \/ PARSE_ERROR \(never CONTENT_REFUSAL, above\)/);
+  });
+});
+
+type Runner = ToolDependencies["runner"];
+const CATALOG_PATH = join(ROOT, "defaults/catalog.toml");
+const CHECKED_AT = "2026-12-01T00:00:00.000Z";
+const LEDGER_PATH = "/plans/lineage/repo-key.json";
+/** The typed stub is reserved by the response budget; no tight reply may exceed it by more than this. */
+const MAX_TYPED_FLOOR_BYTES = 512;
+
+/** A deliberately oversized escalation packet: long identifiers and many long blockers. */
+function hugeReviewExhausted() {
+  const details: ReviewExhaustedDetails & { artifact: string; max_rounds: number } = {
+    lineage_id: `lineage-${"x".repeat(200)}`,
+    reason: "budget_exhausted",
+    rounds_used: 4, base_rounds: 3, ceiling: 4,
+    earned_round: { status: "ineligible", ineligible_because: ["blockers_not_shrinking", "new_blockers_exceed_limit"] },
+    blockers_per_round: [9, 7, 5, 40], closed_per_round: [0, 2, 2, 0],
+    open_blockers: Array.from({ length: 40 }, (_, index) => ({
+      finding_id: `F-${index}`, severity: "high", file: `src/${"deep/".repeat(40)}file-${index}.ts`, line: index + 1,
+      description: `Blocker ${index}: ${"the repair does not close the finding ".repeat(60)}`, grounded: true,
+    })),
+    last_fingerprint: `sha256:${"f".repeat(64)}`,
+    reviewers: Array.from({ length: 12 }, (_, index) => ({
+      round: (index % 4) + 1, job_id: `job-${index}-${"r".repeat(80)}`, harness: "codex", model: "gpt-6.2-sol", decision: "request_changes",
+    })),
+    next_step: "ask_user",
+    ledger_path: LEDGER_PATH,
+    artifact: "review",
+    max_rounds: 4,
+  };
+  return {
+    code: "REVIEW_EXHAUSTED", retryable: false, failure_scope: "job", safe_to_reroute: false, details,
+    message: `Review lineage ${details.lineage_id} is exhausted after 4 of at most 4 review rounds; 40 blocker(s) remain open. ` +
+      "Nothing is approved automatically: stop and ask the user how to proceed.",
+  };
+}
+
+describe("M32: REVIEW_EXHAUSTED stays typed under tight MCP byte budgets", () => {
+  let root: string;
+  let client: Client;
+  let server: ReturnType<typeof createOrchestratorMcpServer>;
+  let configManager: ConfigManager;
+  let runner: ReturnType<typeof mockRunner>;
+
+  function mockRunner() {
+    return {
+      savePlan: vi.fn<Runner["savePlan"]>(), getPlan: vi.fn<Runner["getPlan"]>(),
+      getRuntimeDegradations: vi.fn<Runner["getRuntimeDegradations"]>(() => []),
+      clearRuntimeDegradations: vi.fn<Runner["clearRuntimeDegradations"]>(),
+      run: vi.fn<Runner["run"]>(), getJob: vi.fn<Runner["getJob"]>(), listJobs: vi.fn<Runner["listJobs"]>(() => []),
+      waitForStatus: vi.fn<Runner["waitForStatus"]>(async () => []),
+      waitForStatusDetailed: vi.fn<NonNullable<Runner["waitForStatusDetailed"]>>(),
+      readLogs: vi.fn<Runner["readLogs"]>(), cancelJob: vi.fn<Runner["cancelJob"]>(),
+      shutdown: vi.fn<Runner["shutdown"]>(),
+      getPersistedPlan: vi.fn<NonNullable<Runner["getPersistedPlan"]>>(),
+      getPlanProgress: vi.fn<NonNullable<Runner["getPlanProgress"]>>(),
+      getJudgeLabelMap: vi.fn<NonNullable<Runner["getJudgeLabelMap"]>>(),
+      launchReady: vi.fn<NonNullable<Runner["launchReady"]>>(),
+      cancelPlan: vi.fn<NonNullable<Runner["cancelPlan"]>>(),
+      integrate: vi.fn<NonNullable<Runner["integrate"]>>(),
+      recursionLimitError: vi.fn<NonNullable<Runner["recursionLimitError"]>>(() => null),
+    } satisfies Runner;
+  }
+
+  beforeEach(async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), "orch-m32-")));
+    configManager = new ConfigManager({ defaultPath: CATALOG_PATH, userPath: join(root, "config.toml") });
+    const adapterRegistry = new AdapterRegistry();
+    const health = (id: string, harness: { driver: string }) => ({
+      harness: id, driver: harness.driver, enabled: true, installed: true, auth_status: "ready" as const,
+      security_guarantees: { readonly: "os_sandbox" as const, write: "os_sandbox" as const }, checked_at: CHECKED_AT,
+    });
+    vi.spyOn(adapterRegistry, "probeHarness").mockImplementation(async (id, harness) => health(id, harness));
+    vi.spyOn(adapterRegistry, "getCachedHealth").mockImplementation((id, harness) => health(id, harness));
+    runner = mockRunner();
+    runner.run.mockRejectedValue(hugeReviewExhausted());
+    runner.integrate.mockRejectedValue(hugeReviewExhausted());
+    server = createOrchestratorMcpServer({ configManager, adapterRegistry, runner, settleMs: 0 });
+    client = new Client({ name: "m32", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+  });
+
+  afterEach(async () => {
+    try {
+      await client.close();
+      await server.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  function limitOutput(bytes: number) {
+    const config = configManager.reloadIfChanged();
+    vi.spyOn(configManager, "reloadIfChanged").mockReturnValue({ ...config, defaults: { ...config.defaults, max_mcp_output_bytes: bytes } });
+  }
+
+  type ErrorReply = { error: { code: string; retryable?: boolean; details?: Record<string, unknown> } };
+  async function call(name: string, args: Record<string, unknown>) {
+    const reply = await client.callTool({ name, arguments: args });
+    const text = (reply.content as Array<{ text: string }>)[0].text;
+    return { data: JSON.parse(text) as ErrorReply, text, isError: reply.isError === true };
+  }
+
+  it("W1: orch_plan_preview forwards subtasks[].delta_review (medium on the same model) and refuses a non-boolean", async () => {
+    const review = { id: "r", task_type: "review", mode: "readonly", output: "verdict", cwd: root };
+    const rowOf = async (subtask: Record<string, unknown>) => {
+      const reply = await client.callTool({ name: "orch_plan_preview", arguments: { cwd: root, detail: "full", subtasks: [subtask] } });
+      const text = (reply.content as Array<{ text: string }>)[0].text;
+      expect(reply.isError, text).not.toBe(true);
+      return (JSON.parse(text) as { items: Array<{ id: string; model: string; effort: string }> }).items.find((row) => row.id === "r")!;
+    };
+    const roundOne = await rowOf(review);
+    expect(roundOne.effort).toBe("high");
+    expect(await rowOf({ ...review, delta_review: true })).toMatchObject({ effort: "medium", model: roundOne.model });
+    expect(await rowOf({ ...review, delta_review: true, override: { effort: "high" } })).toMatchObject({ effort: "high", model: roundOne.model });
+    expect(await rowOf({ ...review, delta_review: false })).toMatchObject({ effort: "high", model: roundOne.model });
+    // F9: never coerced ("true" or 1 used to become true, null to "omitted"): every non-boolean is a structured INVALID_INPUT.
+    for (const value of ["true", 1, null, 42, "false", 0, "yes", {}]) {
+      const refused = await call("orch_plan_preview", { cwd: root, subtasks: [{ ...review, delta_review: value }] });
+      expect(refused.isError, JSON.stringify(value)).toBe(true);
+      expect(refused.data.error.code, JSON.stringify(value)).toBe("INVALID_INPUT");
+      expect(refused.text, JSON.stringify(value)).toContain("subtasks[0].delta_review must be the JSON boolean true or false");
+    }
+    // tools/list still advertises a plain boolean.
+    const { tools } = await client.listTools();
+    const preview = tools.find((tool) => tool.name === "orch_plan_preview")!.inputSchema as {
+      properties: { subtasks: { items: { properties: Record<string, { type?: string }> } } };
+    };
+    expect(preview.properties.subtasks.items.properties.delta_review.type).toBe("boolean");
+  });
+
+  const CALLS: Array<[tool: string, args: Record<string, unknown>]> = [
+    ["orch_run", { plan_id: "plan_m32", subtask_id: "review", prompt: "go" }],
+    ["orch_integrate", { action: "check", job_id: "job_1" }],
+  ];
+  const BUDGETS = [1, 64, 200, 300, 600, 1_000, 1_500, 3_000];
+
+  for (const [tool, args] of CALLS) {
+    it.each(BUDGETS)(`${tool} returns a typed REVIEW_EXHAUSTED at max_mcp_output_bytes=%i`, async (bytes) => {
+      limitOutput(bytes);
+      const reply = await call(tool, args);
+      expect(reply.isError).toBe(true);
+      expect(reply.data.error.code).toBe("REVIEW_EXHAUSTED");
+      expect(reply.data.error.retryable).toBe(false);
+      expect(reply.data.error.details).toMatchObject({ next_step: "ask_user" });
+      expect(String(reply.data.error.details?.lineage_id)).toMatch(/^lineage-x/);
+      expect(reply.data.error.details?.reason).toBe("budget_exhausted");
+      expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(Math.max(bytes, MAX_TYPED_FLOOR_BYTES));
+    });
+
+    it(`${tool} keeps the compact packet with the durable ledger_path pointer under a mid budget`, async () => {
+      limitOutput(1_500);
+      const reply = await call(tool, args);
+      expect(reply.data.error.code).toBe("REVIEW_EXHAUSTED");
+      expect(reply.data.error.details).toMatchObject({
+        details_truncated: true, ledger_path: LEDGER_PATH, rounds_used: 4, base_rounds: 3, ceiling: 4, open_blocker_count: 40,
+        next_step: "ask_user",
+      });
+      expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(1_500);
+    });
+
+    it(`${tool} returns the full escalation packet when the budget allows`, async () => {
+      limitOutput(200_000);
+      const reply = await call(tool, args);
+      expect(reply.data.error.code).toBe("REVIEW_EXHAUSTED");
+      expect(reply.data.error.details).not.toHaveProperty("details_truncated");
+      expect(reply.data.error.details).toMatchObject({ base_rounds: 3, earned_round: { status: "ineligible" }, last_fingerprint: expect.stringMatching(/^sha256:/) });
+      expect(reply.data.error.details?.open_blockers).toHaveLength(40);
+    });
+  }
+
+  it("negative control: a generic error under the same tight budget is not typed as REVIEW_EXHAUSTED", async () => {
+    limitOutput(1);
+    runner.integrate.mockRejectedValueOnce({ code: "INTEGRATION_CONFLICT", message: "x".repeat(5_000), retryable: false });
+    const reply = await call("orch_integrate", { action: "check", job_id: "job_1" });
+    expect(reply.data.error.code).not.toBe("REVIEW_EXHAUSTED");
   });
 });

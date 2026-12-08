@@ -1,20 +1,21 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { link, lstat, mkdir, open, opendir, readFile, rename, stat, unlink, type FileHandle } from "node:fs/promises";
+import { link, lstat, mkdir, open, opendir, rename, unlink, type FileHandle } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { threadId } from "node:worker_threads";
 import { z } from "zod";
 import { redactSecrets } from "../logging.js";
 import type { ArtifactInputEdge, PlanPreviewItem, PlanPreviewResult } from "../planner/preview.js";
 import { MAX_EXTERNAL_READ_PATHS } from "../planner/capabilities.js";
 import type { NativeSubagentPolicy } from "../config/schema.js";
-import { WORKFLOW_KINDS, type WorkflowKind } from "../planner/workflows.js";
+import { COHERENCE_NODE_ID, WORKFLOW_KINDS, type WorkflowKind } from "../planner/workflows.js";
 import { getRoleDefinition } from "../roles/registry.js";
 import type {
   ContractKind, ContractStatus, IsolationMode, JobRecord, JobStatus, RunMode, SelectionSource, SubtaskRequirements,
 } from "../types.js";
 import { CONTRACT_KINDS, VERDICT_DECISIONS } from "./contracts.js";
-import { JobStore } from "./job-store.js";
+import { JobStore, currentHostId } from "./job-store.js";
 import { truncateUtf8 } from "./output.js";
 
 export interface PlanNodeState {
@@ -50,6 +51,14 @@ export interface PlanNodeState {
    * gone, so a deleted file can never bypass the refusal gate. Cleared by the next attempt.
    */
   refusal?: PersistedRefusal;
+  /** Repo-scoped review lineage (`LineageLedger`) this node's artifact belongs to; absent in plans saved before lineages existed. */
+  lineage_id?: string;
+  /** Evidence class of the latest verdict (`verdictApprovalEvidence`): checks ran, could not run, or were not stated. */
+  approval_evidence?: "verified" | "unverified" | "unspecified";
+  /** Repository paths the latest attempt changed (normalized, forward slashes); the shared-checkout counterpart of a worktree diff. */
+  touched_paths?: string[];
+  /** Redacted, bounded excerpt of the shared-checkout diff the latest attempt produced. */
+  shared_diff_excerpt?: string;
 }
 
 /** The durable part of a CONTENT_REFUSAL failure: enough to apply the reroute rules without the job's metadata. */
@@ -154,6 +163,10 @@ export interface PersistedPlanNode {
   native_subagents?: NativeSubagentPolicy;
   /** Why this route was chosen when the plan was previewed. */
   selection_source?: SelectionSource;
+  /** The subtask pinned its effort with `override.effort` (absent in plans saved before it existed, and for unpinned efforts). */
+  effort_pinned?: boolean;
+  /** F10a: the routed effort a `delta_review` node was right-sized from; restored while the review still holds a round-1 lineage. */
+  base_effort?: string;
   state: PlanNodeState;
 }
 
@@ -203,18 +216,28 @@ const SAFE_READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (cons
 /** Largest serialized plan record; 16 subtasks with the maximum 64 KiB prompt each must fit with room to spare. */
 export const MAX_PLAN_BYTES = 2 * 1024 * 1024;
 const MAX_PROMPT_BYTES = 64 * 1024;
+/** Largest stored `shared_diff_excerpt` of one plan node. */
+const MAX_SHARED_DIFF_EXCERPT_BYTES = 16 * 1024;
+/** Most `touched_paths` kept on one plan node. */
+const MAX_NODE_TOUCHED_PATHS = 1_000;
 /** Directory inside the ledger that holds the interprocess write locks; it never holds plan records. */
 const LOCKS_DIR_NAME = ".locks";
+/**
+ * Directory inside the ledger that holds the repo-scoped review lineages (`LineageLedger`). It never holds plan records, and
+ * `pruneOldPlans` never enters it: a lineage must outlive the plans (and their TTL) that reviewed its artifact.
+ */
+export const LINEAGE_DIR_NAME = "lineage";
 const LOCK_SUFFIX = ".lock";
-const STALE_TOMBSTONE_SUFFIX = "stale";
 /** How long a ledger write waits for another process by default; a ledger write holds its lock for milliseconds. */
 const DEFAULT_LOCK_WAIT_MS = 10_000;
 const LOCK_BACKOFF_MIN_MS = 5;
 const LOCK_BACKOFF_MAX_MS = 100;
 /** A lock with no readable owner (its writer died between creating and filling it) is stale after this long. */
 const UNKNOWN_OWNER_LOCK_STALE_MS = 30_000;
-/** No ledger write holds its lock this long, so an older lock whose PID still answers belongs to a reused PID. */
-const LOCK_MAX_HOLD_MS = 10 * 60_000;
+/** Largest lock file whose owner is read; anything larger is not a ledger lock and is never judged by its content. */
+const MAX_LOCK_OWNER_BYTES = 4_096;
+/** Suffix of the short-lived guard file only whose holder may delete a stale lock. */
+const RECLAIM_GUARD_SUFFIX = ".reclaim";
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 1_000;
 const DAY_MS = 86_400_000;
@@ -257,6 +280,10 @@ const stateSchema = z.object({
     result_commit: z.string().optional(),
     artifact_fingerprint: z.string().optional(),
   })).optional(),
+  lineage_id: z.string().optional(),
+  approval_evidence: z.enum(["verified", "unverified", "unspecified"]).optional(),
+  touched_paths: stringList.optional(),
+  shared_diff_excerpt: z.string().optional(),
 });
 
 /** Strict on values so a damaged `requires` fails the load instead of silently dropping a capability requirement. */
@@ -292,6 +319,8 @@ const nodeSchema = z.object({
   requires: requiresSchema.optional(),
   native_subagents: z.enum(["cli_limit", "off"]).optional(),
   selection_source: z.enum(["override", "preset", "catalog_match", "fallback"]).optional(),
+  effort_pinned: z.boolean().optional(),
+  base_effort: z.string().optional(),
   state: stateSchema,
 });
 
@@ -368,6 +397,8 @@ function persistedNode(item: PlanPreviewItem): PersistedPlanNode {
     id, title, task_type, mode, isolation, harness, model, effort, wave, depends_on, scope, acceptance,
     output, inputs, cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation, requires,
     native_subagents, selection_source,
+    ...(item.effort_pinned === true ? { effort_pinned: true } : {}),
+    ...(item.base_effort !== undefined ? { base_effort: item.base_effort } : {}),
     ...(evidence_only_inputs?.length ? { evidence_only_inputs: [...evidence_only_inputs] } : {}),
     state: {},
   };
@@ -404,6 +435,12 @@ function sanitizePlan(record: PersistedPlanRecord, extraSecrets: string[]): Pers
     if (node.acceptance !== undefined) node.acceptance = node.acceptance.map(redact);
     if (node.scope !== undefined) node.scope = node.scope.map(redact);
     if (node.state.blocked_reason !== undefined) node.state.blocked_reason = redact(node.state.blocked_reason);
+    if (node.state.touched_paths !== undefined) {
+      node.state.touched_paths = node.state.touched_paths.slice(0, MAX_NODE_TOUCHED_PATHS).map(redact);
+    }
+    if (node.state.shared_diff_excerpt !== undefined) {
+      node.state.shared_diff_excerpt = truncateUtf8(redact(node.state.shared_diff_excerpt), MAX_SHARED_DIFF_EXCERPT_BYTES).text;
+    }
   }
   for (const entry of plan.integrations ?? []) {
     if (entry.path !== undefined) entry.path = redact(entry.path);
@@ -462,14 +499,80 @@ async function isRealDirectory(path: string): Promise<boolean> {
   }
 }
 
-interface PlanLockOwner { pid?: number; token?: string }
-
-async function readPlanLockOwner(path: string): Promise<PlanLockOwner | undefined> {
+/**
+ * False only when nothing is at `path` (`ENOENT`); true for a real directory. A symlink, a regular file or anything else in its
+ * place throws: a ledger directory that was replaced is never silently read as empty.
+ */
+async function existingRealDirectory(path: string, label: string): Promise<boolean> {
+  let info: Stats;
   try {
-    const parsed = JSON.parse((await readFile(path, "utf8")).trim()) as { pid?: unknown; token?: unknown };
+    info = await lstat(path);
+  } catch (error) {
+    if (missing(error)) return false;
+    throw error;
+  }
+  if (!info.isDirectory()) throw new Error(`${label} must be a real directory, not a ${info.isSymbolicLink() ? "symlink" : "file"}.`);
+  return true;
+}
+
+/**
+ * Codes with which a filesystem refuses the fsync of an opened directory (it does not support it); the rename is then as durable as
+ * that filesystem allows. Permission errors (`EACCES`, `EPERM`) are never among them on POSIX: they mean the fsync did not run.
+ */
+const DIRECTORY_FSYNC_UNSUPPORTED_CODES = ["EINVAL", "ENOTSUP", "EOPNOTSUPP", "EROFS", "EBADF"];
+/** Windows cannot open (or fsync) a directory handle at all; only there are these failures a platform limitation. */
+const WINDOWS_DIRECTORY_SYNC_CODES = ["EISDIR", "EPERM", "EACCES"];
+
+/**
+ * fsync of a directory, so a rename inside it survives a crash. Strict: on POSIX every failure to open the directory (including
+ * `EACCES` and `EPERM`) propagates, and of the fsync itself only a filesystem's genuine "unsupported" answer is tolerated. Only on
+ * Windows, which cannot open a directory for fsync, are `EISDIR`, `EPERM` and `EACCES` tolerated. Shared by the plan and lineage
+ * ledgers (and the runner's recovery markers), so no caller can acknowledge a write as durable after a skipped fsync.
+ */
+export async function syncDirectory(path: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+  const windowsLimitation = (error: unknown) => platform === "win32" && WINDOWS_DIRECTORY_SYNC_CODES.some((code) => hasCode(error, code));
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0));
+  } catch (error) {
+    if (windowsLimitation(error)) return;
+    throw error;
+  }
+  try {
+    await handle.sync();
+  } catch (error) {
+    if (!DIRECTORY_FSYNC_UNSUPPORTED_CODES.some((code) => hasCode(error, code)) && !windowsLimitation(error)) throw error;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** Owner record of a ledger lock file. `host_id`, `thread_id` and `process_origin` are absent in locks of older versions. */
+interface PlanLockOwner { pid?: number; token?: string; host_id?: string; thread_id?: number; process_origin?: number }
+
+/** What a lock file is, read without following links: its identity, age, and owner (undefined when unreadable). */
+interface PlanLockSnapshot { dev: number; ino: number; mtimeMs: number; owner?: PlanLockOwner }
+
+/** This process's start time; with the PID and thread it tells a live writer from an earlier process that had the same PID. */
+const PROCESS_ORIGIN = performance.timeOrigin;
+
+function lockOwnerRecord(token: string): string {
+  return JSON.stringify({
+    pid: process.pid, token, host_id: currentHostId(), thread_id: threadId, process_origin: PROCESS_ORIGIN, created_at: Date.now(),
+  });
+}
+
+function parseLockOwner(text: string): PlanLockOwner | undefined {
+  try {
+    const parsed = JSON.parse(text.trim()) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return undefined;
+    const { pid, token, host_id: hostId, thread_id: thread, process_origin: origin } = parsed;
     return {
-      ...(typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 ? { pid: parsed.pid } : {}),
-      ...(typeof parsed.token === "string" ? { token: parsed.token } : {}),
+      ...(typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? { pid } : {}),
+      ...(typeof token === "string" ? { token } : {}),
+      ...(typeof hostId === "string" && hostId !== "" ? { host_id: hostId } : {}),
+      ...(typeof thread === "number" && Number.isInteger(thread) && thread >= 0 ? { thread_id: thread } : {}),
+      ...(typeof origin === "number" && Number.isFinite(origin) ? { process_origin: origin } : {}),
     };
   } catch {
     return undefined; // Empty or partial content: the owner is unknown.
@@ -477,57 +580,218 @@ async function readPlanLockOwner(path: string): Promise<PlanLockOwner | undefine
 }
 
 /**
- * A plan lock is stale when its owner process is gone, when it has no readable owner and is older than
- * `UNKNOWN_OWNER_LOCK_STALE_MS`, or when it is older than any ledger write could take (`LOCK_MAX_HOLD_MS`).
+ * Reads a lock file without following a link (`O_NOFOLLOW`), only as a regular file of at most `MAX_LOCK_OWNER_BYTES`, so a
+ * substituted symlink, FIFO or huge file can neither redirect nor stall owner inspection: such a lock has no readable owner.
+ * Undefined when nothing is at `path`; anything else unexpected is reported as an owner-less lock that is never stale yet.
  */
-async function isStalePlanLock(path: string): Promise<boolean> {
+async function readPlanLock(path: string): Promise<PlanLockSnapshot | undefined> {
+  let info: Stats;
   try {
-    const age = Date.now() - (await lstat(path)).mtimeMs;
-    if (age > LOCK_MAX_HOLD_MS) return true;
-    const owner = await readPlanLockOwner(path);
-    if (owner?.pid === undefined) return age > UNKNOWN_OWNER_LOCK_STALE_MS;
-    try {
-      process.kill(owner.pid, 0);
-      return false;
-    } catch (error) {
-      return hasCode(error, "ESRCH");
-    }
-  } catch {
+    info = await lstat(path);
+  } catch (error) {
+    if (missing(error)) return undefined;
+    return { dev: -1, ino: -1, mtimeMs: Date.now() };
+  }
+  const snapshot: PlanLockSnapshot = { dev: info.dev, ino: info.ino, mtimeMs: info.mtimeMs };
+  if (!info.isFile() || info.size > MAX_LOCK_OWNER_BYTES) return snapshot;
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(path, SAFE_READ_FLAGS);
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size > MAX_LOCK_OWNER_BYTES) return snapshot;
+    const bytes = Buffer.alloc(Math.min(opened.size, MAX_LOCK_OWNER_BYTES));
+    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+    const owner = parseLockOwner(bytes.subarray(0, bytesRead).toString("utf8"));
+    return { ...snapshot, ...(owner ? { owner } : {}) };
+  } catch (error) {
+    if (missing(error)) return undefined;
+    return snapshot;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/** True only when the owner is proven gone: it ran on this host and its PID is gone, or it was an earlier process with our PID. */
+function lockOwnerIsDead(owner: PlanLockOwner & { pid: number }): boolean {
+  // Another host's PID proves nothing here; a lock without a host was written by an older version on this host.
+  if (owner.host_id !== undefined && owner.host_id !== currentHostId()) return false;
+  if (owner.pid === process.pid) {
+    // Same PID: dead only when the record proves an earlier process (same thread ID, another start time).
+    return owner.thread_id === threadId && owner.process_origin !== undefined && owner.process_origin !== PROCESS_ORIGIN;
+  }
+  try {
+    process.kill(owner.pid, 0);
     return false;
+  } catch (error) {
+    return hasCode(error, "ESRCH");
   }
 }
 
 /**
- * Takes over a lock that looked stale, as `removeStaleRepoLock` in `worktree.ts` does: only one contender can rename the
- * lock to its unique tombstone, and a tombstone that turns out to be live again is linked back unless a new lock exists.
- * Returns true when a stale lock was removed (or was already gone).
+ * The identity of a lock that is proven stale, or undefined. A lock naming its owner is stale only when that owner is proven
+ * dead (see `lockOwnerIsDead`); its age is never consulted, so a live but paused owner keeps its lock however long it holds
+ * it. Only a lock without a readable owner (left empty by a crash, or not a ledger lock at all) falls back to its age.
  */
-async function removeStalePlanLock(path: string): Promise<boolean> {
-  const tombstone = `${path}.${randomUUID()}.${STALE_TOMBSTONE_SUFFIX}`;
-  try {
-    await rename(path, tombstone);
-  } catch (error) {
-    if (missing(error)) return true;
-    throw error;
+/**
+ * One exact instance of a lock file: its identity (`dev`, `ino`) plus its content version (`mtimeMs`) and owner token, so a file
+ * that reuses a deleted lock's inode is never mistaken for it.
+ */
+export interface PlanLockInstance { dev: number; ino: number; mtimeMs: number; token?: string }
+
+function staleLockIdentity(snapshot: PlanLockSnapshot | undefined): PlanLockInstance | undefined {
+  if (!snapshot || snapshot.dev < 0) return undefined;
+  const identity: PlanLockInstance = {
+    dev: snapshot.dev, ino: snapshot.ino, mtimeMs: snapshot.mtimeMs, ...(snapshot.owner?.token !== undefined ? { token: snapshot.owner.token } : {}),
+  };
+  const owner = snapshot.owner;
+  if (owner?.pid === undefined) return Date.now() - snapshot.mtimeMs > UNKNOWN_OWNER_LOCK_STALE_MS ? identity : undefined;
+  return lockOwnerIsDead(owner as PlanLockOwner & { pid: number }) ? identity : undefined;
+}
+
+function sameIdentity(snapshot: PlanLockSnapshot | undefined, identity: { dev: number; ino: number }): boolean {
+  return snapshot !== undefined && snapshot.dev === identity.dev && snapshot.ino === identity.ino;
+}
+
+function sameInstance(snapshot: PlanLockSnapshot | undefined, instance: PlanLockInstance): boolean {
+  return sameIdentity(snapshot, instance) && snapshot!.mtimeMs === instance.mtimeMs && snapshot!.owner?.token === instance.token;
+}
+
+/** Reclaim guards one stale lock instance may need: each crashed reclaimer leaves one behind; past them nobody reclaims it. */
+const MAX_RECLAIM_GUARD_GENERATIONS = 16;
+const RECLAIM_GUARD_KEY_CHARS = 24;
+
+/**
+ * Guard file `<lock>.reclaim.<instance key>.<generation>` of one stale lock instance. Its name is unique to that instance (never
+ * reused by a later lock), so a guard is only ever created exclusively and deleted by its own holder, or once its instance is
+ * gone: no guard name a live contender may hold is ever unlinked by somebody else.
+ */
+export function reclaimGuardPath(lockPath: string, instance: PlanLockInstance, generation: number): string {
+  const key = createHash("sha256").update(JSON.stringify([instance.dev, instance.ino, instance.mtimeMs, instance.token ?? ""]))
+    .digest("hex").slice(0, RECLAIM_GUARD_KEY_CHARS);
+  return `${lockPath}${RECLAIM_GUARD_SUFFIX}.${key}.${generation}`;
+}
+
+/**
+ * Deletes the stale lock `instance` at `path`, ownership-safely for any number of contenders. Only the holder of a reclaim guard
+ * of that exact instance may delete it. Guards are tried in generation order: one held by a live (or not yet readable) owner
+ * means a reclaim is in progress, so this contender backs off; one whose owner is proven dead (a crashed reclaimer) is passed
+ * over, never deleted while a reclaim may still need it, so there is no check-then-unlink race on a guard. The holder deletes
+ * the lock only while it is still the exact instance judged stale and still judged stale; while it exists nobody can create a
+ * new lock in its place. Once that instance is gone, the holder also clears the dead guards before its own. Returns true when
+ * the stale lock is gone.
+ *
+ * A guard is published atomically with its owner record inside (`publishReclaimGuard`), so a paused contender's guard is never an
+ * empty file another contender could judge stale. Right before the unlink, the holder re-verifies that its guard is still the
+ * exact `(dev, ino)` it published with its token, and the lock still the exact `(dev, ino)` and instance it judged stale; if either
+ * changed (a contender took over, a newer lock replaced the stale one) it backs off without unlinking anything.
+ */
+export async function reclaimStalePlanLock(
+  path: string, instance: PlanLockInstance, hooks: ReclaimTestHooks = {},
+): Promise<boolean> {
+  const token = randomUUID();
+  let guard: { dev: number; ino: number } | undefined;
+  let guardPath = "";
+  let generation = 0;
+  for (; generation < MAX_RECLAIM_GUARD_GENERATIONS; generation++) {
+    guardPath = reclaimGuardPath(path, instance, generation);
+    guard = await publishReclaimGuard(guardPath, token);
+    if (guard !== undefined) break;
+    if (staleLockIdentity(await readPlanLock(guardPath)) === undefined) return false;
   }
-  if (await isStalePlanLock(tombstone)) {
-    await unlink(tombstone).catch(() => undefined);
+  if (guard === undefined) return false;
+  let instanceGone = false;
+  try {
+    const current = await readPlanLock(path);
+    if (current === undefined || !sameInstance(current, instance)) {
+      instanceGone = true;
+      return current === undefined;
+    }
+    if (staleLockIdentity(current) === undefined) return false;
+    const staleLock = { dev: current.dev, ino: current.ino };
+    await hooks.beforeUnlink?.();
+    // Immediately before the unlink: our guard is still the exact file we published (a contender that judged it stale and took
+    // over would hold another one), and the lock is still the exact file judged stale (never a newer lock in its place).
+    const guardNow = await readPlanLock(guardPath);
+    if (!sameIdentity(guardNow, guard) || guardNow?.owner?.token !== token) return false;
+    const lockNow = await readPlanLock(path);
+    if (lockNow === undefined) {
+      instanceGone = true;
+      return true;
+    }
+    if (!sameIdentity(lockNow, staleLock) || !sameInstance(lockNow, instance)) {
+      instanceGone = true;
+      return false;
+    }
+    await unlink(path).catch((error: unknown) => {
+      if (!missing(error)) throw error;
+    });
+    instanceGone = true;
     return true;
+  } finally {
+    await releaseReclaimGuard(guardPath, guard, token);
+    if (instanceGone) {
+      for (let earlier = 0; earlier < generation; earlier++) await unlink(reclaimGuardPath(path, instance, earlier)).catch(() => undefined);
+    }
   }
+}
+
+/** Test seam of `reclaimStalePlanLock`: runs after the lock was judged stale, right before the guard and lock are re-verified. */
+export interface ReclaimTestHooks { beforeUnlink?: () => Promise<void> }
+
+/** `link` failures meaning the filesystem cannot hard-link here, so a guard cannot be published atomically. */
+const LINK_UNSUPPORTED_CODES = ["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS"];
+
+/**
+ * Publishes a reclaim guard atomically with its complete owner record already inside: the record is written and fsynced to a
+ * private temporary file, which is then hard-linked into place (`link` fails with `EEXIST` when the guard exists), so no contender
+ * ever sees an empty guard. Returns the guard's `(dev, ino)`, or undefined when the guard already exists.
+ *
+ * M28: where hard links are unsupported the takeover fails closed with an explicit error: a guard is never created in place, since
+ * an exclusive create is visible as an empty file before its owner record is written, and a paused contender's empty guard would
+ * read as stale to every other contender.
+ */
+async function publishReclaimGuard(guardPath: string, token: string): Promise<{ dev: number; ino: number } | undefined> {
+  const tempPath = `${guardPath}.tmp.${process.pid}.${randomUUID()}`;
   try {
-    await link(tombstone, path);
-  } catch (error) {
-    if (!hasCode(error, "EEXIST")) throw error;
+    const temp = await open(tempPath, "wx", 0o600);
+    let identity: { dev: number; ino: number };
+    try {
+      await temp.writeFile(lockOwnerRecord(token));
+      await temp.sync();
+      const info = await temp.stat();
+      identity = { dev: info.dev, ino: info.ino };
+    } finally {
+      await temp.close();
+    }
+    try {
+      await link(tempPath, guardPath);
+      return identity;
+    } catch (error) {
+      if (hasCode(error, "EEXIST")) return undefined;
+      const code = LINK_UNSUPPORTED_CODES.find((candidate) => hasCode(error, candidate));
+      if (code === undefined) throw error;
+      throw Object.assign(new Error(
+        `Cannot reclaim the stale lock behind ${guardPath}: this filesystem refused a hard link (${code}), so its reclaim guard ` +
+        "cannot be published atomically; refusing the takeover. Remove the stale lock by hand once its owner is confirmed gone.",
+        { cause: error },
+      ), { code: "RECLAIM_UNSUPPORTED" });
+    }
+  } finally {
+    await unlink(tempPath).catch(() => undefined);
   }
-  await unlink(tombstone).catch(() => undefined);
-  return false;
+}
+
+/** Deletes the reclaim guard only while it is still the exact file we published, holding our token. */
+async function releaseReclaimGuard(guardPath: string, guard: { dev: number; ino: number }, token: string): Promise<void> {
+  const onDisk = await readPlanLock(guardPath).catch(() => undefined);
+  if (sameIdentity(onDisk, guard) && onDisk?.owner?.token === token) await unlink(guardPath).catch(() => undefined);
 }
 
 /** Deletes the lock only while it still is our file holding our token, never a lock another process took over. */
 async function releasePlanLock(lock: FileHandle, path: string, token: string): Promise<void> {
   try {
-    const [onDisk, mine] = await Promise.all([stat(path), lock.stat()]);
-    if (onDisk.ino === mine.ino && onDisk.dev === mine.dev && (await readPlanLockOwner(path))?.token === token) {
+    const [onDisk, mine] = await Promise.all([readPlanLock(path), lock.stat()]);
+    if (sameIdentity(onDisk, mine) && onDisk?.owner?.token === token) {
       await unlink(path).catch(() => undefined);
     }
   } catch {
@@ -537,14 +801,17 @@ async function releasePlanLock(lock: FileHandle, path: string, token: string): P
   }
 }
 
-/** Creates the lock file exclusively, reclaiming stale locks and backing off (with jitter) until `deadline`. */
-async function acquirePlanLock(path: string, token: string, deadline: number, planId: string): Promise<FileHandle> {
+/**
+ * Creates the lock file exclusively, reclaiming stale locks and backing off (with jitter) until `deadline`. On timeout it
+ * throws `Timed out waiting for the <lockDescription>.`.
+ */
+async function acquirePlanLock(path: string, token: string, deadline: number, lockDescription: string): Promise<FileHandle> {
   let delay = LOCK_BACKOFF_MIN_MS;
   for (;;) {
     try {
       const lock = await open(path, "wx", 0o600);
       try {
-        await lock.writeFile(JSON.stringify({ pid: process.pid, token, created_at: Date.now() }));
+        await lock.writeFile(lockOwnerRecord(token));
       } catch (writeError) {
         await lock.close();
         await unlink(path).catch(() => undefined);
@@ -553,12 +820,30 @@ async function acquirePlanLock(path: string, token: string, deadline: number, pl
       return lock;
     } catch (error) {
       if (!hasCode(error, "EEXIST")) throw error;
-      if (await isStalePlanLock(path) && await removeStalePlanLock(path)) continue;
+      const stale = staleLockIdentity(await readPlanLock(path));
+      if (stale && await reclaimStalePlanLock(path, stale)) continue;
       const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new Error(`Timed out waiting for the plan ledger lock of plan ${planId}.`);
+      if (remaining <= 0) throw new Error(`Timed out waiting for the ${lockDescription}.`);
       await sleep(Math.min(remaining, delay * (0.5 + Math.random() / 2)));
       delay = Math.min(LOCK_BACKOFF_MAX_MS, delay * 2);
     }
+  }
+}
+
+/**
+ * Runs `action` while holding the interprocess lock file `lockPath` (exclusive `wx` create, owner PID and token inside,
+ * stale-lock reclaim, jittered backoff). The caller creates the lock directory and queues in-process writers itself. On
+ * timeout after `waitMs` it throws `Timed out waiting for the <lockDescription>.`.
+ */
+export async function withLedgerFileLock<T>(
+  lockPath: string, waitMs: number, lockDescription: string, action: () => Promise<T>,
+): Promise<T> {
+  const token = randomUUID();
+  const lock = await acquirePlanLock(lockPath, token, performance.now() + waitMs, lockDescription);
+  try {
+    return await action();
+  } finally {
+    await releasePlanLock(lock, lockPath, token);
   }
 }
 
@@ -585,8 +870,9 @@ export class PlanLedger {
     return join(this.plansDir, planId + PLAN_SUFFIX);
   }
 
+  /** False when the plans directory does not exist yet; throws when a symlink or a file stands in its place (fail closed). */
   private async realDirectoryExists(): Promise<boolean> {
-    return isRealDirectory(this.plansDir);
+    return existingRealDirectory(this.plansDir, "Plan ledger directory");
   }
 
   /**
@@ -603,13 +889,7 @@ export class PlanLedger {
     });
     if (!(await isRealDirectory(locksDir))) throw new Error("Plan ledger lock directory must be a real directory.");
     const path = join(locksDir, planId + LOCK_SUFFIX);
-    const token = randomUUID();
-    const lock = await acquirePlanLock(path, token, performance.now() + this.lockWaitMs, planId);
-    try {
-      return await action();
-    } finally {
-      await releasePlanLock(lock, path, token);
-    }
+    return withLedgerFileLock(path, this.lockWaitMs, `plan ledger lock of plan ${planId}`, action);
   }
 
   /** In-process queue first, then the interprocess lock: every ledger write of one plan runs one at a time. */
@@ -637,7 +917,10 @@ export class PlanLedger {
     return plan;
   }
 
-  /** Atomically replaces the plan file with `content` (already sanitized and size-checked). */
+  /**
+   * Atomically replaces the plan file with `content` (already sanitized and size-checked): temporary file, fsync, rename, then an
+   * fsync of the plans directory, so an acknowledged plan write survives a crash.
+   */
   private async writeContent(planId: string, content: string): Promise<void> {
     const path = this.filePath(planId);
     await mkdir(this.plansDir, { recursive: true, mode: 0o700 });
@@ -656,6 +939,7 @@ export class PlanLedger {
       await unlink(temp).catch(() => undefined);
       throw error;
     }
+    await syncDirectory(this.plansDir);
   }
 
   async savePlan(record: PersistedPlanRecord, extraSecrets: string[] = []): Promise<void> {
@@ -700,6 +984,63 @@ export class PlanLedger {
     }
   }
 
+  /**
+   * M9: the plan, or undefined ONLY when its file provably does not exist (`ENOENT`). Any other failure throws (`EACCES`, `EPERM`,
+   * `EIO`, `EMFILE`, a symlink or non-file in its place, an oversized, changing, unparsable or invalid record), so a caller that must
+   * never mistake an unreadable plan for an absent one (giving back a review-round hold) keeps its retry state instead.
+   */
+  private async loadPlanStrict(planId: string): Promise<PersistedPlanRecord | undefined> {
+    const path = this.filePath(planId);
+    let entry: Stats;
+    try {
+      entry = await lstat(path);
+    } catch (error) {
+      if (missing(error)) return undefined;
+      throw error;
+    }
+    if (!entry.isFile()) throw new Error(`Plan ${planId} is not a regular file; refusing to read it.`);
+    if (entry.size > MAX_PLAN_BYTES) throw new Error(`Plan ${planId} exceeds ${MAX_PLAN_BYTES} bytes.`);
+    let handle: FileHandle;
+    try {
+      handle = await open(path, SAFE_READ_FLAGS);
+    } catch (error) {
+      if (missing(error)) return undefined;
+      throw error;
+    }
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size > MAX_PLAN_BYTES) throw new Error(`Plan ${planId} is not a readable regular file within ${MAX_PLAN_BYTES} bytes.`);
+      if (!constants.O_NOFOLLOW) {
+        const current = await lstat(path);
+        if (!current.isFile() || !sameFileVersion(current, info)) throw new Error(`Plan ${planId} changed while it was opened.`);
+      }
+      const bytes = Buffer.allocUnsafe(info.size);
+      let length = 0;
+      while (length < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, length, bytes.length - length, length);
+        if (bytesRead === 0) throw new Error(`Plan ${planId} was cut short while it was read.`);
+        length += bytesRead;
+      }
+      const final = await handle.stat();
+      if (info.size !== final.size || info.mtimeMs !== final.mtimeMs) throw new Error(`Plan ${planId} changed while it was read.`);
+      let raw: unknown;
+      try {
+        raw = JSON.parse(bytes.toString("utf8"));
+      } catch (error) {
+        throw new Error(`Plan ${planId} is not valid JSON.`, { cause: error });
+      }
+      const parsed = planSchema.safeParse(raw);
+      if (!parsed.success || parsed.data.plan_id !== planId) throw new Error(`Plan ${planId} is malformed.`);
+      return parsed.data;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /**
+   * Plan IDs of the top-level `<id>.json` files. Directories are never entered, so the lock directory (`.locks`) and the
+   * lineage store (`lineage/`, with its own `.locks`) are never listed, loaded or pruned as plans.
+   */
   private async *planIds(): AsyncGenerator<string> {
     if (!(await this.realDirectoryExists())) return;
     const directory = await opendir(this.plansDir).catch((error: unknown) => {
@@ -708,6 +1049,7 @@ export class PlanLedger {
     });
     if (!directory) return;
     for await (const entry of directory) {
+      if (entry.name === LINEAGE_DIR_NAME || entry.name === LOCKS_DIR_NAME) continue;
       if (!entry.isFile() || !entry.name.endsWith(PLAN_SUFFIX)) continue;
       const id = entry.name.slice(0, -PLAN_SUFFIX.length);
       if (SAFE_PLAN_ID.test(id)) yield id;
@@ -733,12 +1075,25 @@ export class PlanLedger {
     updater: (plan: PersistedPlanRecord) => PersistedPlanRecord | void,
     extraSecrets: string[] = [],
   ): Promise<PersistedPlanRecord | undefined> {
+    return this.updateStoredPlan(planId, updater, extraSecrets, false);
+  }
+
+  /**
+   * `updatePlan`; with `strict`, the plan is read by `loadPlanStrict`, so only a plan that provably does not exist is a no-op and
+   * any read failure rejects.
+   */
+  private async updateStoredPlan(
+    planId: string,
+    updater: (plan: PersistedPlanRecord) => PersistedPlanRecord | void,
+    extraSecrets: string[],
+    strict: boolean,
+  ): Promise<PersistedPlanRecord | undefined> {
     assertPlanId(planId);
     // Nothing to update: do not create the ledger (or its lock directory) just to find that out.
     if (!(await this.realDirectoryExists())) return undefined;
     // The read, the update and the write all happen while the plan is locked against other processes.
     return this.exclusive(planId, async () => {
-      const previous = await this.loadPlan(planId);
+      const previous = strict ? await this.loadPlanStrict(planId) : await this.loadPlan(planId);
       if (!previous) return undefined;
       const plan = updater(previous) ?? previous;
       if (plan.plan_id !== planId) throw new Error("Cannot change a plan ID during an update.");
@@ -779,6 +1134,41 @@ export class PlanLedger {
   }
 
   /**
+   * After orphan reconciliation marked `record` (a job whose orchestrator died) failed: marks its plan node failed as well, but
+   * only while that job is still the node's latest attempt and the node still says it is queued or running. A newer attempt, a
+   * node that already reached a terminal status, an unknown plan or subtask, and a record that is not terminal are left alone,
+   * so the call is idempotent and can never overwrite a live retry. Returns whether the node changed.
+   *
+   * F15: in the same write, every review-round hold of the interrupted job is given back (as `releaseReviewRound` with its job ID
+   * would): the job never recorded a verdict (its node was still queued or running), so the round it held was never spent. A
+   * version another job still holds stays reserved. `maxRounds` only decides whether a `refused` flag is cleared. F9 (R2): when a
+   * newer attempt already replaced the job as the node's latest, the job's holds are still given back (the node is untouched);
+   * the call then reports a change only if a hold was released.
+   */
+  async reconcileInterruptedJob(
+    record: Pick<JobRecord, "job_id" | "status" | "plan_id" | "subtask_id" | "finished_at">, maxRounds: number = DEFAULT_MAX_REVIEW_ROUNDS,
+  ): Promise<boolean> {
+    const { plan_id: planId, subtask_id: subtaskId } = record;
+    if (planId === undefined || subtaskId === undefined || !SAFE_PLAN_ID.test(planId) || record.status !== "failed") return false;
+    let changed = false;
+    await this.updatePlan(planId, (plan) => {
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      if (!node) return;
+      // F9 (R2): a newer attempt replacing the node's latest job never traps the interrupted job's review holds: they are given
+      // back before the latest-attempt check (the node itself is left alone).
+      if (latestJobId(node.state) !== record.job_id) {
+        if (releaseJobReviewHolds(plan, record.job_id, maxRounds)) changed = true;
+        return;
+      }
+      if (node.state.status !== undefined && node.state.status !== "queued" && node.state.status !== "running") return;
+      node.state = { ...node.state, status: "failed", updated_at: record.finished_at ?? new Date().toISOString() };
+      releaseJobReviewHolds(plan, record.job_id, maxRounds);
+      changed = true;
+    });
+    return changed;
+  }
+
+  /**
    * Reserves the review round an artifact version needs, under the plan's cross-process lock. A version that already holds a
    * round (a duplicate launch, a restart, or a parallel reviewer of the same artifact) gets the same round back, so repeated
    * launches never mint extra rounds. A new version beyond the cap (`defaults.max_review_rounds`, tightened by the plan's
@@ -788,11 +1178,12 @@ export class PlanLedger {
    */
   async reserveReviewRound(
     planId: string, artifactId: string, versionKey: string, maxRounds: number = DEFAULT_MAX_REVIEW_ROUNDS,
-    opts: { reviewerId?: string; upstreamId?: string; jobId?: string } = {},
+    opts: { reviewerId?: string; upstreamId?: string; jobId?: string; bonusRound?: boolean } = {},
   ): Promise<ReviewRoundReservation | undefined> {
     let outcome: ReviewRoundReservation | undefined;
     await this.updatePlan(planId, (plan) => {
-      const cap = effectiveRoundCap(plan, maxRounds);
+      // `bonusRound`: the artifact's review lineage granted its single earned confirmation round, one past the plan's cap.
+      const cap = effectiveRoundCap(plan, maxRounds) + (opts.bonusRound === true ? 1 : 0);
       const rounds = plan.review_rounds ??= Object.create(null) as Record<string, ReviewRoundEntry>;
       const entry = Object.hasOwn(rounds, artifactId) ? rounds[artifactId] : { versions: [] };
       const known = entry.versions.indexOf(versionKey);
@@ -827,33 +1218,24 @@ export class PlanLedger {
    * Undoes a reservation that was never used because the run was refused afterwards (a capacity rejection must not spend a round).
    * With a `jobId`, only that admission's hold is removed, and the version itself only when no other admitted job (a peer reviewer
    * of the same artifact) holds it; without one, the newest version is removed as before.
+   *
+   * M9: a plan whose file provably does not exist has no hold to give back (a no-op); any other read failure rejects, so the caller
+   * keeps its pending-release marker and retries instead of forgetting a hold that is still in the plan.
    */
   async releaseReviewRound(
     planId: string, artifactId: string, versionKey: string, jobId?: string, maxRounds: number = DEFAULT_MAX_REVIEW_ROUNDS,
   ): Promise<void> {
-    await this.updatePlan(planId, (plan) => {
+    await this.updateStoredPlan(planId, (plan) => {
       const rounds = plan.review_rounds;
       const entry = rounds && Object.hasOwn(rounds, artifactId) ? rounds[artifactId] : undefined;
       if (!entry) return;
       if (jobId === undefined) {
         if (entry.versions.at(-1) === versionKey && (entry.holders?.[versionKey]?.length ?? 0) === 0) entry.versions.pop();
-      } else {
-        const holders = entry.holders && Object.hasOwn(entry.holders, versionKey) ? entry.holders[versionKey] : undefined;
-        if (!holders) return;
-        const remaining = holders.filter((holder) => holder !== jobId);
-        if (remaining.length > 0) {
-          entry.holders![versionKey] = remaining;
-          return;
-        }
-        delete entry.holders![versionKey];
-        if (Object.keys(entry.holders!).length === 0) delete entry.holders;
-        entry.versions = entry.versions.filter((version) => version !== versionKey);
+      } else if (!releaseVersionHolder(entry, versionKey, jobId)) {
+        return;
       }
-      // `refused` records that a new version was turned away because every round was spent. A round that was only held for a
-      // reservation that has now been given back never really spent the budget: the flag is recomputed from the rounds that remain,
-      // so a rolled-back reservation cannot leave the artifact out of rounds for good.
-      if (entry.refused === true && entry.versions.length < effectiveRoundCap(plan, maxRounds)) delete entry.refused;
-    });
+      clearRefusedBelowCap(plan, entry, maxRounds);
+    }, [], true);
   }
 
   /**
@@ -921,8 +1303,16 @@ export class PlanLedger {
     return this.updatePlan(planId, (plan) => upsertIntegration(plan, snapshot));
   }
 
+  /**
+   * Removes expired plans (past `expires_at` or older than `retentionDays`), then the oldest ones while the ledger exceeds
+   * `maxTotalBytes`. `activePlanIds` are never removed. A plan whose `context_id` is in `activeContextIds` (its task still has
+   * recent jobs) never counts as expired, so a multi-hour workstream keeps its plan and review-round state; it can still be
+   * removed under the size cap like any other plan. With `contextScanComplete: false` (the scan behind `activeContextIds` could not
+   * read every job), no plan with a `context_id` counts as expired at all: an unknown context is never judged idle.
+   */
   async pruneOldPlans(opts: {
-    retentionDays: number; maxTotalBytes: number; activePlanIds?: ReadonlySet<string>; now?: number;
+    retentionDays: number; maxTotalBytes: number; activePlanIds?: ReadonlySet<string>; activeContextIds?: ReadonlySet<string>;
+    contextScanComplete?: boolean; now?: number;
   }): Promise<{ removed: number; freedBytes: number }> {
     const now = opts.now ?? Date.now();
     const candidates: Array<{ id: string; info: Stats; date: number; expired: boolean }> = [];
@@ -940,8 +1330,10 @@ export class PlanLedger {
       if (activeIds.has(id.toLowerCase())) continue;
       const plan = await this.loadPlan(id);
       const date = planTimestamp(plan, info.mtimeMs);
-      const expired = (timestamp(plan?.expires_at) ?? Infinity) <= now ||
-        (opts.retentionDays > 0 && now - date > opts.retentionDays * DAY_MS);
+      const contextActive = plan?.context_id !== undefined &&
+        (opts.contextScanComplete === false || opts.activeContextIds?.has(plan.context_id) === true);
+      const expired = !contextActive && ((timestamp(plan?.expires_at) ?? Infinity) <= now ||
+        (opts.retentionDays > 0 && now - date > opts.retentionDays * DAY_MS));
       candidates.push({ id, date, info, expired });
     }
     candidates.sort((a, b) => Number(b.expired) - Number(a.expired) || a.date - b.date || a.id.localeCompare(b.id));
@@ -1003,6 +1395,46 @@ function addHolder(entry: ReviewRoundEntry, versionKey: string, jobId: string, a
 }
 
 /**
+ * Removes `jobId` from the holders of `versionKey`; the version itself is removed once no holder remains (an untracked placeholder
+ * is never removed). Returns true only when the version was removed.
+ */
+function releaseVersionHolder(entry: ReviewRoundEntry, versionKey: string, jobId: string): boolean {
+  const holders = entry.holders && Object.hasOwn(entry.holders, versionKey) ? entry.holders[versionKey] : undefined;
+  if (!holders) return false;
+  const remaining = holders.filter((holder) => holder !== jobId);
+  if (remaining.length > 0) {
+    entry.holders![versionKey] = remaining;
+    return false;
+  }
+  delete entry.holders![versionKey];
+  if (Object.keys(entry.holders!).length === 0) delete entry.holders;
+  entry.versions = entry.versions.filter((version) => version !== versionKey);
+  return true;
+}
+
+/**
+ * `refused` records that a new version was turned away because every round was spent. A round that was only held for a
+ * reservation that has now been given back never really spent the budget: the flag is recomputed from the rounds that remain,
+ * so a rolled-back reservation cannot leave the artifact out of rounds for good.
+ */
+function clearRefusedBelowCap(plan: PersistedPlanRecord, entry: ReviewRoundEntry, maxRounds: number): void {
+  if (entry.refused === true && entry.versions.length < effectiveRoundCap(plan, maxRounds)) delete entry.refused;
+}
+
+/** F15: gives back every review-round hold `jobId` (an interrupted job that recorded no verdict) has on any artifact of `plan`. */
+function releaseJobReviewHolds(plan: PersistedPlanRecord, jobId: string, maxRounds: number): boolean {
+  let released = false;
+  for (const entry of Object.values(plan.review_rounds ?? {})) {
+    const held = Object.entries(entry.holders ?? {}).filter(([, holders]) => holders.includes(jobId)).map(([versionKey]) => versionKey);
+    let removed = false;
+    for (const versionKey of held) removed = releaseVersionHolder(entry, versionKey, jobId) || removed;
+    if (removed) clearRefusedBelowCap(plan, entry, maxRounds);
+    released ||= removed;
+  }
+  return released;
+}
+
+/**
  * Review rounds the plan's artifacts get: `maxRounds` (`defaults.max_review_rounds`), tightened by the workflow tier's repair
  * allowance (one initial review plus `repair_allowance` repair rounds) when the plan carries a policy.
  */
@@ -1014,12 +1446,34 @@ export function effectiveRoundCap(plan: Pick<PersistedPlanRecord, "workflow_poli
 
 const versionKeyOf = (seen: ReviewedUpstream): string => [seen.job_id ?? "", seen.result_commit ?? "", seen.artifact_fingerprint ?? ""].join("|");
 
+/**
+ * Combined set version key for the cross-deliverable `coherence` review: captures every non-review upstream artifact it read,
+ * sorted deterministically, so changing any one deliverable produces a new set version while leaving all unchanged keeps the same key.
+ */
+export function coherenceSetVersionKey(
+  nodes: Readonly<Record<string, PersistedPlanNode>>,
+  reviewed: Readonly<Record<string, ReviewedUpstream>>,
+): string {
+  const pairs: string[] = [];
+  for (const [upstreamId, seen] of Object.entries(reviewed)) {
+    const upstream = Object.hasOwn(nodes, upstreamId) ? nodes[upstreamId] : undefined;
+    if (!upstream || isReviewNode(upstream)) continue;
+    pairs.push(`${logicalArtifactId(nodes, upstreamId)}=${versionKeyOf(seen)}`);
+  }
+  pairs.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return `set:${pairs.join(";")}`;
+}
+
 /** True when the reviewer's recorded, completed verdict on exactly this artifact version is not an approval. */
 function holdsFinalBlockingVerdict(plan: PersistedPlanRecord, reviewerId: string, upstreamId: string | undefined, versionKey: string): boolean {
   const reviewer = Object.hasOwn(plan.nodes, reviewerId) ? plan.nodes[reviewerId] : undefined;
   if (!reviewer || reviewer.state.status !== "completed" || reviewer.state.verdict_decision === undefined ||
     reviewer.state.verdict_decision === "approve") return false;
   const seenByReviewer = reviewer.state.reviewed_upstream ?? {};
+  // M14: a cross-deliverable coherence review's final blocking verdict is evaluated against the combined version of the whole set.
+  if (reviewerId === COHERENCE_NODE_ID && versionKey.startsWith("set:")) {
+    return coherenceSetVersionKey(plan.nodes, seenByReviewer) === versionKey;
+  }
   const candidates = upstreamId !== undefined && Object.hasOwn(seenByReviewer, upstreamId) ? [seenByReviewer[upstreamId]] : Object.values(seenByReviewer);
   return candidates.some((seen) => versionKeyOf(seen) === versionKey);
 }
@@ -1065,6 +1519,12 @@ export interface PlanProgressOptions {
   currentFingerprints?: Readonly<Record<string, string>>;
   /** `defaults.max_review_rounds`; default 3. */
   maxReviewRounds?: number;
+  /**
+   * The durable review lineages' exhaustion decision, authoritative over the plan's own round count: artifacts in `tracked` follow
+   * their lineage (listed in `exhausted` or not), so `review_exhausted`, `ready` and `next_actions` agree with admission and
+   * integration. Artifacts not tracked by a lineage keep the plan's own decision.
+   */
+  lineageExhaustion?: { tracked: readonly string[]; exhausted: readonly string[] };
 }
 
 /** Whether a dependency lets its dependents start; `blocking` means it can only change by running it again. */
@@ -1188,7 +1648,7 @@ function staleReviewReason(
     // The artifact itself changed after the verdict (an edit by a worker, a repair or the host). A caller that supplies
     // fingerprints is asking for the verifying check, so a recorded fingerprint that cannot be re-read fails closed: an
     // approval is never trusted on missing evidence. A sync caller without fingerprints (a shared checkout it cannot read) claims nothing.
-    const current = currentFingerprint(upstreamId, upstream, fingerprints);
+    const current = currentFingerprint(upstreamId, upstream, fingerprints, seen.artifact_fingerprint);
     if (seen.artifact_fingerprint !== undefined && current === undefined && fingerprints !== undefined) {
       return `Review ${id} approved ${upstreamId} at a fingerprint that can no longer be re-read, so the approval cannot be verified; re-run the review.`;
     }
@@ -1199,10 +1659,28 @@ function staleReviewReason(
   return undefined;
 }
 
-/** The artifact fingerprint of an author node right now: the caller-supplied one, else its captured worktree digest. */
+const SCOPED_FINGERPRINT_VALUE = /^s1:[a-f0-9]{64}$/;
+
+/**
+ * Key of a caller-supplied current fingerprint in ONE scheme (`s1` scoped, or `legacy` whole-tree) of an author: each recorded
+ * review is compared in its own scheme, so a legacy reviewer of an upstream never forces a valid `s1:` approval of the same
+ * upstream onto whole-tree comparison (or the other way round).
+ */
+export function fingerprintSchemeKey(upstreamId: string, recordedFingerprint: string): string {
+  return `${upstreamId}\u0000${SCOPED_FINGERPRINT_VALUE.test(recordedFingerprint) ? "s1" : "legacy"}`;
+}
+
+/**
+ * The artifact fingerprint of an author node right now, in the scheme of `recorded` when the caller supplied that scheme; else
+ * the caller-supplied one, else its captured worktree digest.
+ */
 function currentFingerprint(
-  id: string, progress: NodeProgress, fingerprints: PlanProgressOptions["currentFingerprints"],
+  id: string, progress: NodeProgress, fingerprints: PlanProgressOptions["currentFingerprints"], recorded?: string,
 ): string | undefined {
+  if (fingerprints !== undefined && recorded !== undefined) {
+    const schemed = fingerprintSchemeKey(id, recorded);
+    if (Object.hasOwn(fingerprints, schemed)) return fingerprints[schemed];
+  }
   if (fingerprints !== undefined && Object.hasOwn(fingerprints, id)) return fingerprints[id];
   return progress.job?.worktree?.artifact_digest ?? progress.state.artifact_digest;
 }
@@ -1428,6 +1906,32 @@ export function isReviewNode(node: Pick<PersistedPlanNode, "output" | "mode" | "
 const MAX_ARTIFACT_CHAIN = 16;
 
 /**
+ * The write producers a review node reviews: its direct write upstreams, plus those behind readonly intermediaries or earlier
+ * reviews, walking every producer edge (`depends_on`, `inputs`, `cwd_from`, judged candidates) transitively, exactly like the
+ * runner's admission, so `ready`, stale-review reruns and integration suggestions agree with what admission would refuse.
+ * Bounded naturally by the plan's own node count via `visited` (O(V + E)), so valid chains of any length are resolved completely.
+ */
+export function reviewedWriteProducers(nodes: Readonly<Record<string, PersistedPlanNode>>, reviewId: string): string[] {
+  const start = Object.hasOwn(nodes, reviewId) ? nodes[reviewId] : undefined;
+  if (!start) return [];
+  const producers: string[] = [];
+  const pending = [...producersOf(start)];
+  const visited = new Set<string>([reviewId]);
+  for (let next = 0; next < pending.length; next++) {
+    const id = pending[next];
+    if (visited.has(id) || !Object.hasOwn(nodes, id)) continue;
+    visited.add(id);
+    const node = nodes[id];
+    if (node.mode !== "write" || isReviewNode(node)) {
+      pending.push(...producersOf(node));
+      continue;
+    }
+    producers.push(id);
+  }
+  return producers;
+}
+
+/**
  * The logical artifact a node belongs to. A repair node that depends on review nodes continues the artifact those reviews
  * checked, so every review round of one change (author, repair, repair again) shares one round budget under the author's ID.
  */
@@ -1462,12 +1966,21 @@ function exhaustedReviews(
       continue;
     }
     if (entry.versions.length < cap) continue;
-    const latestJob = entry.versions.at(-1)?.split("|")[0];
-    const reviews = [...nodes.values()].filter(({ node }) => isReviewNode(node) &&
-      (node.depends_on ?? []).some((dep) => logicalArtifactId(plan.nodes, dep) === artifactId));
+    const latestVersion = entry.versions.at(-1);
+    const latestJob = latestVersion?.split("|")[0];
+    const reviews = [...nodes.values()].filter(({ node }) => {
+      if (!isReviewNode(node)) return false;
+      if (artifactId === COHERENCE_NODE_ID) return node.id === COHERENCE_NODE_ID;
+      if (node.id === COHERENCE_NODE_ID) return false;
+      // M33: match transitive write producers (author -> r1 -> ... -> r65 -> review) identically to admission and exhaustedReviewOf.
+      const reviewed = [...(node.depends_on ?? []), ...reviewedWriteProducers(plan.nodes, node.id)];
+      return reviewed.some((dep) => logicalArtifactId(plan.nodes, dep) === artifactId);
+    });
     const blocking = reviews.some(({ node, state }) => stale.has(node.id) ||
       (state.verdict_decision !== undefined && state.verdict_decision !== "approve" &&
-        Object.values(state.reviewed_upstream ?? {}).some((seen) => seen.job_id === latestJob)));
+        (artifactId === COHERENCE_NODE_ID && latestVersion?.startsWith("set:")
+          ? coherenceSetVersionKey(plan.nodes, state.reviewed_upstream ?? {}) === latestVersion
+          : Object.values(state.reviewed_upstream ?? {}).some((seen) => seen.job_id === latestJob))));
     if (blocking) exhausted.push(artifactId);
   }
   return exhausted;
@@ -1479,7 +1992,19 @@ export function computePlanProgress(
   const { nodes, stalled } = overlayNodes(plan.plan_id, plan.nodes, plan.node_order, jobsById);
   const stale = staleReviews(nodes, options.currentFingerprints);
   const cap = effectiveRoundCap(plan, options.maxReviewRounds);
-  const reviewExhausted = exhaustedReviews(plan, nodes, stale, cap);
+  const reviewExhausted = applyLineageExhaustion(exhaustedReviews(plan, nodes, stale, cap), options.lineageExhaustion);
+  // A review of an exhausted artifact (or an exhausted cross-deliverable review itself) is an escalation, never a ready run. The
+  // artifact is found through the same transitive producer walk admission uses, so a review behind a readonly intermediary (or an
+  // earlier review) of an exhausted write producer is never ready either.
+  const exhaustedReviewOf = (node: PersistedPlanNode): string | undefined => {
+    if (!isReviewNode(node)) return undefined;
+    if (reviewExhausted.includes(node.id)) return node.id;
+    // The cross-deliverable coherence review is its own artifact with its own lineage (the runner never reserves it in a
+    // deliverable's lineage), so only that lineage's exhaustion blocks it, never one exhausted deliverable upstream.
+    if (node.id === COHERENCE_NODE_ID) return undefined;
+    const reviewed = [...(node.depends_on ?? []), ...reviewedWriteProducers(plan.nodes, node.id)];
+    return reviewed.map((dep) => logicalArtifactId(plan.nodes, dep)).find((id) => reviewExhausted.includes(id));
+  };
   const staleIds: ReadonlySet<string> = new Set(stale.keys());
   const progress: PlanProgressSummary = {
     plan_id: plan.plan_id, total_nodes: nodes.size, completed_nodes: 0, running_nodes: 0, queued_nodes: 0,
@@ -1537,7 +2062,7 @@ export function computePlanProgress(
         progress.unintegrated.push(id);
         // A blind-judge result must be resolved to a selected job before proposing integration.
         if (jobId !== undefined && (tournament === undefined || (integration === "staged" && !pendingJudges.has(tournament))) &&
-          !reviewBlocked.has(id) && state.contract !== "invalid" &&
+          !reviewBlocked.has(id) && state.contract !== "invalid" && !reviewExhausted.includes(logicalArtifactId(plan.nodes, id)) &&
           worktree?.artifact_status !== "failed" && worktree?.artifact_status !== "incomplete") {
           integrationJobs.add(jobId);
         }
@@ -1559,14 +2084,17 @@ export function computePlanProgress(
       if (prerequisite.blocking && nodes.has(dep)) failedBlocking.add(dep);
       if (prerequisite.reason !== undefined) reasons.push(prerequisite.reason);
     }
+    const exhaustedArtifact = exhaustedReviewOf(node);
+    if (exhaustedArtifact !== undefined) {
+      reasons.push(`REVIEW_EXHAUSTED: artifact ${JSON.stringify(exhaustedArtifact)} is out of review rounds with open blockers; escalate to the user.`);
+    }
     if (reasons.length > 0) progress.blocked[id] = reasons;
     else progress.ready.push(id);
   }
 
   // A stale review is suggested again once its own prerequisites hold; until then its dependents' reasons say why.
   // No rerun is proposed for a review of an artifact that is out of rounds: that is an escalation, not a retry.
-  const rerunnable = [...stale.keys()].filter((id) =>
-    !(nodes.get(id)!.node.depends_on ?? []).some((dep) => reviewExhausted.includes(logicalArtifactId(plan.nodes, dep))) &&
+  const rerunnable = [...stale.keys()].filter((id) => exhaustedReviewOf(nodes.get(id)!.node) === undefined &&
     (nodes.get(id)!.node.depends_on ?? []).every((dep) => edgePrerequisiteOf(nodes.get(id)!.node, dep, nodes, stale).satisfied));
   const runLimit = MAX_NEXT_ACTIONS - Number(integrationJobs.size > 0);
   for (const id of progress.ready.slice(0, runLimit)) {
@@ -1588,5 +2116,13 @@ export function computePlanProgress(
       [artifactId, { round: Math.min(entry.versions.length, cap), max_rounds: cap }]));
     progress.review_exhausted = reviewExhausted;
   }
+  if (reviewExhausted.length > 0 || options.lineageExhaustion !== undefined) progress.review_exhausted = reviewExhausted;
   return progress;
+}
+
+/** Overlays the lineages' decision (M33): tracked artifacts follow their lineage; untracked ones keep the plan's own verdict. */
+function applyLineageExhaustion(fromPlan: string[], lineage: PlanProgressOptions["lineageExhaustion"]): string[] {
+  if (!lineage) return fromPlan;
+  const tracked = new Set(lineage.tracked);
+  return [...new Set([...fromPlan.filter((id) => !tracked.has(id)), ...lineage.exhausted])];
 }

@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Durable Review Lineage Convergence (`LineageLedger`, Ceiling-4, Early Stops S1/S2)**: per-artifact durable lineage ledger (`src/runtime/lineage-ledger.ts`) surviving restarts and plan boundaries with `defaults.max_review_rounds` base rounds plus at most one earned cross-vendor confirmation round (absolute ceiling 4), `no_op_repair` (S1) and `stalled` (S2) early stops, lossless scoped `s1:` artifact fingerprinting, fail-closed `orch_integrate` gating (for both planned and standalone worktree candidates, including earned confirmation round 4 satisfaction across multi-peer review nodes), and crash-recoverable pending lineage closures.
+- **VerdictSchema v2 & Pure Convergence Contracts**: canonical finding IDs (`finding_id`), `provenance` (`regression` | `preexisting` | `repair_introduced`), `closed[]` attestation, `[A1..An]` structured acceptance tracking, and round-aware normalization (`min(round)` for mixed R1+R2 reviews).
+- **Inter-Round Delta Review Packets & Attestation-Based Closure (`src/runtime/delta-packet.ts`)**: round ≥ 2 reviews receive a scoped `<delta_review_packet>` built from real Git `tree` objects (`prev_round_tree..curr_tree`, validated with `cat-file -t` and restricted by lineage/cwd pathspecs), fail-closed attested closure (unattested prior blockers stay open and veto `approve` end-to-end across `LineageLedger`, `JobRecord`, `structured.json`, `PlanLedger`, and `orch_integrate`), multi-line unified-diff secret redaction (`redactUnifiedDiffSecrets`), abort-signal propagation, and compact budget degradation without losing `UNAVAILABLE` / `TRUNCATED` notices.
+- **Right-Sized Delta Reviews (`subtasks[].delta_review`) & Class-Wide Repair Brief (`buildRepairBrief`)**: strict JSON boolean `subtasks[].delta_review` right-sizes unpinned readonly R ≥ 2 reviews from `high`/`xhigh` to `medium` on the same deep model while persisting `effort_pinned` and `base_effort` (restoring `base_effort` at runtime whenever any held lineage is on round 1 or 0 lineages resolve); `buildUnifiedDeltaReviewSubtask` and `buildRepairBrief` (grouping blockers by raw unclipped invariant key with budget-isolated `closedIds`) exported cleanly without ESM import cycles.
+- **Runtime, Adapter & Role Hardening**: improved deadline timers, polling/stall vetoes, worktree GC, orphaned `plans/.fingerprint-surfaces` pruning, `PlanLedger` crash-recovery reservation release, dual-flag Codex unknown-version subagent clamp (`agents.enabled=false` + `features.multi_agent=false`), Claude/Codex streaming and error parsing improvements, and expanded role aliases.
+- **Expanded Offline Test Suite**: grown to **91 files and 5,758 tests** (+1,106 tests over `v0.4.1`'s 4,652 in 85 files).
+
+### Fixed
+
+- Deferred `structured.json` persistence until after lineage settlement and added `unrecordReviewOutcome` rollback on finalize `EIO`, preventing stale `"approve"` artifacts on disk or ghost approvals deadlocking retries (`final_verdict`); `job-store.ts` also skips `offloadStructured` when `lineage_settlement === "incomplete"`.
+- Vetoed reviewers re-run on the same artifact version now receive a non-destructive M15 `final_verdict` refusal instead of exhausting the lineage with S1 `no_op_repair`.
+- Shared ordinal aliases (`F1`) can no longer close or shadow distinct blockers within or across lineages, while canonical `finding_id`s shared across multiple lineages close cleanly in all holding lineages.
+- Readonly `base_ref` reviews bind to `base_ref^{tree}` rather than the dirty shared checkout; `markLineageClosed` preserves live `integration_claims`; `reconcilePendingClosures` promotes crashed landed `apply` stages from `staged` to `applied` across `JobRecord`, `PlanLedger`, and lineages.
+
 ## [0.4.1] - 2026-12-01
 
 Git 2.53+/2.56+ compatibility and CI reliability patch; the offline suite now has **85 files and 4,652 tests** (+1 over `v0.4.0`).

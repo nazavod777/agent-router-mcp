@@ -46,6 +46,36 @@ const MIN_SLICING_PATHS = 3;
 const MAX_UNSLICED_PATHS = 8;
 /** An override that inherits one of these model defaults raises the preset's effort enough to be worth a hint. */
 const INHERITED_EFFORT_HINT_LEVELS: ReadonlySet<string> = new Set(["high", "xhigh"]);
+/**
+ * Words (in a scope path or title) naming a checker whose correct behavior is only the set of cases it accepts and rejects;
+ * without explicit bounds its review keeps finding "one more case" round after round.
+ */
+const BOUNDED_CHECKER_WORDS: ReadonlySet<string> = new Set([
+  "validator", "validators", "linter", "linters", "parser", "parsers", "guard", "guards", "classifier", "classifiers",
+]);
+/** Splits a path or title into lowercase words at separators and camelCase humps (`inputValidator.ts` -> input, validator, ts). */
+const CHECKER_WORD_SPLIT = /[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])/;
+/** At least this many acceptance criteria count as explicit bounds of a checker. */
+const MIN_BOUNDED_CHECKER_CRITERIA = 2;
+/** A single criterion that names cases, inputs, limits, examples or a concrete value already bounds the checker. */
+const CHECKER_BOUND_HINT =
+  /\b(?:accepts?|rejects?|allows?|denies|refuses?|must not|never|only|cases?|edge|boundar(?:y|ies)|inputs?|examples?|e\.g\.|valid|invalid|false (?:positive|negative)s?)\b|\d|`/i;
+/**
+ * The same bounds in Russian (accept, reject, allow, forbid, error, exception, (in)valid, empty, boundary, case, input,
+ * example). `\b` is ASCII-only in JavaScript, so Cyrillic stems are matched without it.
+ */
+const CHECKER_BOUND_HINT_RU =
+  /(?:отклон|отверг|принима|принят|допуска|допустим|разреш|запрещ|запрет|отказ|ошибк|исключ|некоррект|валид|невалид|пуст|границ|гранич|случа|входн|пример|ложн\S* срабатыв)/iu;
+/** Acceptance-ID or deliverable-tag prefixes (`[A1]`, `A1:`, `[t1]`) and a trailing `(A1)`: labels, not bounds. */
+const CRITERION_LABEL_PREFIX = /^(?:\s*(?:\[[^\]\n]{1,40}\]|A\d+\s*[:.)-])\s*)+/i;
+const CRITERION_ID_SUFFIX = /\s*\(A\d+\)\s*$/i;
+/** Headings under which a stored prompt lists acceptance criteria as "- " bullets (generated stage prompts do). */
+const PROMPT_ACCEPTANCE_HEADING = /^(?:Acceptance criteria|Acceptance):\s*$/i;
+/** A title about documentation or copy rather than the checker itself ("Update parser documentation", "Document guard behavior"). */
+const DOCS_TASK_TITLE = /\b(?:document(?:s|ed|ing|ation)?|docs?|readme|changelog|copy(?:writing|edit\w*)?|wording|typos?)\b/i;
+/** Scope entries that hold documentation only: a docs tree, or Markdown/text files. */
+const DOCS_ROOTS: ReadonlySet<string> = new Set(["docs", "doc", "documentation"]);
+const DOCS_FILE = /(?:\.(?:md|mdx|markdown|rst|adoc|txt)|(?:^|\/)(?:readme|changelog|license|notice)(?:\.[a-z]+)?)$/i;
 
 /** Which part of an upstream job's result a downstream subtask receives. */
 export interface ArtifactInputEdge {
@@ -97,11 +127,24 @@ export interface PlanSubtaskInput {
    * and an explicit `override.model` / `override.effort` always wins.
    */
   complexity?: SubtaskComplexity;
+  /**
+   * A round >= 2 delta re-review (see `buildDeltaReviewSubtasks`): a readonly subtask without `override.effort` keeps its deep
+   * model but runs a "high"/"xhigh" effort at "medium". Round 1 (unset or false) keeps the exempt review roles untouched.
+   */
+  delta_review?: boolean;
 }
 
 export const COMPLEXITY_LEVELS = ["fast", "standard", "deep"] as const satisfies readonly SubtaskComplexity[];
 /** Roles that judge other work: they are never routed to a lighter tier, whatever the caller's complexity says. */
 export const COMPLEXITY_EXEMPT_ROLES: ReadonlySet<string> = new Set(["review", "spec_review", "security", "judge"]);
+/** Effort a delta re-review runs at instead of "high"/"xhigh" (same model, never a lighter tier). */
+export const DELTA_REVIEW_EFFORT = "medium";
+const DELTA_RIGHT_SIZED_EFFORTS: ReadonlySet<string> = new Set(["high", "xhigh"]);
+
+/** A delta re-review's effort: "high"/"xhigh" becomes `DELTA_REVIEW_EFFORT` when the model supports it; anything else is kept. */
+export function rightSizedDeltaEffort(effort: string, supported: readonly string[]): string {
+  return DELTA_RIGHT_SIZED_EFFORTS.has(effort) && supported.includes(DELTA_REVIEW_EFFORT) ? DELTA_REVIEW_EFFORT : effort;
+}
 
 export const MAX_SHARDS = 8;
 export const MAX_CANDIDATES = 4;
@@ -180,6 +223,16 @@ export interface PlanPreviewItem {
   /** Requirements the row's envelope lacks (for example "read_scope: host_readable"); present with `blocked_reason`. */
   missing_capabilities?: string[];
   selection_source: SelectionSource;
+  /**
+   * Present (true) only when the subtask set `override.effort`: the runner then keeps that effort on a round >= 2 delta re-review.
+   * A model- or harness-only override (`selection_source: "override"` alone) does not pin the effort.
+   */
+  effort_pinned?: true;
+  /**
+   * F10a: present only on a `delta_review` row whose routed effort was right-sized (for example "high" -> "medium"): the runner
+   * restores it when the review still holds a lineage on its exhaustive round 1.
+   */
+  base_effort?: string;
   harness_auth_status?: HarnessHealth["auth_status"];
   harness_installed?: boolean;
   is_stale: boolean;
@@ -472,6 +525,10 @@ const en = {
     `review_slicing — readonly review ${id} covers ${paths} scope paths across ${subsystems} subsystem${subsystems === 1 ? "" : "s"}; ` +
     `consider ${sliceIds.length} disjoint slices (${sliceIds.join(", ")}) plus ${id}.invariants for the cross-slice verdict (see suggested_slicing). ` +
     "Advisory only: the plan stays launchable",
+  boundedCheckerScope: (id: string, checker: string) =>
+    `bounded_checker_scope — ${id} builds or reviews a ${checker}, but its acceptance criteria do not bound it; list the concrete ` +
+    "cases it must accept and reject (inputs, edge cases, known false positives) so review rounds do not keep widening it. " +
+    "Advisory only: the plan stays launchable",
 };
 
 const ru: typeof en = {
@@ -567,6 +624,10 @@ const ru: typeof en = {
     `review_slicing — readonly-ревью ${id} охватывает ${paths} путей scope (подсистем: ${subsystems}); ` +
     `рассмотрите ${sliceIds.length} непересекающихся срезов (${sliceIds.join(", ")}) и узел ${id}.invariants для общего вердикта (см. suggested_slicing). ` +
     "Только совет: план остаётся запускаемым",
+  boundedCheckerScope: (id, checker) =>
+    `bounded_checker_scope — ${id} создаёт или проверяет ${checker}, но критерии приёмки его не ограничивают; перечислите конкретные ` +
+    "случаи, которые он должен принимать и отклонять (входные данные, граничные случаи, известные ложные срабатывания), чтобы раунды ревью не расширяли его снова и снова. " +
+    "Только совет: план остаётся запускаемым",
 };
 
 const messages = { en, ru };
@@ -595,6 +656,8 @@ interface Selection extends Candidate {
   effortInherited: boolean;
   /** Effort the preset gives this role, when the preset has the role; what an override that omits effort drops. */
   presetRoleEffort?: string;
+  /** F10a: the routed effort a `delta_review` row right-sized away (absent when nothing was right-sized). */
+  baseEffort?: string;
 }
 
 function isUsable(config: ConfigSnapshot, modelId: string): Candidate | undefined {
@@ -1020,14 +1083,18 @@ function selectModel(
   if (active) notes.push(text.recentFailure(active, false));
   const presetEffort = presetCandidate && presetCandidate.modelId === base.modelId ? role?.effort : undefined;
   const keptEffort = presetEffort ?? preservedEffort;
+  const routedEffort = keptEffort ?? base.model.default_effort;
   const effort = override.effort !== undefined
     ? requireEffort(base, override.effort, subtask.id)
-    : keptEffort ?? base.model.default_effort;
+    : subtask.delta_review === true && mode === "readonly" ? rightSizedDeltaEffort(routedEffort, base.model.efforts) : routedEffort;
   if (override.effort !== undefined) source = "override";
+  // F10a: a right-sized delta row keeps its routed effort, so a run that still holds a round-1 lineage can restore it.
+  const rightSized = override.effort === undefined && subtask.delta_review === true && mode === "readonly" && effort !== routedEffort;
   return {
     ...base, effort, source, notes,
     effortInherited: override.effort === undefined && keptEffort === undefined,
     ...(presetRole ? { presetRoleEffort: presetRole.effort } : {}),
+    ...(rightSized ? { baseEffort: routedEffort } : {}),
   };
 }
 
@@ -1652,6 +1719,10 @@ function validateCounts(subtask: PlanSubtaskInput): void {
   }
   if (subtask.complexity !== undefined && !(COMPLEXITY_LEVELS as readonly string[]).includes(subtask.complexity)) {
     throw subtaskError(id, `complexity must be one of ${COMPLEXITY_LEVELS.join(", ")}.`, { field: "complexity", complexity: subtask.complexity });
+  }
+  if (subtask.delta_review !== undefined && typeof subtask.delta_review !== "boolean") {
+    throw new PlanPreviewError("INVALID_INPUT", `Subtask ${JSON.stringify(id)}: delta_review must be true or false.`,
+      { subtask_id: id, field: "delta_review", delta_review: subtask.delta_review });
   }
 }
 
@@ -2554,6 +2625,89 @@ function subsystemOf(pattern: string): string {
   return SUBSYSTEM_CONTAINERS.has(first) && secondIsDirectory ? `${first}/${second}` : first;
 }
 
+/** The first checker word (validator, linter, parser, guard, classifier) a scope path or title names, singular. */
+function checkerWordOf(texts: readonly string[]): string | undefined {
+  for (const text of texts) {
+    const word = text.split(CHECKER_WORD_SPLIT).map((part) => part.toLowerCase()).find((part) => BOUNDED_CHECKER_WORDS.has(part));
+    if (word) return word.replace(/s$/, "");
+  }
+  return undefined;
+}
+
+/** The "- " bullets a stored prompt lists under an "Acceptance criteria:" or "Acceptance:" heading. */
+function promptAcceptanceCriteria(prompt: string | undefined): string[] {
+  if (!prompt) return [];
+  const criteria: string[] = [];
+  let inList = false;
+  for (const line of prompt.split(/\r?\n/)) {
+    if (PROMPT_ACCEPTANCE_HEADING.test(line.trim())) inList = true;
+    else if (inList && line.startsWith("- ")) criteria.push(line.slice(2));
+    else inList = false;
+  }
+  return criteria;
+}
+
+/** A criterion without its acceptance-ID or deliverable-tag labels, so `[A1]` never counts as a concrete value. */
+function criterionBody(criterion: string): string {
+  return criterion.replace(CRITERION_LABEL_PREFIX, "").replace(CRITERION_ID_SUFFIX, "").trim();
+}
+
+function isBoundingCriterion(criterion: string): boolean {
+  return CHECKER_BOUND_HINT.test(criterion) || CHECKER_BOUND_HINT_RU.test(criterion);
+}
+
+function isDocsScopeEntry(entry: string): boolean {
+  const path = normalizeScopePattern(entry);
+  return path !== "" && (DOCS_ROOTS.has(path.split("/")[0].toLowerCase()) || DOCS_FILE.test(path));
+}
+
+/** A documentation or copy task: a docs-only scope, or a docs title with no scope outside documentation. */
+function isDocsOnlyTask(subtask: Pick<PlanSubtaskInput, "title" | "scope">): boolean {
+  const scope = (subtask.scope ?? []).filter((entry) => normalizeScopePattern(entry) !== "");
+  if (scope.length > 0 && scope.every(isDocsScopeEntry)) return true;
+  return scope.length === 0 && DOCS_TASK_TITLE.test(subtask.title);
+}
+
+/**
+ * The checker a write or review subtask works on when its effective acceptance criteria leave it unbounded: none, or a
+ * single criterion that names no case, input, limit, example or concrete value (English or Russian). Effective criteria
+ * are the subtask's own, those its stored prompt lists (generated stage prompts embed them) and `inheritedCriteria` (a
+ * generated node's workflow criteria). Documentation and copy tasks are skipped. Advisory only; it never blocks the plan.
+ */
+function unboundedCheckerOf(
+  subtask: Pick<PlanSubtaskInput, "title" | "scope" | "acceptance" | "task_type" | "prompt">, mode: RunMode,
+  inheritedCriteria: readonly string[] = [],
+): string | undefined {
+  const role = resolveRoleId(subtask.task_type);
+  if (mode !== "write" && role !== "review" && role !== "spec_review") return undefined;
+  if (isDocsOnlyTask(subtask)) return undefined;
+  const checker = checkerWordOf([...(subtask.scope ?? []), subtask.title]);
+  if (!checker) return undefined;
+  const raw = [...(subtask.acceptance ?? []), ...promptAcceptanceCriteria(subtask.prompt), ...inheritedCriteria];
+  const criteria = [...new Set(raw.map(criterionBody).filter(Boolean))];
+  if (criteria.length >= MIN_BOUNDED_CHECKER_CRITERIA) return undefined;
+  return criteria.some(isBoundingCriterion) ? undefined : checker;
+}
+
+/**
+ * Acceptance criteria a workflow contributes to a specific generated node: shared workflow criteria always apply; in
+ * `per_deliverable` layouts each deliverable's nodes inherit only their own deliverable's criteria (while `coherence`
+ * and `unified` nodes inherit all deliverables' criteria).
+ */
+function workflowCriteriaForNode(workflow: WorkflowSpec | undefined, nodeId: string): string[] {
+  if (!workflow) return [];
+  const shared = workflow.acceptance ?? [];
+  const deliverables = Array.isArray(workflow.deliverables) ? workflow.deliverables : [];
+  if (deliverables.length === 0) return [...shared];
+  if (workflow.layout === "unified" || nodeId === "coherence") {
+    return [...shared, ...deliverables.flatMap((entry) => entry.acceptance ?? [])];
+  }
+  const dot = nodeId.indexOf(".");
+  const prefix = dot > 0 ? nodeId.slice(0, dot) : undefined;
+  const own = prefix ? deliverables.find((entry) => entry.id === prefix)?.acceptance ?? [] : [];
+  return [...shared, ...own];
+}
+
 /** Roles whose readonly runs judge existing work; "audit" is accepted by name because it is not a registered role. */
 function isSliceableReviewRole(taskType: string): boolean {
   const role = resolveRoleId(taskType);
@@ -3114,6 +3268,10 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     if (slicing) {
       warnings.push(text.reviewSlicing(subtask.id, slicing.paths, slicing.subsystems, slicing.advice.slices.map((slice) => slice.id)));
     }
+    const unboundedChecker = unboundedCheckerOf(
+      subtask, mode, subtask.workflowNode ? workflowCriteriaForNode(input.workflow, subtask.origin) : [],
+    );
+    if (unboundedChecker) warnings.push(text.boundedCheckerScope(subtask.id, unboundedChecker));
 
     const tournament = subtask.tournament;
     return {
@@ -3144,6 +3302,8 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
         launchable: false as const, blocked_reason: "CAPABILITY_MISMATCH" as const, missing_capabilities: [...capability.missing],
       } : {}),
       selection_source: selection.source,
+      ...(subtask.override?.effort !== undefined ? { effort_pinned: true as const } : {}),
+      ...(selection.baseEffort !== undefined ? { base_effort: selection.baseEffort } : {}),
       ...(harnessHealth ? { harness_auth_status: harnessHealth.auth_status, harness_installed: harnessHealth.installed } : {}),
       is_stale: selection.model.is_stale,
       pros: shorten(selection.model.strengths[0]),

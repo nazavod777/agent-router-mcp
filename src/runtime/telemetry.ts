@@ -1,4 +1,4 @@
-import { lstat, opendir, realpath } from "node:fs/promises";
+import { lstat, opendir, readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createSecretRedactor } from "../logging.js";
 import type {
@@ -349,29 +349,398 @@ function executableName(token: string): string {
   return base.replace(/\.(?:exe|cmd|bat)$/i, "");
 }
 
+/** Shells whose `-c` argument is the real command (`bash -lc '...'`, `sh -c "..."`). */
+const WRAPPER_SHELLS: ReadonlySet<string> = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+/** A shell option cluster that ends the options with `-c` (`-c`, `-lc`, `-ic`, `-lic`, `-ec`). */
+const SHELL_COMMAND_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
+/** `timeout` options that take a separate value (`-s KILL`, `-k 5s`). */
+const TIMEOUT_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-s", "--signal", "-k", "--kill-after"]);
+const TIMEOUT_DURATION = /^\d+(?:\.\d+)?[smhd]?$/;
+/** Unwrapping stops after this many layers, so a crafted command line costs bounded work. */
+const MAX_UNWRAP_DEPTH = 8;
+/** Only this much of a command line is ever parsed. */
+const MAX_PARSED_COMMAND_CHARS = 4_096;
+/** Most tokens one command line yields; the rest is ignored. */
+const MAX_SHELL_TOKENS = 256;
+const ASSIGNMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** Unquoted control operators, longest first. A newline is reported as `;`. */
+const CONTROL_OPERATORS = ["&&", "||", ";;", "|&", ";", "|", "&", "(", ")"] as const;
+/** Unquoted redirection operators, longest first. */
+const REDIRECT_OPERATORS = ["&>>", "<<<", ">>", ">|", "&>", ">&", "<<", "<>", "<&", ">", "<"] as const;
+
+/** One word of a shell command line after quote removal, or an unquoted operator. */
+export interface ShellToken {
+  text: string;
+  /** Set for an unquoted control operator (`&&`, `||`, `;`, `|`, `&`, `(`, `)`) or redirection (`>`, `>>`, `<`, `&>` ...). */
+  op?: "control" | "redirect";
+  /** A `NAME=value` word whose name was written without any quote or escape: a shell assignment, never a command. */
+  assignment?: boolean;
+  /** The word holds an unterminated quote or expansion: where it (and so the next word) really ends is unknown. */
+  uncertain?: boolean;
+}
+
+/** Result of scanning one expansion or quoted part: where it ends (exclusive), and whether it was closed before the input ended. */
+interface ScanEnd {
+  end: number;
+  closed: boolean;
+}
+
+/** End of a double-quoted string whose opening quote is at `open`: `\` escapes, and nested `$(...)`, `${...}` and backticks are skipped. */
+function doubleQuoteEnd(input: string, open: number): ScanEnd {
+  for (let index = open + 1; index < input.length; index++) {
+    const char = input[index];
+    if (char === "\\") {
+      index++;
+    } else if (char === '"') {
+      return { end: index + 1, closed: true };
+    } else if (char === "$" && (input[index + 1] === "(" || input[index + 1] === "{")) {
+      const inner = expansionEnd(input, index + 1);
+      if (!inner.closed) return inner;
+      index = inner.end - 1;
+    } else if (char === "`") {
+      const close = input.indexOf("`", index + 1);
+      if (close < 0) return { end: input.length, closed: false };
+      index = close;
+    }
+  }
+  return { end: input.length, closed: false };
+}
+
+/**
+ * End of a `$(...)` / `${...}` expansion starting at `open` (the `(` or `{`). Single-quoted, double-quoted (with their own nested
+ * expansions) and backquoted parts are skipped whole, so a `)` inside `"...")"` never ends the substitution early.
+ */
+function expansionEnd(input: string, open: number): ScanEnd {
+  const closeChar = input[open] === "(" ? ")" : "}";
+  const openChar = input[open];
+  let depth = 0;
+  for (let index = open; index < input.length; index++) {
+    const char = input[index];
+    if (char === "\\") {
+      index++;
+    } else if (char === "'") {
+      const close = input.indexOf("'", index + 1);
+      if (close < 0) return { end: input.length, closed: false };
+      index = close;
+    } else if (char === '"') {
+      const quoted = doubleQuoteEnd(input, index);
+      if (!quoted.closed) return quoted;
+      index = quoted.end - 1;
+    } else if (char === "`") {
+      const close = input.indexOf("`", index + 1);
+      if (close < 0) return { end: input.length, closed: false };
+      index = close;
+    } else if (char === openChar) {
+      depth++;
+    } else if (char === closeChar && --depth === 0) {
+      return { end: index + 1, closed: true };
+    }
+  }
+  return { end: input.length, closed: false };
+}
+
+/**
+ * Splits a command line into words and operators the way a POSIX shell would before expansion: single quotes, double quotes
+ * (with `\"`, `\\`, `\$` and `` \` `` escapes), backslash escapes, `$(...)`, `${...}` and backticks stay inside one word, so a
+ * quoted path or a multi-word value never splits into fake words. An unbalanced quote takes the rest of the line into its word.
+ * Pure parsing of a bounded prefix: nothing is executed or expanded.
+ */
+export function tokenizeShell(text: string): ShellToken[] {
+  const input = text.slice(0, MAX_PARSED_COMMAND_CHARS);
+  const tokens: ShellToken[] = [];
+  let word = "";
+  let inWord = false;
+  let quoted = false;
+  /** False once a quote or escape appeared before the first `=` (a quoted name is never an assignment). */
+  let plainName = true;
+  let equalsAt = -1;
+  let uncertain = false;
+  const flush = () => {
+    if (inWord && tokens.length < MAX_SHELL_TOKENS) {
+      const assignment = equalsAt > 0 && plainName && ASSIGNMENT_NAME.test(word.slice(0, equalsAt));
+      tokens.push({ text: word, ...(assignment ? { assignment: true } : {}), ...(uncertain ? { uncertain: true } : {}) });
+    }
+    word = "";
+    inWord = false;
+    quoted = false;
+    plainName = true;
+    equalsAt = -1;
+    uncertain = false;
+  };
+  const appendQuoted = (part: string) => {
+    if (equalsAt < 0) plainName = false;
+    word += part;
+    inWord = true;
+    quoted = true;
+  };
+  for (let index = 0; index < input.length && tokens.length < MAX_SHELL_TOKENS; index++) {
+    const char = input[index];
+    if (char === "'") {
+      const close = input.indexOf("'", index + 1);
+      const end = close < 0 ? input.length : close;
+      if (close < 0) uncertain = true;
+      appendQuoted(input.slice(index + 1, end));
+      index = end;
+    } else if (char === '"') {
+      let part = "";
+      let cursor = index + 1;
+      for (; cursor < input.length && input[cursor] !== '"'; cursor++) {
+        if (input[cursor] === "\\" && cursor + 1 < input.length && '"\\$`\n'.includes(input[cursor + 1])) {
+          cursor++;
+          if (input[cursor] !== "\n") part += input[cursor];
+        } else if (input[cursor] === "$" && (input[cursor + 1] === "(" || input[cursor + 1] === "{")) {
+          const { end, closed } = expansionEnd(input, cursor + 1);
+          if (!closed) uncertain = true;
+          part += input.slice(cursor, end);
+          cursor = end - 1;
+        } else {
+          part += input[cursor];
+        }
+      }
+      if (cursor >= input.length) uncertain = true;
+      appendQuoted(part);
+      index = cursor;
+    } else if (char === "\\") {
+      if (index + 1 < input.length && input[index + 1] !== "\n") appendQuoted(input[index + 1]);
+      index++;
+    } else if (char === "$" && (input[index + 1] === "(" || input[index + 1] === "{")) {
+      const { end, closed } = expansionEnd(input, index + 1);
+      if (!closed) uncertain = true;
+      if (equalsAt < 0) plainName = false;
+      word += input.slice(index, end);
+      inWord = true;
+      index = end - 1;
+    } else if (char === "`") {
+      const close = input.indexOf("`", index + 1);
+      const end = close < 0 ? input.length : close + 1;
+      if (close < 0) uncertain = true;
+      if (equalsAt < 0) plainName = false;
+      word += input.slice(index, end);
+      inWord = true;
+      index = end - 1;
+    } else if (char === "#" && !inWord) {
+      const newline = input.indexOf("\n", index);
+      index = newline < 0 ? input.length : newline - 1;
+    } else if (char === "\n") {
+      flush();
+      if (tokens.length < MAX_SHELL_TOKENS) tokens.push({ text: ";", op: "control" });
+    } else if (/\s/.test(char)) {
+      flush();
+    } else if (";&|<>()".includes(char)) {
+      // `2>file`: an unquoted all-digit word right before a redirection is its file descriptor, not a word.
+      if ((char === ">" || char === "<") && inWord && !quoted && /^\d+$/.test(word)) {
+        word = "";
+        inWord = false;
+      }
+      flush();
+      const redirect = REDIRECT_OPERATORS.find((operator) => input.startsWith(operator, index));
+      const control = redirect === undefined ? CONTROL_OPERATORS.find((operator) => input.startsWith(operator, index)) : undefined;
+      const operator = redirect ?? control ?? char;
+      if (tokens.length < MAX_SHELL_TOKENS) tokens.push({ text: operator, op: redirect !== undefined ? "redirect" : "control" });
+      index += operator.length - 1;
+    } else {
+      if (char === "=" && equalsAt < 0) equalsAt = word.length;
+      word += char;
+      inWord = true;
+    }
+  }
+  flush();
+  return tokens;
+}
+
+/**
+ * Drops leading `NAME=value` assignments (written unquoted, so a quoted word is never mistaken for one). A dropped assignment whose
+ * value is unterminated makes the rest uncertain: `uncertain.value` is set, since its true end (and so the command) is unknown.
+ */
+function withoutAssignments(tokens: ShellToken[], uncertain: { value: boolean }): ShellToken[] {
+  let start = 0;
+  while (start < tokens.length && tokens[start].assignment === true) {
+    if (tokens[start].uncertain === true) uncertain.value = true;
+    start++;
+  }
+  return start === 0 ? tokens : tokens.slice(start);
+}
+
+/** A `cd` argument whose directory cannot be known without expansion (`$HOME`, `~`, `-`, a substitution). */
+function knownDirectory(argument: string | undefined): string | undefined {
+  if (argument === undefined || argument === "" || argument === "-" || argument.startsWith("~") || /[$`]/.test(argument)) return undefined;
+  return argument;
+}
+
+/** Redirection operators that only read (`<`, `<<`, `<<<`, `<&`); every other one may write a file. */
+const SHELL_READ_REDIRECTS: ReadonlySet<string> = new Set(["<", "<<", "<<<", "<&"]);
+/** Targets that duplicate/close a descriptor or discard output when paired with `>&` (`2>&1`, `>&-`, `>&/dev/null`). */
+const SHELL_DUP_HARMLESS_TARGET = /^(?:\/dev\/null|-|\d+)$/;
+
+/** True when `operator target` only reads, discards to `/dev/null`, or duplicates/closes an fd (`2>&1`, `>&-`), never creating a file like `> 123`. */
+export function isHarmlessRedirect(operator: string, target: string): boolean {
+  if (SHELL_READ_REDIRECTS.has(operator)) return true;
+  if (operator === ">&") return SHELL_DUP_HARMLESS_TARGET.test(target);
+  return target === "/dev/null";
+}
+
+/** True when `tail` contains an output redirection that may persist to a file (not `/dev/null` or an fd duplicate). */
+function tailHasWriteRedirect(tail: readonly ShellToken[]): boolean {
+  let pendingRedirect: string | undefined;
+  for (const token of tail) {
+    if (token.op === "redirect") {
+      pendingRedirect = token.text;
+      continue;
+    }
+    if (pendingRedirect !== undefined) {
+      if (token.op !== undefined || !isHarmlessRedirect(pendingRedirect, token.text)) {
+        return true;
+      }
+      pendingRedirect = undefined;
+    }
+  }
+  return pendingRedirect !== undefined && !SHELL_READ_REDIRECTS.has(pendingRedirect);
+}
+
+/** One unwrapping step on tokens: the inner command of a shell wrapper, after `cd <dir> &&`, or after `timeout`. */
+function unwrapTokens(
+  tokens: ShellToken[], dirs: Array<string | undefined>, outerWriteRedirect: { value: boolean },
+): ShellToken[] | undefined {
+  const head = tokens[0];
+  if (!head || head.op) return undefined;
+  const name = executableName(head.text).toLowerCase();
+  if (WRAPPER_SHELLS.has(name)) {
+    for (let index = 1; index < Math.min(tokens.length, 9); index++) {
+      const option = tokens[index];
+      if (option.op || !option.text.startsWith("-")) return undefined;
+      if (SHELL_COMMAND_FLAG.test(option.text)) {
+        const script = tokens[index + 1];
+        const tail = tokens.slice(index + 2);
+        // `bash -c 'sleep 1' && npm test`: the outer tail is another command, so the wrapper is not the whole command line and
+        // is never replaced by its script (that would silently drop `npm test`). Positional `$0 $1` words and redirections may follow.
+        if (tail.some((token) => token.op === "control")) return undefined;
+        if (tailHasWriteRedirect(tail)) outerWriteRedirect.value = true;
+        return script && !script.op && !script.uncertain ? tokenizeShell(script.text) : undefined;
+      }
+    }
+    return undefined;
+  }
+  if (name === "cd") {
+    const separator = tokens.findIndex((token) => token.op === "control" && (token.text === "&&" || token.text === ";" || token.text === "||"));
+    if (separator < 0) return undefined;
+    const args = tokens.slice(1, separator).filter((token) => !token.op && token.text !== "--" && !/^-[LPe@]+$/.test(token.text));
+    // After `cd x || ...` the rest only runs when the cd failed, so its directory is unknown.
+    dirs.push(args.length === 1 && tokens[separator].text !== "||" && !args[0].op ? knownDirectory(args[0].text) : undefined);
+    return tokens.slice(separator + 1);
+  }
+  if (name === "timeout") {
+    for (let index = 1; index < Math.min(tokens.length, 9); index++) {
+      const word = tokens[index];
+      if (word.op) return undefined;
+      if (TIMEOUT_VALUE_OPTIONS.has(word.text)) {
+        index++;
+      } else if (!word.text.startsWith("-")) {
+        // The first non-option word is the duration; the command follows it.
+        return TIMEOUT_DURATION.test(word.text) ? tokens.slice(index + 1) : undefined;
+      }
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+/** What a shell tool really ran: the innermost command's tokens and the directories its leading `cd`s moved to, in order. */
+export interface ShellCommandAnalysis {
+  /** Tokens of the unwrapped command, operators included, leading assignments dropped. */
+  words: ShellToken[];
+  /** Each leading `cd` target in order; undefined where the directory cannot be known without expansion. */
+  dirs: Array<string | undefined>;
+  /**
+   * True when a dropped leading assignment or the executable word itself holds an unterminated quote or expansion: where the
+   * executable really starts is unknown, so it must never be taken as a command name.
+   */
+  headUncertain: boolean;
+  /** True when an unwrapped shell wrapper carried an outer file-writing redirection (`bash -c '...' > report`). */
+  outerWriteRedirect: boolean;
+}
+
+/**
+ * Peels `bash -lc '...'` / `sh -c "..."` wrappers, leading `cd <dir> &&` (recording the directory) and a `timeout [options]
+ * <duration>` prefix off a command line, on quote-aware tokens. A wrapper followed by another command (`bash -c 'x' && y`) is
+ * kept whole. Pure string parsing over a bounded prefix: nothing is executed.
+ */
+export function analyzeShellCommand(command: string): ShellCommandAnalysis {
+  const uncertain = { value: false };
+  const outerWriteRedirect = { value: false };
+  let tokens = withoutAssignments(tokenizeShell(command), uncertain);
+  const dirs: Array<string | undefined> = [];
+  for (let depth = 0; depth < MAX_UNWRAP_DEPTH; depth++) {
+    const inner = unwrapTokens(tokens, dirs, outerWriteRedirect);
+    if (inner === undefined) break;
+    const next = withoutAssignments(inner, uncertain);
+    if (next.length === 0) break;
+    tokens = next;
+  }
+  return {
+    words: tokens, dirs, headUncertain: uncertain.value || tokens[0]?.uncertain === true,
+    outerWriteRedirect: outerWriteRedirect.value,
+  };
+}
+
+/** The unwrapped command as plain words separated by spaces (see `analyzeShellCommand`); for display and tests. */
+export function unwrapShellCommand(command: string): string {
+  return analyzeShellCommand(command).words.map((token) => token.text).join(" ").slice(0, MAX_PARSED_COMMAND_CHARS);
+}
+
+/** The executable of an unwrapped command, when its first token is a plain command word (never an assignment or operator). */
+function commandExecutable(words: readonly ShellToken[]): string | undefined {
+  const head = words[0];
+  if (!head || head.op || head.assignment) return undefined;
+  const executable = executableName(head.text);
+  return COMMAND_WORD.test(executable) ? executable : undefined;
+}
+
+/** The lower-case executable word of a shell tool's command (after unwrapping), or undefined for a non-shell tool. */
+export function shellCommandHead(tool: string, target: string | undefined): string | undefined {
+  if (!SHELL_TOOLS.test(tool) || target === undefined) return undefined;
+  return commandExecutable(analyzeShellCommand(target).words)?.toLowerCase();
+}
+
+/** Whether a tool is a shell whose `target` is a command line. */
+export function isShellTool(tool: string): boolean {
+  return SHELL_TOOLS.test(tool);
+}
+
 /**
  * The aggregation key of one tool event: the executable plus at most one plain subcommand word for a shell command
- * (`npm test`, `git diff`), or the tool name otherwise. Arguments, paths, environment assignments and URLs never reach it.
+ * (`npm test`, `git diff`), or the tool name otherwise. Shell wrappers (`bash -lc`, `sh -c`), `cd <dir> &&` and `timeout`
+ * prefixes are unwrapped first on quote-aware tokens, so a quoted path or a multi-word value of an assignment can never become
+ * the key; anything ambiguous falls back to the tool name. Arguments, paths, environment assignments and URLs never reach it.
  */
 export function commandTimingKey(tool: string, target: string | undefined, redact: Redactor): string {
   let key = tool.trim() || "tool";
   if (SHELL_TOOLS.test(tool) && target !== undefined) {
-    const words = target.trim().split(/\s+/).filter((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
-    const executable = words[0] === undefined ? undefined : executableName(words[0]);
-    if (executable && COMMAND_WORD.test(executable)) {
+    const { words, headUncertain } = analyzeShellCommand(target);
+    // An unterminated quote or substitution before or in the executable leaves its start unknown: the tool name is kept.
+    const executable = headUncertain ? undefined : commandExecutable(words);
+    if (executable) {
       const allowed = Object.hasOwn(SUBCOMMANDS, executable.toLowerCase()) ? SUBCOMMANDS[executable.toLowerCase()] : undefined;
-      key = words[1] !== undefined && allowed?.has(words[1]) ? `${executable} ${words[1]}` : executable;
+      const second = words[1];
+      key = second !== undefined && !second.op && !second.uncertain && allowed?.has(second.text) ? `${executable} ${second.text}` : executable;
     }
   }
   return clip(redact(key), MAX_COMMAND_KEY_CHARS);
 }
 
+/** Tool starts awaiting their end; the oldest is forgotten beyond this. */
+const MAX_OPEN_COMMAND_STARTS = 64;
+
 /**
- * Attributes wall time to the tool events a streaming CLI reports. An event is reported when its call finishes, so the
- * time since the previous event is an upper bound of that call's duration (it includes the model's thinking time).
+ * Attributes wall time to the tool events a streaming CLI reports. A call whose start was observed under a correlation id
+ * (`noteStart`) and whose end carries the same id is measured exactly: monotonic end minus start. Calls are never paired by their
+ * key, so concurrent calls of one command cannot borrow each other's start. Without a matching start (the CLI reported the call
+ * only once it finished), the time since the previous recorded end is used as an upper bound of the call's duration (it includes
+ * the model's thinking time). Totals are only aggregated once a call ended.
  */
 export class CommandTimingCollector {
   private readonly totals = new Map<string, { count: number; total_ms: number; max_ms: number }>();
+  /** Correlation id -> monotonic start of a call not yet ended, oldest first (insertion order). */
+  private readonly openStarts = new Map<string, number>();
   private lastAt: number;
   private named = 0;
 
@@ -379,10 +748,20 @@ export class CommandTimingCollector {
     this.lastAt = startedAt;
   }
 
-  record(tool: string, target: string | undefined, at: number): void {
-    const duration = Math.max(0, Math.round(at - this.lastAt));
-    this.lastAt = at;
+  /** Records that the call `correlationId` started at monotonic `at`; a later `record` with the same id measures start -> end. */
+  noteStart(correlationId: string, at: number): void {
+    this.openStarts.delete(correlationId);
+    this.openStarts.set(correlationId, at);
+    if (this.openStarts.size > MAX_OPEN_COMMAND_STARTS) this.openStarts.delete(this.openStarts.keys().next().value!);
+  }
+
+  /** Records the end of one call at monotonic `at`. */
+  record(tool: string, target: string | undefined, at: number, correlationId?: string): void {
     let key = commandTimingKey(tool, target, this.redact);
+    const start = correlationId === undefined ? undefined : this.openStarts.get(correlationId);
+    if (correlationId !== undefined) this.openStarts.delete(correlationId);
+    const duration = Math.max(0, Math.round(at - (start !== undefined && start <= at ? start : this.lastAt)));
+    this.lastAt = Math.max(this.lastAt, at);
     if (!this.totals.has(key) && key !== OTHER_COMMAND_KEY && this.named >= MAX_COMMAND_NAMED_KEYS) key = OTHER_COMMAND_KEY;
     if (!this.totals.has(key) && key !== OTHER_COMMAND_KEY) this.named += 1;
     const entry = this.totals.get(key) ?? { count: 0, total_ms: 0, max_ms: 0 };
@@ -490,7 +869,22 @@ interface LoadedRun {
   sortKey: number;
 }
 
+/**
+ * Before a read reports `running`/`queued` jobs, persisted jobs whose owner process and CLI are provably gone are marked failed
+ * (see `JobStore.reconcileOrphanedJobs`; throttled, never touching a job that may be live). Best effort: a read never fails on it.
+ */
+async function reconcileOrphans(store: JobStore): Promise<void> {
+  try {
+    // The plan node of a reconciled job is reconciled too, so plan progress never shows a dead attempt as running.
+    const ledger = new PlanLedger(store.getPlansDir());
+    await store.reconcileOrphanedJobs({ onReconciled: (record) => ledger.reconcileInterruptedJob(record) });
+  } catch {
+    // Reconciliation is an optimisation of what the read reports; the read itself proceeds.
+  }
+}
+
 async function loadRuns(store: JobStore, limit: number, redact: Redactor): Promise<{ runs: LoadedRun[]; capped: boolean }> {
+  await reconcileOrphans(store);
   const stored = await store.listStoredJobs(limit);
   const runs: LoadedRun[] = [];
   for (const job of stored) {
@@ -890,6 +1284,11 @@ interface InspectedWorktree {
   integrationKnown: boolean;
   disposition: Disposition;
   reason?: string;
+  /**
+   * Wall-clock ms the checkout was last used: the newest `finished_at` (else `created_at`) of its owner and of every job that
+   * continued in it or read from it. +Infinity when any of them has no readable timestamp, so age-based cleanup never guesses.
+   */
+  lastUsedAt: number;
 }
 
 interface WorktreeActivity {
@@ -901,6 +1300,7 @@ interface WorktreeActivity {
   integrationKnown: boolean;
   integratedAt: number;
   unintegratedAt: number;
+  lastUsedAt: number;
 }
 
 async function existsOnDisk(path: string): Promise<boolean> {
@@ -918,8 +1318,20 @@ function createdAtMs(meta: Partial<JobRecord>): number {
   return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
 }
 
+/** When a job last used its checkout: its finish time, else its creation time; unreadable counts as the newest. */
+function lastUseMs(meta: Partial<JobRecord>): number {
+  const parsed = typeof meta.finished_at === "string" ? Date.parse(meta.finished_at) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : createdAtMs(meta);
+}
+
+/** Notes that a job (the owner, a continuation or a reader) used the checkout. */
+function recordWorktreeUse(activity: WorktreeActivity, meta: Partial<JobRecord>): void {
+  activity.lastUsedAt = Math.max(activity.lastUsedAt, lastUseMs(meta));
+}
+
 function recordWorktreeJob(activity: WorktreeActivity, meta: Partial<JobRecord>): void {
   const { worktree } = meta;
+  recordWorktreeUse(activity, meta);
   activity.hasCapture ||= worktree?.result_commit !== undefined;
   activity.hasChanges ||= worktree?.dirty === true || changedFilesCount(worktree?.changed_files) > 0;
   activity.integrationKnown ||= typeof worktree?.integrated === "boolean";
@@ -972,7 +1384,25 @@ async function activeWorktreeRef(directory: string): Promise<string | undefined>
   }
 }
 
-/** Streams the full store for safety decisions while retaining only checkout-owned state. */
+/**
+ * Streams the full store for safety decisions while retaining only checkout-owned state. Every job that used a checkout (its
+ * owner, a continuation, a reader whose working directory lies inside it) moves the checkout's `lastUsedAt`; unreadable metadata
+ * of a job directory makes it unknown (+Infinity) for the checkouts it might have used, so age-based cleanup keeps them.
+ */
+/** Sidecar persisted in an owner's run dir when a recent reader's run record is pruned while the checkout still lives (M12). */
+export const WORKTREE_LAST_USED_FILE = "worktree-last-used.json";
+
+async function readWorktreeLastUsedMs(ownerDir: string): Promise<number | undefined> {
+  try {
+    const raw = await readFile(join(ownerDir, WORKTREE_LAST_USED_FILE), "utf8");
+    const parsed = JSON.parse(raw) as { last_used_at?: unknown } | null;
+    const ms = typeof parsed?.last_used_at === "number" ? parsed.last_used_at : Number.NaN;
+    return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function scanWorktreeActivity(store: JobStore, activities: readonly WorktreeActivity[]): Promise<void> {
   let dir;
   let runsDir: string;
@@ -992,44 +1422,64 @@ async function scanWorktreeActivity(store: JobStore, activities: readonly Worktr
       const path = await activeWorktreeRef(join(runsDir, entry.name));
       const activity = path === undefined ? undefined : byPath.get(path);
       if (activity && (activity.activeUserId === undefined || activity.activeUserId > entry.name)) activity.activeUserId = entry.name;
+      // A job of unknown state may have used any checkout recently: none of them is old enough for age-based cleanup.
+      const unknownOwner = byJob.get(entry.name);
+      for (const candidate of unknownOwner ? [unknownOwner] : activities) candidate.lastUsedAt = Number.POSITIVE_INFINITY;
       continue;
     }
     const owner = byJob.get(entry.name);
     if (owner) {
-      owner.owner = { status: meta.status };
+      owner.owner = {
+        status: meta.status,
+        ...(typeof meta.created_at === "string" ? { created_at: meta.created_at } : {}),
+        ...(typeof meta.finished_at === "string" ? { finished_at: meta.finished_at } : {}),
+      };
       recordWorktreeJob(owner, meta);
+      const preservedUse = await readWorktreeLastUsedMs(join(runsDir, entry.name));
+      if (preservedUse !== undefined) owner.lastUsedAt = Math.max(owner.lastUsedAt, preservedUse);
     }
     const checkout = meta.worktree?.path === undefined ? undefined : byPath.get(meta.worktree.path);
     if (checkout && checkout !== owner) recordWorktreeJob(checkout, meta);
-    if (!ACTIVE_STATUSES.has(meta.status ?? "")) continue;
     const paths = [meta.effective_cwd, meta.cwd, meta.worktree?.path];
+    const active = ACTIVE_STATUSES.has(meta.status ?? "");
     for (const activity of activities) {
-      if (activity.activeUserId !== undefined && activity.activeUserId <= entry.name) continue;
       const { manifest } = activity;
-      if (owner === activity || meta.continued_from === manifest.jobId ||
-        paths.some((path) => typeof path === "string" && isInsidePath(manifest.path, path))) {
-        activity.activeUserId = entry.name;
-      }
+      const uses = owner === activity || meta.continued_from === manifest.jobId ||
+        paths.some((path) => typeof path === "string" && isInsidePath(manifest.path, path));
+      if (!uses) continue;
+      if (activity !== owner && activity !== checkout) recordWorktreeUse(activity, meta);
+      if (active && (activity.activeUserId === undefined || activity.activeUserId > entry.name)) activity.activeUserId = entry.name;
     }
   }
 }
 
-export async function inspectWorktrees(opts: TelemetryOptions): Promise<InspectedWorktree[]> {
-  const manifests = await listWorktreeManifests(opts.worktreesDir);
+/**
+ * Every worktree with an ownership manifest, judged against the whole job store. `onlyJobIds` narrows the result (the store is
+ * still scanned in full, since any job may use any checkout); `reconcile: false` skips the orphan reconciliation of the read.
+ */
+export async function inspectWorktrees(
+  opts: TelemetryOptions & { onlyJobIds?: ReadonlySet<string>; reconcile?: boolean },
+): Promise<InspectedWorktree[]> {
+  const manifests = (await listWorktreeManifests(opts.worktreesDir))
+    .filter((manifest) => opts.onlyJobIds === undefined || opts.onlyJobIds.has(manifest.jobId));
   if (manifests.length === 0) return [];
   const activities = manifests.map((manifest): WorktreeActivity => ({
     manifest, hasCapture: false, hasChanges: false, integrationKnown: false,
-    integratedAt: Number.NEGATIVE_INFINITY, unintegratedAt: Number.NEGATIVE_INFINITY,
+    integratedAt: Number.NEGATIVE_INFINITY, unintegratedAt: Number.NEGATIVE_INFINITY, lastUsedAt: Number.NEGATIVE_INFINITY,
   }));
-  await scanWorktreeActivity(new JobStore(opts.runsDir), activities);
+  const store = new JobStore(opts.runsDir);
+  if (opts.reconcile !== false) await reconcileOrphans(store);
+  await scanWorktreeActivity(store, activities);
   const inspected: InspectedWorktree[] = [];
   for (const activity of activities) {
     const { manifest, owner: meta, integrationKnown, integratedAt, unintegratedAt } = activity;
     const exists = await existsOnDisk(manifest.path);
     // A continuation at or after the integration of this capture can still hold unintegrated work.
     const integrated = integratedAt > unintegratedAt;
+    // A checkout no job record mentions has no known last use: it is never old enough for age-based cleanup.
+    const lastUsedAt = activity.lastUsedAt === Number.NEGATIVE_INFINITY ? Number.POSITIVE_INFINITY : activity.lastUsedAt;
     inspected.push({
-      manifest, meta, existsOnDisk: exists, integrated, integrationKnown,
+      manifest, meta, existsOnDisk: exists, integrated, integrationKnown, lastUsedAt,
       ...judge(activity, integrated, exists),
     });
   }

@@ -1,54 +1,68 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, mkdir, open, readlink, realpath, rename, stat, unlink } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, unlink, writeFile, type FileHandle } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type {
   AdapterStreamParser, AdapterRegistryLike, BuiltInvocation, CliAdapter, NativeSubagentsControl, ParsedAdapterResult,
 } from "../adapters/types.js";
+import { isSuppressedClaudeLogLine } from "../adapters/claude.js";
 import { mcpPolicyViolation, resolveEffectiveMcpPolicy, type EffectiveMcpPolicy } from "../adapters/mcp-policy.js";
 import { assertCommandLineFits } from "../adapters/parsers.js";
 import { harnessEcosystemEnvelopes } from "../adapters/registry.js";
 import { discoverCliLimits, type CliLimitDiscoveryOptions } from "../config/cli-limits.js";
-import { getWorktreesDir } from "../config/paths.js";
+import { getLocksDir, getWorktreesDir } from "../config/paths.js";
 import { resolveModelAlias, type ConfigManager, type ConfigSnapshot } from "../config/resolver.js";
 import type { DefaultsConfig, HarnessConfig, ModelConfig, NativeSubagentPolicy } from "../config/schema.js";
-import { logger, redactSecrets, registerSecretValues } from "../logging.js";
+import { logger, redactBoundedUnifiedDiff, redactSecrets, registerSecretValues, unifiedDiffRedactionLookahead } from "../logging.js";
 import { invalidInputError } from "../mcp/input.js";
 import { canonicalMcpAllowlist, canonicalMcpRequest } from "../mcp/idempotency.js";
 import {
-  delegationAvailability, findScopeViolations, suggestRuntimeAlternatives, validateScopePatterns, type ArtifactInputEdge, type PlanPreviewResult,
-  type PlanTournamentGroup,
+  delegationAvailability, findScopeViolations, rightSizedDeltaEffort, suggestRuntimeAlternatives, validateScopePatterns, type ArtifactInputEdge,
+  type PlanPreviewResult, type PlanTournamentGroup,
 } from "../planner/preview.js";
 import {
   buildAccessRemediation, envelopeSatisfiesRequirements, normalizeRequirements, requirementsMatchSaved, resolveExecutionEnvelope,
 } from "../planner/capabilities.js";
-import type { WorkflowKind } from "../planner/workflows.js";
-import { getRoleDefinition, inferVendorFamily, isKnownVendor, UNKNOWN_VENDOR } from "../roles/registry.js";
+import { COHERENCE_NODE_ID, type WorkflowKind } from "../planner/workflows.js";
+import { getRoleDefinition, inferVendorFamily, isKnownVendor, resolveRoleId, UNKNOWN_VENDOR } from "../roles/registry.js";
 import type {
-  AccessDenial, ContentRefusalRemediation, ContractKind, ErrorCode, ExecutionEnvelope, FailureScope, HarnessConcurrencyInfo, HarnessHealth, IsolationMode, JobPhase, JobProgressSummary, JobRecord,
+  AccessDenial, ContentRefusalRemediation, ContractKind, ErrorCode, ExecutionEnvelope, FailureScope, HarnessConcurrencyInfo, HarnessHealth, IsolationMode, JobPhase, JobProgressSummary, JobRecord, LiveProgressStats, OverrideReason,
   BudgetPressure, JobTimeoutInfo, PhaseTimings, ProgressCheckpoint, ProgressToolStep, RunMode, SelectionSource, StallSignal, StatusWaitUntil,
-  StructuredError, SubtaskRequirements, TimeoutKind, WorktreeInfo, WorktreeSnapshotInfo,
+  StructuredError, SubtaskRequirements, TimeoutKind, WorktreeInfo, WorktreeSnapshotInfo, ReviewExhaustedDetails,
 } from "../types.js";
 import {
-  allowedRootsFromEnv, buildChildEnv, checkRecursionLimit, getCurrentOrchDepth, IGNORE_SUBMODULES, isInsidePath, revalidateCwd, runFilterFreeGit,
-  deleteEnvValue, getEnvValue, setEnvValue, validateCwd, type ValidatedCwd,
+  allowedRootsFromEnv, buildChildEnv, checkRecursionLimit, getCurrentOrchDepth, IGNORE_SUBMODULES, isInsidePath, isolatedGitEnvironment, revalidateCwd,
+  runFilterFreeGit, deleteEnvValue, getEnvValue, setEnvValue, validateCwd, type ValidatedCwd,
 } from "./guard.js";
 import {
-  formatCheckpointForHandoff, MAX_DIFF_EXCERPT_BYTES, MAX_LIVE_TARGET_BYTES, neutralizeTags, sanitizeCheckpoint, sanitizeProgressStep,
+  computeInterRoundDiff, DEFAULT_DELTA_PACKET_BYTES, isGitObjectHash, MAX_PATHSPECS, renderAttestationNotice, renderDeltaReviewPacket,
+  stripStaleRoundOneGuidance, type InterRoundDiffOptions, type InterRoundDiffResult,
+} from "./delta-packet.js";
+import {
+  formatCheckpointForHandoff, MAX_DIFF_EXCERPT_BYTES, MAX_LIVE_TARGET_BYTES, MAX_TARGET_BYTES, neutralizeTags, sanitizeCheckpoint, sanitizeProgressStep,
 } from "./checkpoint.js";
 import {
-  buildContractRepairPrompt, buildContractSystemContext, contractJsonSchema, extractAndValidateContract, openBlockingCount,
+  buildContractRepairPrompt, buildContractSystemContext, canonicalFindingId, contractJsonSchema, extractAndValidateContract, openBlockingCount,
+  verdictApprovalEvidence, type ContractValidationOptions, type MustFixItem, type VerdictContract,
 } from "./contracts.js";
+import {
+  attestationVetoReason, computeLosslessScopedFingerprint, currentLineageOwner, deriveLineageId, deriveRepoKey, isDeltaOnlyReview,
+  isScopedFingerprint, LineageCapacityError, LineageIntegrationClaimedError, LineageLedger, MAX_PEER_REVIEWERS_PER_ROUND, MAX_REVIEW_CEILING,
+  mintLineageOwner, normalizePathSet, normalizeRepoPath, previousCompletedReviewTree, retireLineageOwner, surfacesIntersect,
+  unattestedPriorIdsOf, UNKNOWN_PRODUCER_VENDOR, vetoUnattestedApproval,
+  type IntegrationCandidateRef, type LineageReservationRefusal, type LineageContextInput, type LineageEntry, type LineageOwner,
+} from "./lineage-ledger.js";
 import {
   applyIntegration, buildBlindJudgeBundle, checkIntegration, discardCandidates, stageIntegration, type IntegrationApplyResult,
   type IntegrationCandidate, type IntegrationCheckResult, type IntegrationStageResult,
 } from "./integrate.js";
 import {
-  buildPersistedPlanRecord, computePlanProgress, DEFAULT_MAX_REVIEW_ROUNDS, evaluateEvidencePrerequisite, evaluateNodePrerequisite, isEvidenceOnlyEdge, isReviewNode, staleGatingAncestor,
-  logicalArtifactId, PlanLedger,
+  buildPersistedPlanRecord, computePlanProgress, DEFAULT_MAX_REVIEW_ROUNDS, evaluateEvidencePrerequisite, evaluateNodePrerequisite, fingerprintSchemeKey,
+  isEvidenceOnlyEdge, isReviewNode, staleGatingAncestor,
+  coherenceSetVersionKey, logicalArtifactId, PlanLedger, syncDirectory,
   validateSerializedPlanSize,
   type PersistedPlanNode, type PersistedPlanRecord, type PersistedRefusal, type PlanNodeState, type PlanProgressSummary, type ReviewedUpstream,
 } from "./plan-ledger.js";
@@ -58,11 +72,16 @@ import {
 } from "./concurrency.js";
 import { DeadlineTimer, type TimeoutProgress } from "./deadline-timer.js";
 import { effectiveMaxExtensions, maxExtensions } from "./deadline.js";
-import { BoundedLogWriter, JobStore, LogBudget, openRegularFile, type LogChunk, type LogPart } from "./job-store.js";
+import {
+  BoundedLogWriter, currentHostId, DEFAULT_ORPHAN_PROBE, JobStore, LogBudget, openRegularFile, withOwnedLockFile, type LogChunk, type LogPart,
+} from "./job-store.js";
 import { formatMcpSummary, redactionLookahead, truncateUtf8 } from "./output.js";
 import { spawnDetached, terminateProcessTree } from "./process-tree.js";
 import { deriveSessionKey, sessionDisplayId } from "./session-key.js";
-import { CommandTimingCollector } from "./telemetry.js";
+import {
+  analyzeShellCommand, CommandTimingCollector, inspectWorktrees, isHarmlessRedirect, isShellTool, tokenizeShell, WORKTREE_LAST_USED_FILE,
+  type ShellToken,
+} from "./telemetry.js";
 import {
   captureWorktreeArtifact, createWorktree, getWorktreeCargoTargetDir, inspectWorktree, listWorktreeManifests, prepareWorktreeSeed, readWorktreeManifest, removeWorktree,
   snapshotTree, verifyWorktreeIdentity,
@@ -184,6 +203,74 @@ const DEFAULT_QUORUM_MIN_COMPLETED = 2;
 /** A grace timer may fire a hair before its wall-clock deadline; this keeps the re-check from landing just short. */
 const QUORUM_GRACE_SLACK_MS = 5;
 
+/** A write job's shell edits are checked against the checkout at most this often while it runs (a final check runs at the soft edge). */
+const WRITE_PROBE_MIN_INTERVAL_MS = 30_000;
+/** How long the spawn waits for the write-progress baseline; a slower one is discarded where it overlapped the child. */
+const BASELINE_PROBE_WAIT_MS = 3_000;
+/** Executables that only wait or poll when run on their own (after unwrapping `bash -lc`, `cd ... &&`, `timeout`). */
+const STANDALONE_POLLING_COMMANDS: ReadonlySet<string> = new Set(["sleep", "pgrep", "pidof", "watch"]);
+/**
+ * The only commands a `while`/`until` polling loop may run: probes, waits and loop control, never real work. `curl`, `wget` and
+ * `nc` count only in their probing forms (see `pollingArgumentsAllowed`); a loop that signals or kills processes does work.
+ */
+const POLLING_LOOP_COMMANDS: ReadonlySet<string> = new Set([
+  "sleep", "pgrep", "pidof", "test", "[", "[[", "true", "false", ":", "echo", "printf", "curl", "wget", "nc", "break", "continue",
+]);
+/** Read-only observers `watch` may re-run; `watch make` or `watch -n1 ./deploy.sh` repeats real work and is never polling. */
+const WATCH_OBSERVER_COMMANDS: ReadonlySet<string> = new Set([
+  "ls", "cat", "ps", "df", "du", "tail", "head", "date", "free", "uptime", "wc", "grep", "pgrep", "pidof", "stat", "ss", "netstat",
+  "nvidia-smi", "echo", "test", "true",
+]);
+/** `watch` options that take a separate value (`-n 1`, `--interval 1`, `-q 3`). */
+const WATCH_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-n", "--interval", "-q", "--equexit"]);
+/** Short `curl` option letters that take no value and may precede another short flag in one cluster (`-sSfLo out`, `-sSfLAcheck`, `-Zc jar`). */
+const CURL_BOOL_SHORT_OPTIONS: ReadonlySet<string> = new Set([
+  "0", "1", "2", "3", "4", "6", ":", "#", "a", "B", "f", "g", "G", "h", "i", "I", "j", "J", "k", "l", "L", "M", "n", "N", "p", "q", "R", "s", "S", "v", "V", "Z",
+]);
+/** Short `curl` option letters that write a file, upload, send data, or pick a request method: real work, not a probe. */
+const CURL_WORK_SHORT_OPTIONS: ReadonlySet<string> = new Set(["o", "O", "T", "d", "F", "X", "D", "c"]);
+const CURL_WORK_LONG_OPTION = /^--(?:output|remote-name|remote-name-all|output-dir|upload-file|data|data-[a-z]+|form|form-string|json|request|dump-header|cookie-jar|trace|trace-ascii)(?:=|$)/;
+/** Loop keywords that start a command list inside a `while`/`until` loop. */
+const LOOP_KEYWORDS: ReadonlySet<string> = new Set(["while", "until", "do"]);
+/** A polling command open (or an unbroken run of them) this long without an owned file change vetoes extensions. */
+const POLLING_STALL_THRESHOLD_MS = 120_000;
+/** Successful actions after a high-confidence stall, with no new stall signal, that show the job left the loop. */
+const STALL_CLEAR_OK_ACTIONS = 3;
+/** A plan whose task (`context_id`) had a job within this window keeps its ledger file, whatever its own expiry says. */
+const DAY_MS = 24 * 60 * 60 * 1_000;
+const PLAN_CONTEXT_TTL_MS = DAY_MS;
+/** Most paths a non-git write job's progress manifest tracks, and most path-like words taken from one shell command. */
+const MAX_OWNED_PATHS = 256;
+const MAX_COMMAND_PATH_TOKENS = 16;
+const MAX_OWNED_PATH_CHARS = 1_024;
+/** Signature of a manifest path observed absent; a later file there is a creation against an established state. */
+const ABSENT_SIGNATURE = "absent";
+/** Most model pools held after a definitive PROVIDER_OVERLOADED at once. */
+const MAX_OVERLOAD_HOLDS = 64;
+/** Most inactive worktrees removed by one `pruneDiskRuns` pass; the rest wait for the next pass. */
+const MAX_WORKTREE_GC_PER_PASS = 32;
+/** Cross-process lease file (in the locks directory) held while inactive worktrees are collected. */
+const WORKTREE_GC_LEASE_FILE = "worktree-gc.lock";
+/** Longest a job admitted into an existing checkout waits for that lease before it is refused (a collection pass is bounded). */
+const WORKTREE_GC_LEASE_WAIT_MS = 30_000;
+/** Pause between two attempts to take the lease while a collector holds it. */
+const WORKTREE_GC_LEASE_RETRY_MS = 50;
+/** Tool calls of one job whose start is tracked for start -> end pairing; the oldest is forgotten beyond this. */
+const MAX_TRACKED_TOOL_CALLS = 64;
+/** `error.details` flag of a job stopped before execution because a sibling on its model pool hit PROVIDER_OVERLOADED. */
+const OVERLOAD_SIBLING_ABORT = "overload_sibling_abort";
+
+/** The stop reason of a pre-execution sibling of an overloaded job; retryable, and safe to reroute once termination is confirmed. */
+function overloadSiblingFailure(overloaded: JobRecord): StructuredError {
+  return {
+    code: "PROVIDER_OVERLOADED",
+    message: `Stopped before execution: job ${overloaded.job_id} on the same model (${overloaded.harness}/${overloaded.model}) ` +
+      "reported that the provider is overloaded.",
+    retryable: true,
+    details: { [OVERLOAD_SIBLING_ABORT]: true, overloaded_job_id: overloaded.job_id },
+  };
+}
+
 /** Codex reports file edits as `file_<kind>`; every kind but a read changes the checkout. */
 const FILE_CHANGE_TOOL = /^file_(?:add|update|delete|create|modify|edit|write|change)$/;
 
@@ -191,6 +278,435 @@ function isProductiveAction(event: NormalizedActionEvent): boolean {
   if (event.outcomeStatus === "error") return false;
   const tool = event.tool.toLowerCase();
   return MUTATING_TOOLS.test(tool) || FILE_CHANGE_TOOL.test(tool) || event.artifactFingerprint !== undefined;
+}
+
+/** Whether an action is a shell command that finished successfully: it may have edited files no edit tool reported. */
+function isSuccessfulShellAction(event: NormalizedActionEvent): boolean {
+  return event.outcomeStatus === "ok" && isShellTool(event.tool);
+}
+
+/** Shell words that structure a command list instead of running a command (`while`, `do`, `!`, `if` ...). */
+const SHELL_RESERVED_WORDS: ReadonlySet<string> = new Set([...LOOP_KEYWORDS, "done", "!", "if", "then", "elif", "else", "fi", "{", "}"]);
+/** How deep `$(...)` substitutions are looked into; anything deeper is not demonstrably a wait. */
+const MAX_POLLING_NESTING = 2;
+/** Targets this long may have been clipped by the parser (see `MAX_TARGET_BYTES`): their tail, maybe real work, is unknown. */
+const MAX_CLASSIFIED_TARGET_BYTES = MAX_TARGET_BYTES - 4;
+
+/** The lower-case base name of a command word (`/usr/bin/sleep` -> `sleep`). */
+function commandBaseName(word: string): string {
+  return (word.split(/[\\/]/).pop() ?? word).toLowerCase();
+}
+
+/** Every `$(...)` substitution inside `word` only probes or waits; a backtick or an unbalanced substitution never does. */
+function substitutionsOnlyPoll(word: string, depth: number): boolean {
+  if (word.includes("`")) return false;
+  let start = word.indexOf("$(");
+  while (start >= 0) {
+    let level = 0;
+    let end = -1;
+    for (let cursor = start + 1; cursor < word.length; cursor++) {
+      if (word[cursor] === "(") {
+        level++;
+      } else if (word[cursor] === ")" && --level === 0) {
+        end = cursor;
+        break;
+      }
+    }
+    if (end < 0 || !commandListOnlyPolls(tokenizeShell(word.slice(start + 2, end)), depth + 1, POLLING_LOOP_COMMANDS)) return false;
+    start = word.indexOf("$(", end + 1);
+  }
+  return true;
+}
+
+/** `watch` re-runs its command: it only polls when that command is a read-only observer (see `WATCH_OBSERVER_COMMANDS`). */
+function watchOnlyObserves(args: readonly string[], depth: number): boolean {
+  let index = 0;
+  let exec = false;
+  for (; index < args.length && args[index].startsWith("-"); index++) {
+    if (args[index] === "--") {
+      index++;
+      break;
+    }
+    if (args[index] === "-x" || args[index] === "--exec") exec = true;
+    if (WATCH_VALUE_OPTIONS.has(args[index])) index++;
+  }
+  const command = args.slice(index);
+  if (command.length === 0) return false;
+  if (exec) return WATCH_OBSERVER_COMMANDS.has(commandBaseName(command[0]));
+  return commandListOnlyPolls(tokenizeShell(command.join(" ")), depth + 1, WATCH_OBSERVER_COMMANDS);
+}
+
+/** True when `curl` args contain a file-writing, uploading, data-sending, or request-method option (never matching letters inside an attached option value like `-Acheck`). */
+function curlHasWorkOption(args: readonly string[]): boolean {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--") break;
+    if (arg.startsWith("--")) {
+      if (CURL_WORK_LONG_OPTION.test(arg)) return true;
+      continue;
+    }
+    if (arg.length < 2 || !arg.startsWith("-")) continue;
+    for (let cursor = 1; cursor < arg.length; cursor++) {
+      const ch = arg[cursor];
+      if (CURL_WORK_SHORT_OPTIONS.has(ch)) return true;
+      if (!CURL_BOOL_SHORT_OPTIONS.has(ch)) {
+        // Non-boolean short option (e.g. `-A`, `-H`, `-u`, `-m`, `-w`): trailing chars in this token are its value, else the next argv token is.
+        if (cursor === arg.length - 1) index += 1;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+/** Whether one probe command's arguments keep it a probe: `curl` without output, upload or request options, `wget --spider`, `nc -z`. */
+function pollingArgumentsAllowed(head: string, args: readonly string[], depth: number): boolean {
+  if (head === "curl") return !curlHasWorkOption(args);
+  if (head === "wget") return args.includes("--spider");
+  if (head === "nc") return args.some((arg) => /^-[A-Za-z]*z[A-Za-z]*$/.test(arg));
+  if (head === "watch") return watchOnlyObserves(args, depth);
+  return true;
+}
+
+/**
+ * Whether a tokenized command list demonstrably only waits or polls: every simple command is a standalone wait (`sleep`, `pgrep`,
+ * `pidof`, a `watch` of a read-only observer) or, inside a `while`/`until` loop (or a substitution), a probe, wait or loop-control
+ * command in its probing form. Real work anywhere in the list (`sleep 1 && cargo test`), a redirection that may write a file
+ * (`echo x >> log`), a backtick substitution or an empty list is not polling. `heads` overrides the allowed commands.
+ */
+function commandListOnlyPolls(words: readonly ShellToken[], depth: number, heads?: ReadonlySet<string>): boolean {
+  if (depth > MAX_POLLING_NESTING) return false;
+  const commands: Array<{ head: string; args: string[] }> = [];
+  let current: { head: string; args: string[] } | undefined;
+  let redirect: string | undefined;
+  let loop = false;
+  for (const word of words) {
+    if (word.op === "control") {
+      current = undefined;
+      continue;
+    }
+    if (word.op === "redirect") {
+      redirect = word.text;
+      continue;
+    }
+    if (word.uncertain || !substitutionsOnlyPoll(word.text, depth)) return false;
+    if (redirect !== undefined) {
+      if (!isHarmlessRedirect(redirect, word.text)) return false;
+      redirect = undefined;
+      continue;
+    }
+    if (current === undefined && SHELL_RESERVED_WORDS.has(word.text)) {
+      if (word.text === "while" || word.text === "until") loop = true;
+      continue;
+    }
+    if (current !== undefined) {
+      current.args.push(word.text);
+    } else if (!word.assignment) {
+      current = { head: commandBaseName(word.text), args: [] };
+      commands.push(current);
+    }
+  }
+  if (redirect !== undefined) return false;
+  const allowed = heads ?? (loop ? POLLING_LOOP_COMMANDS : STANDALONE_POLLING_COMMANDS);
+  return commands.length > 0 && commands.every(({ head, args }) =>
+    (allowed.has(head) || STANDALONE_POLLING_COMMANDS.has(head)) && pollingArgumentsAllowed(head, args, depth));
+}
+
+/**
+ * Whether a tool call demonstrably only waits or polls (after unwrapping `bash -lc`, `cd ... &&`, `timeout`): `sleep 30`,
+ * `pgrep -f server`, `watch -n1 ...`, or a `while`/`until` loop that only probes and sleeps. A command that also does real work
+ * (`sleep 1 && cargo test`), a non-shell tool and a target that may have been clipped are never polling.
+ */
+export function isPollingCommand(tool: string, target: string | undefined): boolean {
+  if (!isShellTool(tool) || target === undefined || Buffer.byteLength(target) >= MAX_CLASSIFIED_TARGET_BYTES) return false;
+  const analysis = analyzeShellCommand(target);
+  if (analysis.outerWriteRedirect) return false;
+  return commandListOnlyPolls(analysis.words, 0);
+}
+
+/** A word that cannot name one known path without expansion: a variable, a substitution, a glob, `~`, or `.`/`..` alone. */
+const UNRESOLVED_PATH_WORD = /[$`*?[\]{}\0\n]|^~|^\.{1,2}\/?$/;
+
+/** Control operators after which a `cd` keeps its effect for the next command of the same shell (`cd x && y`, `cd x; y`). */
+const SEQUENTIAL_SEPARATORS: ReadonlySet<string> = new Set(["&&", ";"]);
+/** Commands that change the working directory; only a plain `cd <known dir>` keeps it known. */
+const DIRECTORY_COMMANDS: ReadonlySet<string> = new Set(["cd", "pushd", "popd"]);
+
+/**
+ * The working directory after one `cd`-like command, relative to the starting directory ("" = the starting directory itself), or
+ * undefined when it cannot be known: an unknown starting point, `pushd`/`popd`, no or several arguments, a variable, `~` or `-`, or
+ * a `cd` whose effect does not reach the next command (`cd x || y`, `cd x | y`, `cd x & y`).
+ */
+function directoryAfterCd(base: string | undefined, head: string, args: readonly ShellToken[], next: string | undefined): string | undefined {
+  if (base === undefined || head !== "cd" || (next !== undefined && !SEQUENTIAL_SEPARATORS.has(next))) return undefined;
+  const operands = args.filter((arg) => arg.text !== "--" && !/^-[LPe@]+$/.test(arg.text));
+  const dir = operands.length === 1 && !operands[0].uncertain ? operands[0].text : undefined;
+  if (dir === undefined || dir === "" || dir === "-" || dir.startsWith("~") || /[$`\0\n]/.test(dir)) return undefined;
+  return isAbsolute(dir) ? dir : join(base, dir);
+}
+
+/**
+ * Path candidates of a tool target, for a non-git write job's progress manifest: the target itself for a file tool, or for a shell
+ * command every argument and redirection target of every simple command (dotless names such as `README` or `Makefile` included),
+ * never the executable, a `cd` operand, an option, a URL, a variable or a glob. Relative words are resolved against the directory
+ * the shell is in at that point: the leading `cd <dir>`s, then every later `cd` in sequence (`pwd; cd sub && printf x > README`
+ * names `sub/README`), with a subshell's `cd` undone at its `)`. Once that directory cannot be known, only absolute words are
+ * kept. Pure parsing, bounded.
+ */
+export function pathCandidatesOf(tool: string, target: string | undefined): string[] {
+  if (target === undefined || target.length > MAX_OWNED_PATH_CHARS * 4) return [];
+  if (!isShellTool(tool)) {
+    const path = target.trim();
+    return path !== "" && path.length <= MAX_OWNED_PATH_CHARS && !UNRESOLVED_PATH_WORD.test(path) ? [path] : [];
+  }
+  const { words, dirs } = analyzeShellCommand(target);
+  const knownDirs = dirs.filter((dir): dir is string => dir !== undefined);
+  let base = knownDirs.length === dirs.length
+    ? knownDirs.reduce((current, dir) => (isAbsolute(dir) ? dir : join(current, dir)), "") : undefined;
+  const subshells: Array<string | undefined> = [];
+  const controlStack: Array<"if" | "loop" | "case"> = [];
+  let caseState: "word" | "in" | "pattern" | undefined;
+  let forHeader: "header" | "await_do" | undefined;
+  const paths: string[] = [];
+  let head: string | undefined;
+  let args: ShellToken[] = [];
+  let redirectTarget = false;
+  /** Ends the current simple command at control operator `next` (undefined at the end of the line). */
+  const endCommand = (next: string | undefined) => {
+    if (head !== undefined && DIRECTORY_COMMANDS.has(head)) {
+      base = controlStack.length > 0 ? undefined : directoryAfterCd(base, head, args, next);
+    }
+    head = undefined;
+    args = [];
+  };
+  for (const word of words) {
+    if (caseState !== undefined) {
+      if (caseState === "word") {
+        if (word.op === undefined) caseState = "in";
+        continue;
+      }
+      if (caseState === "in") {
+        if (word.op === "control" && word.text === ";") continue;
+        if (word.op === undefined && word.text === "in") {
+          caseState = "pattern";
+          continue;
+        }
+        caseState = undefined;
+      } else if (caseState === "pattern") {
+        if (word.op === "control") {
+          if (word.text === ")") caseState = undefined;
+          continue;
+        }
+        if (word.text === "esac" && controlStack.at(-1) === "case") {
+          controlStack.pop();
+          caseState = undefined;
+          continue;
+        }
+        continue;
+      }
+    }
+    if (forHeader !== undefined) {
+      if (word.op === "control" && word.text === ";") {
+        forHeader = "await_do";
+      } else if (forHeader === "await_do" && word.op === undefined && word.text === "do") {
+        forHeader = undefined;
+      } else {
+        forHeader = "header";
+      }
+      continue;
+    }
+    if (word.op === "control") {
+      endCommand(word.text);
+      if (word.text === ";;" && controlStack.at(-1) === "case") {
+        caseState = "pattern";
+      } else if (word.text === "(") {
+        subshells.push(base);
+      } else if (word.text === ")") {
+        base = subshells.length > 0 ? subshells.pop() : undefined;
+      }
+      continue;
+    }
+    if (word.op === "redirect") {
+      redirectTarget = true;
+      continue;
+    }
+    const isRedirectTarget = redirectTarget;
+    redirectTarget = false;
+    if (head === undefined && !isRedirectTarget) {
+      if (word.text === "if") {
+        controlStack.push("if");
+        continue;
+      }
+      if (word.text === "while" || word.text === "until") {
+        controlStack.push("loop");
+        continue;
+      }
+      if (word.text === "for") {
+        controlStack.push("loop");
+        forHeader = "header";
+        continue;
+      }
+      if (word.text === "case") {
+        controlStack.push("case");
+        caseState = "word";
+        continue;
+      }
+      if (word.text === "fi") {
+        if (controlStack.at(-1) === "if") controlStack.pop();
+        continue;
+      }
+      if (word.text === "done") {
+        if (controlStack.at(-1) === "loop") controlStack.pop();
+        continue;
+      }
+      if (word.text === "esac") {
+        if (controlStack.at(-1) === "case") controlStack.pop();
+        continue;
+      }
+      if (word.text === "then" || word.text === "elif" || word.text === "else" || word.text === "do" || word.text === "!" || word.text === "{" || word.text === "}") {
+        continue;
+      }
+      // The executable itself is never an owned file; leading assignments are skipped too.
+      if (!word.assignment) head = commandBaseName(word.text);
+      continue;
+    }
+    if (head !== undefined && DIRECTORY_COMMANDS.has(head) && !isRedirectTarget) {
+      args.push(word);
+      continue;
+    }
+    const text = word.text;
+    if (paths.length >= MAX_COMMAND_PATH_TOKENS || word.uncertain) continue;
+    if (text === "" || text.length > MAX_OWNED_PATH_CHARS || text.startsWith("-") || text.includes("://") || UNRESOLVED_PATH_WORD.test(text)) continue;
+    if (isAbsolute(text)) paths.push(text);
+    else if (base !== undefined) paths.push(base === "" ? text : join(base, text));
+  }
+  return paths;
+}
+
+/**
+ * The `realCwd`-relative "/" key of a manifest candidate that lies strictly inside `realCwd` and inside the declared `scope`;
+ * undefined otherwise. The scope is applied here, before any file is touched, so out-of-scope words spend neither the path limit
+ * nor the hash budget.
+ */
+export function ownedPathKey(realCwd: string, candidate: string, scope?: readonly string[]): string | undefined {
+  if (candidate === "" || candidate.includes("\0")) return undefined;
+  const absolute = resolve(realCwd, candidate);
+  if (absolute === realCwd || !isInsidePath(realCwd, absolute)) return undefined;
+  const key = relative(realCwd, absolute).split(sep).join("/");
+  if (key === "" || key === ".." || key.startsWith("../") || isAbsolute(key)) return undefined;
+  if (scope?.length && findScopeViolations([key], scope).length > 0) return undefined;
+  return key;
+}
+
+function isAbsentPath(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/**
+ * The content state of one manifest path. Its parent must resolve inside the pinned `realCwd`; a regular file is opened without
+ * following links and must be the very file (device and inode) the path named, so a file swapped in between the check and the read
+ * is never hashed; a link is identified by its target text and never followed. A missing path is recorded as absent.
+ */
+async function ownedPathState(realCwd: string, absolute: string, budget: { remaining: number }): Promise<ChangedPathState | undefined> {
+  let parent: string;
+  try {
+    parent = await realpath(dirname(absolute));
+  } catch (error) {
+    return isAbsentPath(error) ? { signature: ABSENT_SIGNATURE } : undefined;
+  }
+  if (parent !== realCwd && !isInsidePath(realCwd, parent)) return undefined;
+  const path = join(parent, basename(absolute));
+  let info: BigIntStats;
+  try {
+    info = await lstat(path, { bigint: true });
+  } catch (error) {
+    return isAbsentPath(error) ? { signature: ABSENT_SIGNATURE } : undefined;
+  }
+  try {
+    if (info.isSymbolicLink()) return { signature: await contentSignature(path, info, budget), mtimeMs: Number(info.mtimeNs / 1_000_000n) };
+    if (!info.isFile()) return undefined;
+    const { handle } = await openRegularFile(path, parent);
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (opened.dev !== info.dev || opened.ino !== info.ino || !opened.isFile()) return undefined;
+      return { signature: await hashedSignature(handle, Number(opened.size), budget), mtimeMs: Number(opened.mtimeNs / 1_000_000n) };
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return undefined; // Replaced, vanished or unreadable meanwhile: no evidence either way.
+  }
+}
+
+/** Which directory a path names: its device and inode, stable across renames and distinct from any same-named replacement. */
+export interface DirectoryIdentity {
+  dev: bigint;
+  ino: bigint;
+}
+
+/** The identity of the directory at `path`, or undefined when it is not a readable directory. */
+export async function directoryIdentity(path: string): Promise<DirectoryIdentity | undefined> {
+  try {
+    const stats = await stat(path, { bigint: true });
+    return stats.isDirectory() ? { dev: stats.dev, ino: stats.ino } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Content state of the owned paths of a write job in a directory that is not a Git checkout. `realCwd` is the canonical directory
+ * validated when the job was accepted: it is pinned (never re-derived from a path that could have been swapped since) and must still
+ * resolve to itself and, with `identity`, still be the same directory (device and inode), not another one moved in under its name;
+ * else the answer is undefined (no evidence). Only paths strictly inside it and inside `scope` are read (see `ownedPathKey`), at most
+ * `MAX_OWNED_PATHS` of them, within the fingerprint budget (see `ownedPathState`).
+ */
+export async function ownedManifestStates(
+  realCwd: string, paths: Iterable<string>, scope?: readonly string[], identity?: DirectoryIdentity,
+): Promise<Map<string, ChangedPathState> | undefined> {
+  try {
+    if (await realpath(realCwd) !== realCwd) return undefined;
+  } catch {
+    return undefined;
+  }
+  if (identity !== undefined) {
+    const current = await directoryIdentity(realCwd);
+    if (current === undefined || current.dev !== identity.dev || current.ino !== identity.ino) return undefined;
+  }
+  const files = new Map<string, ChangedPathState>();
+  const budget = { remaining: MAX_FINGERPRINT_HASH_BYTES };
+  for (const candidate of paths) {
+    if (files.size >= MAX_OWNED_PATHS) break;
+    const key = ownedPathKey(realCwd, candidate, scope);
+    if (key === undefined || files.has(key)) continue;
+    const state = await ownedPathState(realCwd, join(realCwd, ...key.split("/")), budget);
+    if (state) files.set(key, state);
+  }
+  return files;
+}
+
+/**
+ * Why a job runs on another route than the one it was given, judged on the ACTUAL route against the reference route: the planned
+ * item's route, else the parent's route for a continuation. A run on the planned route has no override reason, whatever the plan's
+ * own selection source says (a route pinned in the plan is no mismatch). A bare continuation on its parent's route keeps the
+ * parent's reason; a reroute or a refusal fallback is `fallback_reroute`; a caller who switched the route of a continuation is
+ * `continuation_model_switch`; any other route that differs from the plan is `user_override` when the caller named it, else
+ * `plan_mismatch`.
+ */
+export function overrideReasonOf(input: {
+  planned: { harness: string; model: string } | undefined; parent: JobRecord | undefined; inherited: boolean; reroute: boolean;
+  selectionSource: SelectionSource | undefined; harnessId: string; modelId: string; callerNamedRoute: boolean;
+}): OverrideReason | undefined {
+  const { planned, parent, inherited, reroute, selectionSource, harnessId, modelId, callerNamedRoute } = input;
+  const runs = (route: { harness: string; model: string } | undefined) =>
+    route !== undefined && route.harness === harnessId && route.model === modelId;
+  if (inherited && runs(parent)) return parent?.override_reason;
+  if (runs(planned)) return undefined;
+  if (reroute || selectionSource === "fallback") return "fallback_reroute";
+  if (callerNamedRoute && parent !== undefined && !runs(parent)) return "continuation_model_switch";
+  if (planned !== undefined) return callerNamedRoute ? "user_override" : "plan_mismatch";
+  return undefined;
 }
 
 /** The `budget_pressure` warning of a running job, as an object to spread into its activity (empty while under the threshold). */
@@ -326,7 +842,26 @@ function jobTimeOf(job: Pick<JobRecord, "created_at" | "finished_at">, basis: "c
  * A job record plus the vendor family its route resolved to when the job was launched. The vendor is stored in `meta.json` so a
  * later catalog rebinding of the model cannot change who is recorded as having produced an artifact.
  */
-type LaunchedJobRecord = JobRecord & { resolved_vendor?: string };
+type LaunchedJobRecord = JobRecord & {
+  resolved_vendor?: string;
+};
+
+/** A job result plus the runner-only fields it adds (backward compatible, all optional). */
+type LineageJobResult = NonNullable<JobRecord["result"]> & {
+  /** Why a shared write's before -> after diff is unavailable, when it is. */
+  diff_unavailable?: string;
+  /**
+   * True when a shared write's `touched_paths` come from a lossy size+mtime comparison (the working state could not be compared
+   * by content): the list may miss a same-size, same-mtime edit, so its fingerprints use the whole tree.
+   */
+  touched_paths_incomplete?: boolean;
+  /**
+   * M21: the scheme of the shared write's internal fingerprint surface as it was recorded (durable on `meta.json`). A record that
+   * declares one but whose private sidecar is missing or unreadable (persistence failed, or it was lost) is `whole_tree`: the
+   * scope or the display paths never stand in for it after a restart.
+   */
+  fingerprint_surface?: FingerprintSurface["scheme"];
+};
 
 function vendorOfRoute(config: ConfigSnapshot, harnessId: string, modelId: string): string | undefined {
   const model = Object.hasOwn(config.models, modelId) ? config.models[modelId] : undefined;
@@ -436,34 +971,38 @@ async function contentSignature(absolute: string, info: BigIntStats, budget: { r
     return `link:${createHash("sha256").update(target).digest("hex")}`;
   }
   if (!info.isFile()) return `other:${info.size}`;
-  const size = Number(info.size);
+  const handle = await open(absolute, "r");
+  try {
+    return await hashedSignature(handle, Number(info.size), budget);
+  } finally {
+    await handle.close();
+  }
+}
+
+/** The content signature of an open regular file of `size` bytes (see `contentSignature`); the budget is strict. */
+async function hashedSignature(handle: FileHandle, size: number, budget: { remaining: number }): Promise<string> {
   const window = Math.min(size, EDIT_HASH_CHUNK_BYTES);
   const hashesWhole = size <= MAX_HASHED_EDIT_BYTES && size <= budget.remaining;
   const bytesToRead = hashesWhole ? size : Math.min(size, 2 * window);
   if (bytesToRead > budget.remaining) return `skipped:${size}`;
   budget.remaining -= bytesToRead;
   const hash = createHash("sha256");
-  const handle = await open(absolute, "r");
-  try {
-    const chunk = Buffer.allocUnsafe(EDIT_HASH_CHUNK_BYTES);
-    const readRange = async (from: number, to: number): Promise<void> => {
-      for (let position = from; position < to;) {
-        const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, to - position), position);
-        if (bytesRead === 0) return;
-        hash.update(chunk.subarray(0, bytesRead));
-        position += bytesRead;
-      }
-    };
-    if (hashesWhole) {
-      await readRange(0, size);
-      return `sha256:${hash.digest("hex")}`;
+  const chunk = Buffer.allocUnsafe(EDIT_HASH_CHUNK_BYTES);
+  const readRange = async (from: number, to: number): Promise<void> => {
+    for (let position = from; position < to;) {
+      const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, to - position), position);
+      if (bytesRead === 0) return;
+      hash.update(chunk.subarray(0, bytesRead));
+      position += bytesRead;
     }
-    await readRange(0, window);
-    await readRange(Math.max(window, size - window), size);
-    return `sampled:${size}:${hash.digest("hex")}`;
-  } finally {
-    await handle.close();
+  };
+  if (hashesWhole) {
+    await readRange(0, size);
+    return `sha256:${hash.digest("hex")}`;
   }
+  await readRange(0, window);
+  await readRange(Math.max(window, size - window), size);
+  return `sampled:${size}:${hash.digest("hex")}`;
 }
 
 /** Signature prefixes that name a content-hashing strategy; the strategy depends on the budget left, not on the file alone. */
@@ -482,6 +1021,17 @@ function contentChanged(previous: ChangedPathState | undefined, next: ChangedPat
 }
 
 /**
+ * Listings of changed paths that hit `MAX_EDIT_MTIME_PATHS`: a path missing from one of them may have been dirty all along, so its
+ * absence establishes no baseline (see `probeWriteProgress`).
+ */
+const truncatedListings = new WeakSet<ReadonlyMap<string, ChangedPathState>>();
+
+/** Whether a changed-path listing names every changed in-scope path, so a path absent from it was clean when it was taken. */
+export function isCompleteListing(files: ReadonlyMap<string, ChangedPathState>): boolean {
+  return !truncatedListings.has(files);
+}
+
+/**
  * The content identity and mtime of each changed path, so progress can be judged path by path instead of from the newest mtime anywhere.
  * Only paths inside the declared `scope` are read (an empty scope owns everything): a path outside it can never date progress, so it
  * must not spend the fingerprint budget or the path limit that an in-scope path needs.
@@ -490,6 +1040,7 @@ async function changedPathStates(root: string, status: Buffer, scope?: readonly 
   const files = new Map<string, ChangedPathState>();
   const budget = { remaining: MAX_FINGERPRINT_HASH_BYTES };
   const candidates = changedPathsOf(status).filter(({ path }) => !scope?.length || findScopeViolations([path], scope).length === 0);
+  if (candidates.length > MAX_EDIT_MTIME_PATHS) truncatedListings.add(files);
   for (const { path } of candidates.slice(0, MAX_EDIT_MTIME_PATHS)) {
     try {
       const absolute = resolve(root, path);
@@ -590,6 +1141,28 @@ async function gitText(cwd: string, args: string[], maxBuffer: number, jobId?: s
   return (await runFilterFreeGit(cwd, ["--literal-pathspecs", ...args], { jobId, timeout: GIT_SNAPSHOT_TIMEOUT_MS, maxBuffer })).toString("utf8");
 }
 
+/** Largest `git rev-parse` output read for one object name. */
+const MAX_REV_PARSE_BYTES = 4 * 1024;
+
+/**
+ * F6 (R3): resolves `baseRef` to its immutable commit hash AND that commit's Git tree (`<ref>^{commit}` -> `<commit>^{tree}`),
+ * or undefined when it names no commit. Pinning the commit hash at admission guarantees a fresh worktree created later checks out
+ * the exact tree the review round was bound to even if the mutable branch/HEAD moves while queued.
+ */
+async function resolveBaseRefCommitAndTree(
+  cwd: string, baseRef: string, jobId?: string,
+): Promise<{ commit: string; tree: string } | undefined> {
+  if (baseRef === "" || baseRef.includes("\0")) return undefined;
+  try {
+    const commit = (await gitText(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baseRef}^{commit}`], MAX_REV_PARSE_BYTES, jobId)).trim();
+    if (!isGitObjectHash(commit)) return undefined;
+    const tree = (await gitText(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${commit}^{tree}`], MAX_REV_PARSE_BYTES, jobId)).trim();
+    return isGitObjectHash(tree) ? { commit: commit.toLowerCase(), tree: tree.toLowerCase() } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** True when a repository-relative git path (always "/"-separated) lies inside the repository-relative `scope` directory. */
 function isInsideScope(path: string, scope: string): boolean {
   const prefix = scope.split(sep).join("/");
@@ -661,6 +1234,598 @@ async function diffExcerptFor(root: string, changed: readonly string[], after: W
     }
   }
   return [diff, ...untracked].filter(Boolean).join("\n");
+}
+
+/** Largest NUL-separated name listing read for a before -> after content comparison. */
+const MAX_CHANGED_NAMES_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Exact paths whose CONTENT, mode or type differs between two tree-ish objects (`git diff --name-only -z --no-renames`), so a
+ * rename reports both its sides. Undefined when Git fails or the listing overflows (an unknown surface, never an empty one).
+ */
+async function changedPathsBetween(root: string, from: string, to: string, jobId?: string): Promise<string[] | undefined> {
+  try {
+    const listing = await runFilterFreeGit(root, [
+      "--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", IGNORE_SUBMODULES, from, to,
+    ], { jobId, timeout: GIT_SNAPSHOT_TIMEOUT_MS, maxBuffer: MAX_CHANGED_NAMES_BYTES });
+    return listing.toString("utf8").split("\0").filter((path) => path !== "");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Output of a `git diff`, REDACTED and bounded to `maxBytes`: an oversized diff is CUT at the bound (never discarded) and
+ * reported as `truncated`; undefined only when Git itself fails. F4: the capture reads a redaction lookahead past `maxBytes` and
+ * redacts the whole window (multi-line secrets across diff line prefixes included) BEFORE clipping, so a secret straddling the
+ * bound is replaced whole instead of leaving its prefix; a capture Git cut never contributes text from past `maxBytes`.
+ */
+async function boundedGitDiff(
+  root: string, args: string[], maxBytes: number, extraSecrets: string[], jobId?: string,
+): Promise<{ text: string; truncated: boolean } | undefined> {
+  const limit = Math.max(0, Math.floor(maxBytes));
+  const capture = limit + unifiedDiffRedactionLookahead(extraSecrets);
+  let raw: string;
+  let cut: boolean;
+  try {
+    const out = await runFilterFreeGit(root, ["--literal-pathspecs", ...args], { jobId, timeout: GIT_SNAPSHOT_TIMEOUT_MS, maxBuffer: capture });
+    raw = out.toString("utf8");
+    cut = false;
+  } catch (error) {
+    const partial = error as { code?: unknown; stdout?: unknown };
+    if (partial.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || !Buffer.isBuffer(partial.stdout)) return undefined;
+    raw = partial.stdout.toString("utf8");
+    cut = true;
+  }
+  // F4 (R2): a cut capture never shows raw text from past `limit`, even where redaction shrank the text before it.
+  return redactBoundedUnifiedDiff(raw, limit, cut, extraSecrets);
+}
+
+/** Fits a diff into `maxBytes`, appending an explicit marker whenever anything (here or at capture) was cut. */
+export function boundedDiffExcerpt(diff: string, maxBytes: number, alreadyTruncated = false): string {
+  const whole = truncateUtf8(diff, maxBytes);
+  if (!whole.truncated && !alreadyTruncated) return diff;
+  const room = Math.max(0, maxBytes - Buffer.byteLength(DIFF_TRUNCATED_MARKER));
+  return truncateUtf8(diff, room).text + DIFF_TRUNCATED_MARKER;
+}
+
+/**
+ * Past these bounds a P11 scoped fingerprint is not computed and the whole-tree fingerprint is used instead: paths are never
+ * silently dropped from an `s1:` digest.
+ */
+export const MAX_SCOPED_FINGERPRINT_PATHS = 2_048;
+const MAX_SCOPED_FINGERPRINT_BYTES = 64 * 1024 * 1024;
+const MAX_SCOPED_LISTING_BYTES = 8 * 1024 * 1024;
+/** Most touched paths a shared write job SHOWS (the plan ledger keeps at most as many); the fingerprint surface is separate. */
+const MAX_TOUCHED_PATHS = 1_000;
+const MAX_REPO_KEY_CACHE = 256;
+const SCOPED_HASH_CHUNK_BYTES = 256 * 1024;
+const NOFOLLOW_READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const EXECUTABLE_BITS = 0o111;
+
+/**
+ * A repository-relative path exactly as Git names it (whitespace and, on POSIX, backslashes are legal name characters), or
+ * undefined when it is not a plain relative path inside the checkout (absolute, `..`, NUL).
+ */
+function losslessRepoPath(path: string): string | undefined {
+  const slashed = process.platform === "win32" ? path.replace(/\\/g, "/") : path;
+  if (slashed === "" || slashed.includes("\0") || slashed.startsWith("/") || /^[a-zA-Z]:/.test(slashed) && process.platform === "win32") return undefined;
+  const segments = slashed.split("/");
+  if (segments.some((segment) => segment === "..")) return undefined;
+  const kept = segments.filter((segment) => segment !== "" && segment !== ".");
+  return kept.length > 0 ? kept.join("/") : undefined;
+}
+
+/** `(dev, ino)` of a real directory (never followed), or undefined when it is missing, not a directory, or unreadable. */
+async function directoryIdentityOf(path: string): Promise<{ dev: bigint; ino: bigint } | undefined> {
+  try {
+    const info = await lstat(path, { bigint: true });
+    return info.isDirectory() ? { dev: info.dev, ino: info.ino } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when the verified directory `current` still has the identity it was checked with and still resolves to itself. */
+async function directoryStillVerified(current: string, identity: { dev: bigint; ino: bigint }): Promise<boolean> {
+  const now = await directoryIdentityOf(current);
+  if (now === undefined || now.dev !== identity.dev || now.ino !== identity.ino) return false;
+  return (await realpath(current).catch(() => undefined)) === current;
+}
+
+/**
+ * M24: the canonical parent directory of `absolute`, walked one component at a time from `realRoot`. Each component is inspected
+ * with `lstat` (never followed): a real directory is descended into; a symlink is descended into only when it resolves to an
+ * existing directory strictly inside `realRoot`. Null (the path is genuinely absent) ONLY when a verified in-repo directory - still
+ * the same one after the lookup - lacks the next component. Undefined (unverified, fail closed) for anything else: a dangling or
+ * escaping symlink, a non-directory component, a directory swapped mid-walk, or any other error.
+ */
+async function verifiedParentDirectory(realRoot: string, absolute: string): Promise<string | null | undefined> {
+  const segments = relative(realRoot, dirname(absolute)).split(sep).filter((segment) => segment !== "");
+  let current = realRoot;
+  for (const segment of segments) {
+    if (segment === "..") return undefined;
+    const identity = await directoryIdentityOf(current);
+    if (identity === undefined) return undefined;
+    const next = join(current, segment);
+    let info;
+    try {
+      info = await lstat(next, { bigint: true });
+    } catch (error) {
+      if (!isMissing(error)) return undefined;
+      return await directoryStillVerified(current, identity) ? null : undefined;
+    }
+    if (info.isDirectory()) {
+      current = next;
+      continue;
+    }
+    if (!info.isSymbolicLink()) return undefined;
+    // A symlinked directory is followed only to an existing directory inside the checkout; a dangling link is never "absent".
+    const resolved = await realpath(next).catch(() => undefined);
+    if (resolved === undefined || resolved === realRoot || !isInsidePath(realRoot, resolved)) return undefined;
+    if ((await directoryIdentityOf(resolved)) === undefined) return undefined;
+    current = resolved;
+  }
+  return current;
+}
+
+/**
+ * Typed content identity of one working-tree path, pinned to the file descriptor it was read from:
+ * - a regular file is `blob:<100644|100755>:<git blob SHA-1>`, so `chmod +x` changes it;
+ * - a symlink is `symlink:120000:<SHA-1 of its target>` (never followed), so a file <-> symlink swap changes it;
+ * - a missing path is `null` (only when a verified in-repo directory lacks it, see `verifiedParentDirectory`).
+ * Every parent component is verified step by step inside `realRoot`, so no symlinked directory leads outside the checkout. A regular
+ * file is opened with `O_NOFOLLOW`, checked with `fstat` (same inode as the `lstat`, regular, within the byte budget) and read
+ * from that descriptor only; a size or identity change during the read makes it unreadable. Undefined (fail closed: the caller
+ * falls back to the whole-tree fingerprint) for anything else: another file type, an escape, a race, or a spent budget.
+ */
+export async function workingBlobOid(realRoot: string, path: string, budget: { bytes: number }): Promise<string | null | undefined> {
+  const absolute = resolve(realRoot, path);
+  if (!isInsidePath(realRoot, absolute) || absolute === realRoot) return undefined;
+  const walked = await verifiedParentDirectory(realRoot, absolute);
+  if (walked === null || walked === undefined) return walked;
+  const realParent = walked;
+  // M24: `O_NOFOLLOW` guards only the last component, so the verified parent directory is pinned by identity across the open: a
+  // parent swapped for a symlink (or another directory) between `realpath` and the read makes the path unreadable (fail closed).
+  const parentBefore = await directoryIdentityOf(realParent);
+  if (parentBefore === undefined) return undefined;
+  const parentUnchanged = async (): Promise<boolean> => {
+    const now = await directoryIdentityOf(realParent);
+    if (now === undefined || now.dev !== parentBefore.dev || now.ino !== parentBefore.ino) return false;
+    const resolved = await realpath(dirname(absolute)).catch(() => undefined);
+    return resolved === realParent && isInsidePath(realRoot, resolved);
+  };
+  const target = join(realParent, basename(absolute));
+  let info;
+  try {
+    info = await lstat(target, { bigint: true });
+  } catch (error) {
+    if (!isMissing(error)) return undefined;
+    // Absent only when the parent it was looked up in is still the verified one.
+    return await parentUnchanged() ? null : undefined;
+  }
+  if (info.isSymbolicLink()) {
+    try {
+      const link = Buffer.from(await readlink(target), "utf8");
+      budget.bytes -= link.length;
+      if (budget.bytes < 0 || !(await parentUnchanged())) return undefined;
+      return `symlink:120000:${createHash("sha1").update(`blob ${link.length}\0`).update(link).digest("hex")}`;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!info.isFile()) return undefined;
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(target, NOFOLLOW_READ_FLAGS);
+    const pinned = await handle.stat({ bigint: true });
+    if (!pinned.isFile() || pinned.ino !== info.ino || pinned.dev !== info.dev) return undefined;
+    // The descriptor was opened through the verified parent: re-checked once the file is pinned, so a swap during the open is seen.
+    if (!(await parentUnchanged())) return undefined;
+    const size = Number(pinned.size);
+    if (size > budget.bytes) return undefined;
+    budget.bytes -= size;
+    const hash = createHash("sha1").update(`blob ${size}\0`);
+    const chunk = Buffer.allocUnsafe(Math.min(SCOPED_HASH_CHUNK_BYTES, Math.max(1, size + 1)));
+    let read = 0;
+    for (;;) {
+      // One byte past `size` is requested on purpose: a file that grew during the read is detected, never silently cut.
+      const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size + 1 - read), read);
+      if (bytesRead === 0) break;
+      read += bytesRead;
+      if (read > size) return undefined;
+      hash.update(chunk.subarray(0, bytesRead));
+    }
+    const after = await handle.stat({ bigint: true });
+    if (read !== size || after.size !== pinned.size || after.mtimeNs !== pinned.mtimeNs || after.ino !== pinned.ino) return undefined;
+    if (!(await parentUnchanged())) return undefined;
+    const mode = (Number(pinned.mode) & EXECUTABLE_BITS) !== 0 ? "100755" : "100644";
+    return `blob:${mode}:${hash.digest("hex")}`;
+  } catch {
+    // A path that vanished or was swapped between `lstat` and `open` (ELOOP for a new symlink) is unreadable for this pass.
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * P11 scoped artifact fingerprint `s1:<sha256>` over the sorted (exact path, typed content identity or absent) pairs of `paths`
+ * plus every tracked or untracked (not ignored) file `scope` matches, read in the checkout that contains `cwd`. An edit outside
+ * that set leaves it unchanged; an edit, mode change or file/symlink swap inside it changes it. Undefined, so the caller falls back
+ * to the whole-tree fingerprint, when the checkout is not a readable repository, the set is empty or larger than
+ * `MAX_SCOPED_FINGERPRINT_PATHS` (paths are never dropped from the digest), a path is not a plain relative path, or any member
+ * cannot be read safely.
+ */
+export async function scopedArtifactFingerprint(
+  cwd: string, paths: readonly string[], scope: readonly string[] | undefined, jobId?: string,
+): Promise<string | undefined> {
+  try {
+    const root = (await gitText(cwd, ["rev-parse", "--show-toplevel"], 64 * 1024, jobId)).replace(/\r?\n$/, "");
+    if (!root) return undefined;
+    const realRoot = await realpath(root);
+    const members = new Set<string>();
+    for (const path of paths) {
+      const exact = losslessRepoPath(path);
+      if (exact === undefined) return undefined;
+      members.add(exact);
+      if (members.size > MAX_SCOPED_FINGERPRINT_PATHS) return undefined;
+    }
+    if (scope?.length) {
+      const listing = await gitText(realRoot, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], MAX_SCOPED_LISTING_BYTES, jobId);
+      for (const file of listing.split("\0")) {
+        if (file === "" || findScopeViolations([file], scope).length > 0) continue;
+        const exact = losslessRepoPath(file);
+        if (exact === undefined) return undefined;
+        members.add(exact);
+        if (members.size > MAX_SCOPED_FINGERPRINT_PATHS) return undefined;
+      }
+    }
+    if (members.size === 0) return undefined;
+    const budget = { bytes: MAX_SCOPED_FINGERPRINT_BYTES };
+    const entries: Array<{ path: string; oid: string | null }> = [];
+    for (const path of members) {
+      const oid = await workingBlobOid(realRoot, path, budget);
+      if (oid === undefined) return undefined;
+      entries.push({ path, oid });
+    }
+    return computeLosslessScopedFingerprint(entries);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The bare tree object a commit records (the scheme of a working-state tree digest), or undefined on any Git failure. */
+async function treeOfCommit(cwd: string, commit: string, jobId?: string): Promise<string | undefined> {
+  if (!/^[0-9a-f]{7,64}$/i.test(commit)) return undefined;
+  try {
+    const tree = (await gitText(cwd, ["rev-parse", "--verify", "--quiet", `${commit}^{tree}`], 4096, jobId)).trim();
+    return /^[0-9a-f]{40,64}$/.test(tree) ? tree : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Longest text field a pending closure marker keeps (a path, a commit, a tree). */
+const MAX_PATH_TEXT_CHARS = 4096;
+
+/**
+ * The typed identity (`blob:<mode>:<oid>`, `symlink:120000:<oid>`, the `workingBlobOid` scheme) of each named path in a commit;
+ * a path the commit lacks is absent from the map. Undefined when any entry is another kind (a submodule) or Git fails.
+ */
+async function typedTreeEntries(cwd: string, commit: string, paths: readonly string[]): Promise<Map<string, string> | undefined> {
+  if (!/^[0-9a-f]{7,64}$/i.test(commit)) return undefined;
+  try {
+    const listing = await gitText(cwd, ["ls-tree", "-z", "--full-tree", commit, "--", ...paths], 4 * 1024 * 1024);
+    const wanted = new Set(paths);
+    const entries = new Map<string, string>();
+    for (const line of listing.split("\0")) {
+      if (line.length === 0) continue;
+      const match = /^(\d{6}) (\w+) ([0-9a-f]{40,64})\t(.*)$/s.exec(line);
+      if (!match) return undefined;
+      const [, mode, type, oid, path] = match;
+      if (!wanted.has(path)) continue;
+      if (type === "blob" && (mode === "100644" || mode === "100755")) entries.set(path, `blob:${mode}:${oid}`);
+      else if (type === "blob" && mode === "120000") entries.set(path, `symlink:120000:${oid}`);
+      else return undefined;
+    }
+    return entries;
+  } catch {
+    return undefined;
+  }
+}
+
+/** HEAD of the checkout containing `cwd`, or undefined (unborn branch, not a repository, Git failure). */
+async function gitHeadOf(cwd: string, jobId?: string): Promise<string | undefined> {
+  try {
+    return (await gitText(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"], 4096, jobId)).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The dirty surface of a checkout: `ok: false` when Git could not list it (never mistaken for a verified clean checkout);
+ * otherwise its dirty paths (tracked changes, untracked files, and BOTH sides of a rename or copy), with `truncated: true` when
+ * more than `MAX_TOUCHED_PATHS` paths are dirty (or the listing overflowed), so a caller treats the surface as the whole tree.
+ */
+export type DirtySurface = { ok: true; paths: string[]; truncated: boolean } | { ok: false };
+
+/** Parses `git status --porcelain=v1 -z`: every record's path plus the source path of a rename or copy. */
+export function porcelainPaths(status: string): string[] {
+  const records = status.split("\0");
+  const paths: string[] = [];
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index];
+    if (record.length < 4) continue;
+    paths.push(record.slice(3));
+    if (/[RC]/.test(record.slice(0, 2))) {
+      const source = records[++index];
+      if (source) paths.push(source);
+    }
+  }
+  return paths;
+}
+
+async function dirtySurfaceOf(cwd: string, jobId?: string): Promise<DirtySurface> {
+  let status: string;
+  try {
+    status = await gitText(cwd, ["status", "--porcelain=v1", "-uall", "-z", IGNORE_SUBMODULES], 4 * 1024 * 1024, jobId);
+  } catch (error) {
+    // An overflowing listing is a known-dirty, unbounded surface; any other failure is an unknown one.
+    if ((error as { code?: unknown }).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return { ok: true, paths: [], truncated: true };
+    return { ok: false };
+  }
+  // M5: the exact Git path identities are kept (no trimming: `"foo "` is a legal name; no backslash rewriting on POSIX). A name
+  // that is not a plain relative path, or that did not decode losslessly (a U+FFFD from non-UTF-8 bytes), makes the surface
+  // unknown: the whole tree.
+  const exact = new Set<string>();
+  let unrepresentable = false;
+  for (const raw of porcelainPaths(status)) {
+    const path = raw.includes(UNDECODABLE_CHARACTER) ? undefined : losslessRepoPath(raw);
+    if (path === undefined) unrepresentable = true;
+    else exact.add(path);
+  }
+  const paths = [...exact].sort(compareCodeUnits);
+  return paths.length > MAX_TOUCHED_PATHS || unrepresentable
+    ? { ok: true, paths: paths.slice(0, MAX_TOUCHED_PATHS), truncated: true }
+    : { ok: true, paths, truncated: false };
+}
+
+/** What a non-UTF-8 byte sequence of a Git path decodes to: the name cannot be represented exactly. */
+const UNDECODABLE_CHARACTER = "�";
+
+/** The deliverable namespace of a multi-deliverable plan node (`api.review` -> `api`); undefined for a plain subtask ID. */
+function artifactKeyOf(subtaskId: string | undefined): string | undefined {
+  const dot = subtaskId?.indexOf(".") ?? -1;
+  return subtaskId !== undefined && dot > 0 ? subtaskId.slice(0, dot) : undefined;
+}
+
+/** Hex characters of a worktree path digest in a historical worktree's artifact key (M25). */
+const HISTORICAL_WORKTREE_KEY_CHARS = 16;
+
+/**
+ * M25: the artifact key that gives a standalone review of a historical-generation worktree its OWN derived lineage identity,
+ * distinct from the later cycle its surface would otherwise derive: the deliverable key (when any) plus a digest of the worktree.
+ */
+function historicalWorktreeArtifactKey(artifactKey: string | undefined, realCwd: string): string {
+  const digest = createHash("sha256").update(realCwd).digest("hex").slice(0, HISTORICAL_WORKTREE_KEY_CHARS);
+  return `${artifactKey ?? ""}@worktree:${digest}`;
+}
+
+/** Whether a lineage linked, reserved or recorded `jobId`. */
+function entryHoldsJob(entry: LineageEntry, jobId: string): boolean {
+  return entry.job_ids.includes(jobId) ||
+    entry.active_reservations.some((reservation) => reservation.job_id === jobId) ||
+    entry.rounds.some((round) => round.reviewers.some((reviewer) => reviewer.job_id === jobId));
+}
+
+/**
+ * M16: whether the next (or current) round of a lineage is its earned confirmation round: the open last round is one, or the
+ * base rounds are spent, the last one completed, and the single bonus round is earned and unused.
+ */
+function confirmationRoundNext(entry: LineageEntry): boolean {
+  const last = entry.rounds.at(-1);
+  if (last?.is_confirmation) return true;
+  return entry.status === "active" && entry.earned_round_status === "eligible" && !entry.earned_round_used &&
+    entry.rounds.length >= entry.base_rounds && last?.status === "completed";
+}
+
+/** The generation a lineage remembered a worktree in (an untagged one, stored before M25, counts as generation 0). */
+function worktreeTagOf(entry: Pick<LineageEntry, "worktree_generations">, worktree: string): number {
+  return entry.worktree_generations?.find((tag) => tag.path === worktree)?.generation ?? 0;
+}
+
+/** Every job that reviewed (or holds a review reservation in) a lineage: what is left of `job_ids` are its producers. */
+function reviewerJobIdsOf(entry: LineageEntry): Set<string> {
+  const reviewers = new Set<string>();
+  for (const round of entry.rounds) for (const reviewer of round.reviewers) if (reviewer.job_id !== undefined) reviewers.add(reviewer.job_id);
+  for (const reservation of entry.active_reservations) if (reservation.job_id !== undefined) reviewers.add(reservation.job_id);
+  return reviewers;
+}
+
+/** The reviewer identity a job used in a lineage, so its continuation counts as the same reviewer (never as a new round). */
+function reviewerKeyOfJob(entry: LineageEntry, jobId: string): string {
+  const reserved = entry.active_reservations.find((reservation) => reservation.job_id === jobId);
+  if (reserved) return reserved.reviewer_key;
+  for (const round of entry.rounds) {
+    const recorded = round.reviewers.find((reviewer) => reviewer.job_id === jobId);
+    if (recorded) return recorded.reviewer_key;
+  }
+  return `job:${jobId}`;
+}
+
+const EXHAUSTED_REASON_TEXT: Record<ReviewExhaustedDetails["reason"], string> = {
+  no_op_repair: "the repair did not change the reviewed artifact (S1 no-op repair)",
+  stalled: "no blocker was closed in two consecutive rounds (S2 stalled)",
+  confirmation_failed: "the earned confirmation round did not approve",
+  budget_exhausted: "the base review rounds are spent and no confirmation round was earned",
+};
+
+/** REVIEW_EXHAUSTED with the lineage's structured escalation packet (`next_step: "ask_user"`); never retryable or reroutable. */
+function reviewExhaustedError(packet: ReviewExhaustedDetails, artifact?: string): StructuredError {
+  const subject = artifact !== undefined ? `Artifact ${JSON.stringify(artifact)} (review lineage ${packet.lineage_id})` : `Review lineage ${packet.lineage_id}`;
+  return {
+    code: "REVIEW_EXHAUSTED",
+    message: `${subject} is exhausted after ${packet.rounds_used} of at most ${packet.ceiling} review rounds: ` +
+      `${EXHAUSTED_REASON_TEXT[packet.reason] ?? packet.reason}; ${packet.open_blockers.length} blocker(s) remain open. ` +
+      "Nothing is approved automatically: stop and ask the user how to proceed.",
+    retryable: false, failure_scope: "job", safe_to_reroute: false,
+    details: { ...packet, ...(artifact !== undefined ? { artifact } : {}), max_rounds: packet.ceiling },
+  };
+}
+
+/**
+ * M1: every refused lineage reservation is a structured error, never a review silently run outside its round. A repeat of a
+ * final verdict or a confirmation reviewer beyond the single one is a caller error; a busy round (a duplicate, a full round, an
+ * open prior round, an integration in flight) is retryable once it settles.
+ */
+function lineageRefusalError(reason: LineageReservationRefusal, round: number, lineageId: string, message: string): StructuredError {
+  const details = { lineage_id: lineageId, round, refused: reason };
+  switch (reason) {
+    case "final_verdict":
+      return { ...invalidInputError(`Review lineage ${lineageId} round ${round}: ${message} A verdict is final for its artifact version; ` +
+        "repair the artifact (or continue the review job) instead of reviewing the same version again."), details };
+    case "confirmation_single_reviewer":
+      return { ...invalidInputError(`The earned confirmation round ${round} of lineage ${lineageId} admits a single (unified, ` +
+        "cross-vendor) delta reviewer, and it is already reserved. Wait for its verdict instead of adding another reviewer."), details };
+    case "prior_round_open":
+      return { ...failure("CONCURRENCY_LIMIT", `Review round ${round} of lineage ${lineageId} is still being reviewed on another ` +
+        "artifact version; wait for that review to finish, then run this one.", true), details };
+    case "duplicate_reviewer":
+    case "round_full":
+    case "integration_claimed":
+      return { ...failure("CONCURRENCY_LIMIT", `Review lineage ${lineageId} round ${round} refused this reviewer (${reason}): ${message}`, true), details };
+  }
+}
+
+/**
+ * M26: a link the ledger refused because the job is a candidate of a live `orch_integrate` claim, as the retryable
+ * `CONCURRENCY_LIMIT` it is (it clears once the integration releases its claim).
+ */
+function integrationClaimedError(cause: LineageIntegrationClaimedError, lineageId?: string): StructuredError {
+  return {
+    ...failure("CONCURRENCY_LIMIT", `${cause.message} Retry once the integration finished.`, true),
+    details: { refused: cause.refused, job_id: cause.job_id, ...(lineageId !== undefined ? { lineage_id: lineageId } : {}) },
+  };
+}
+
+type RetryOutcome<T> = { ok: true; value: T } | { ok: false; message: string };
+
+/** M11: one durable ledger write, tried twice; the caller fails closed when both attempts throw. */
+async function retryOnce<T>(operation: () => Promise<T>): Promise<RetryOutcome<T>> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return { ok: true, value: await operation() };
+    } catch (cause) {
+      lastError = cause;
+    }
+  }
+  return { ok: false, message: failureMessage(lastError) };
+}
+
+/**
+ * M18: the part of a multi-artifact verdict that concerns one lineage. A finding whose canonical ID is still open in some lineages
+ * goes to those; else a finding whose ordinal `id` names an open blocker of exactly ONE lineage goes to it (F4: an ordinal "F1"
+ * open in several lineages identifies none of them); otherwise a finding naming a file goes to the lineages whose surface holds
+ * it; anything not attributable stays with every lineage (an unplaced blocker is never dropped). A `closed` ID goes only to the
+ * single lineage whose prior open blockers answer to it by ordinal alias: one shared by several lineages closes none of them,
+ * and one no lineage knows changes nothing anywhere. A canonical `finding_id` (F13) closes it in EVERY lineage that has it open
+ * (the same unplaced blocker recorded in two lineages is one finding). The decision itself is never changed.
+ */
+function attributeVerdict(verdict: VerdictContract, own: LineageReservationHold, all: readonly LineageReservationHold[]): VerdictContract {
+  const normalize = (id: string | undefined) => (id ?? "").replace(/\s+/g, " ").trim();
+  const canonicalHoldersOf = (ids: readonly string[]) => all.filter((hold) => ids.some((id) => hold.priorFindingIds.includes(id)));
+  const aliasHoldersOf = (ids: readonly string[]) => all.filter((hold) => ids.some((id) => hold.priorOpenIds.includes(id)));
+  const belongs = (item: MustFixItem): boolean => {
+    const canonical = [...new Set([item.finding_id, canonicalFindingId(item)].map(normalize).filter(Boolean))];
+    const byCanonical = canonicalHoldersOf(canonical);
+    if (byCanonical.length > 0) return byCanonical.includes(own);
+    const ordinal = normalize(item.id);
+    const byId = ordinal ? aliasHoldersOf([ordinal]) : [];
+    if (byId.length === 1) return byId[0] === own;
+    if (item.file !== undefined) {
+      // M6: raw inputs, so an explicit directory (`src/dir.v1/`) keeps its trailing-slash meaning (`surfacesIntersect` normalizes).
+      const byFile = all.filter((hold) => hold.surface !== undefined && surfacesIntersect(hold.surface, [item.file!]));
+      if (byFile.length > 0) return byFile.includes(own);
+    }
+    return true;
+  };
+  const closedHere = (rawId: string): boolean => {
+    const id = normalize(rawId);
+    const canonicalHolders = canonicalHoldersOf([id]);
+    if (canonicalHolders.length > 0) return canonicalHolders.includes(own);
+    const aliasHolders = aliasHoldersOf([id]);
+    return aliasHolders.length === 0 || (aliasHolders.length === 1 && aliasHolders[0] === own);
+  };
+  return { ...verdict, must_fix: verdict.must_fix.filter(belongs), ...(verdict.closed ? { closed: verdict.closed.filter(closedHere) } : {}) };
+}
+
+/**
+ * GLM F3: ordinal `id` aliases that cannot name one blocker across the lineages of a single review: an ordinal open in two or
+ * more lineages, or an ordinal of one lineage that is another lineage's canonical `finding_id`. Never offered as an alias.
+ */
+function crossLineageAmbiguousIds(holds: ReadonlyArray<Pick<LineageReservationHold, "priorOpenIds" | "priorFindingIds">>): string[] {
+  const canonical = new Set(holds.flatMap((hold) => hold.priorFindingIds));
+  const ordinalHolders = new Map<string, number>();
+  for (const hold of holds) {
+    for (const id of new Set(hold.priorOpenIds)) {
+      if (!hold.priorFindingIds.includes(id)) ordinalHolders.set(id, (ordinalHolders.get(id) ?? 0) + 1);
+    }
+  }
+  return [...ordinalHolders].filter(([id, count]) => count >= 2 || canonical.has(id)).map(([id]) => id).sort(compareCodeUnits);
+}
+
+/** Surface entries that stand for the whole repository (no narrower diff scope). */
+const WHOLE_SURFACE_ENTRIES: ReadonlySet<string> = new Set(["", ".", "*", "**"]);
+
+/**
+ * The scope of one lineage's inter-round diff: the whole repository (`all`), exact pathspecs (`scoped`), nothing the reviewer
+ * can see (`empty`), or no safe scope at all (`unavailable`, the diff then fails closed).
+ */
+export type DeltaDiffScope =
+  | { kind: "all" }
+  | { kind: "scoped"; pathspecs: string[] }
+  | { kind: "empty" }
+  | { kind: "unavailable"; reason: string };
+
+/**
+ * F1: the repo-relative scope one lineage's inter-round diff is limited to: its surface, kept within the reviewer's cwd
+ * (`relativeCwd`, `/`-separated) when the review runs in a subdirectory; the subdirectory itself for a whole-tree surface; `all`
+ * only for a whole-tree lineage reviewed at the repository root. A surface entirely outside the cwd is `empty` and a surface
+ * that cannot be narrowed to `MAX_PATHSPECS` entries is `unavailable` (`pathspec_limit_exceeded`): neither is ever widened to
+ * the cwd or the whole repository.
+ */
+export function deltaDiffPathspecs(surface: readonly string[] | undefined, relativeCwd: string): DeltaDiffScope {
+  // Empty and `.` segments dropped only: a path's exact bytes (a trailing space included) are kept for Git to match.
+  const tidy = (path: string): string => path.split("/").filter((segment) => segment !== "" && segment !== ".").join("/");
+  const cwdPrefix = tidy(relativeCwd);
+  const inCwd = !WHOLE_SURFACE_ENTRIES.has(cwdPrefix);
+  const entries = (surface ?? []).map(tidy);
+  const whole = entries.length === 0 || entries.some((entry) => WHOLE_SURFACE_ENTRIES.has(entry));
+  if (whole) return inCwd ? { kind: "scoped", pathspecs: [cwdPrefix] } : { kind: "all" };
+  const unique = [...new Set(entries)].sort(compareCodeUnits);
+  if (!inCwd) return boundPathspecs(unique);
+  const scoped = new Set<string>();
+  for (const entry of unique) {
+    if (entry === cwdPrefix || entry.startsWith(`${cwdPrefix}/`)) scoped.add(entry);
+    // A directory holding the cwd narrows to the cwd; a `**/x` glob matches below the cwd exactly as `<cwd>/**/x`.
+    else if (cwdPrefix.startsWith(`${entry}/`)) scoped.add(cwdPrefix);
+    else if (entry.startsWith("**/")) scoped.add(`${cwdPrefix}/${entry}`);
+  }
+  return scoped.size > 0 ? boundPathspecs([...scoped]) : { kind: "empty" };
+}
+
+/**
+ * R3-F2: a pathspec list within `MAX_PATHSPECS`: never widened to a parent directory, the cwd, or the whole repository; any list
+ * past `MAX_PATHSPECS` fails closed as `unavailable` (`pathspec_limit_exceeded`).
+ */
+function boundPathspecs(entries: readonly string[]): DeltaDiffScope {
+  const sorted = [...new Set(entries)].sort(compareCodeUnits);
+  return sorted.length <= MAX_PATHSPECS
+    ? { kind: "scoped", pathspecs: sorted }
+    : { kind: "unavailable", reason: "pathspec_limit_exceeded" };
 }
 
 export interface RunJobRequest {
@@ -740,6 +1905,10 @@ export interface StoredPlanItem {
   native_subagents?: NativeSubagentPolicy;
   /** Why the planner picked this route; copied onto every job of the subtask. */
   selection_source?: SelectionSource;
+  /** The subtask pinned its effort (`override.effort`): a round >= 2 delta re-review keeps it instead of right-sizing it. */
+  effort_pinned?: boolean;
+  /** F10a: the routed effort a `delta_review` item was right-sized from; restored while the review holds a round-1 lineage. */
+  base_effort?: string;
 }
 
 export interface StoredPlan {
@@ -933,11 +2102,15 @@ interface Execution {
   plan?: { item?: StoredPlanItem; output?: ContractKind; scope?: string[]; acceptance?: string[] };
 }
 
+/** A queue slot request that also names its model, so admission can see a model pool held after PROVIDER_OVERLOADED. */
+type AdmissionSlotRequest = QueuedSlotRequest & { modelId?: string };
+
 /** Why a queued job is still waiting, for `orch_status`. */
 export interface QueueExplanation {
   /** 1-based place among the waiting jobs of the same session. */
   position: number;
-  blocked_by: BlockReason | "starting";
+  /** `provider_overloaded`: the job's model pool is held after a definitive PROVIDER_OVERLOADED until the cooldown ends. */
+  blocked_by: BlockReason | "starting" | "provider_overloaded";
 }
 
 /** Live running-job counts; `session_*` fields are present only when a session key was given. */
@@ -975,6 +2148,16 @@ interface JobState {
   beforeSpawn?: TreeFingerprint;
   /** Dirty paths before a shared write job started; the delta against it shows what the job changed. */
   beforeSnapshot?: WorkspaceSnapshot;
+  /** Tree of the shared checkout's working state before a shared write job started; the P11 diff starts from it. */
+  beforeTree?: string;
+  /** HEAD before a shared write job started: a commit the worker made during the job is part of what it touched. */
+  beforeHead?: string;
+  /** Lossless internal fingerprint surface of a finished shared write (never shown; see `FingerprintSurface`). */
+  fingerprintSurface?: FingerprintSurface;
+  /** Review-lineage rounds this verdict job holds; recorded on completion, released on any other outcome. */
+  lineageReservations?: LineageReservationHold[];
+  /** Plan review-round holds transferred from the admission: given back with the lineage holds on any non-verdict outcome. */
+  planRoundHolds?: RunHold["rounds"];
   /** Sanitized checkpoint of a job that stopped early (also persisted as checkpoint.json); handoff fallback. */
   checkpoint?: ProgressCheckpoint;
   ready: boolean;
@@ -1012,6 +2195,8 @@ interface JobState {
   outputBytes: number;
   /** In-memory only: lifecycle phase for status reads; never persisted, never bumps `version` or `changeSeq`. */
   livePhase?: JobPhase;
+  /** The parser already missed output (a dropped oversized line) or failed: what it reports no longer proves anything. */
+  parserIncomplete?: boolean;
   /** In-memory only: the batch launch's MCP tightening (see `RunInternalOptions.planMcp`), carried to later auto_advance waves. */
   planMcp?: LaunchReadyMcpOptions;
   /** In-memory only: the running job's stream parser, read through `liveProgress()`; cleared when the job is terminal. */
@@ -1031,6 +2216,11 @@ interface JobState {
   /** Blind-judge label -> candidate job ID; never shown to the judge. */
   judgeLabelMap?: Record<string, string>;
   reviewedUpstream?: Record<string, ReviewedUpstream>;
+  /**
+   * M33: write producers a planned review reaches only through readonly intermediaries (author -> summary -> review), resolved at
+   * admission. Recorded with `reviewedUpstream` into the node's `reviewed_upstream`, so a rerun of such a producer stales the review.
+   */
+  transitiveReviewedUpstream?: Record<string, ReviewedUpstream>;
   /** Plan subtask origin preserved across bare continuation hops (even with context_id) for saved `requires` enforcement. */
   savedSubtaskRef?: SavedSubtaskRef;
   /** Set when this run is the (single) reroute allowed after a CONTENT_REFUSAL of the same logical subtask. */
@@ -1039,6 +2229,27 @@ interface JobState {
   lastProductiveAt?: number;
   /** The changed paths of the previous progress probe, compared path by path with the next one. */
   progressFiles?: ReadonlyMap<string, ChangedPathState>;
+  /** Wall-clock ms at which the listing in `progressFiles` was taken. */
+  progressProbedAt?: number;
+  /** Whether `progressFiles` (a Git listing) named every changed in-scope path; a path absent from it was then clean. */
+  progressComplete?: boolean;
+  /**
+   * Generation of write-progress probes. A probe commits its result only while the generation it started in is current; a
+   * pre-spawn baseline that did not finish before the CLI started bumps it, so its (possibly post-edit) result is discarded.
+   */
+  probeEpoch?: number;
+  /** The canonical cwd validated at admission: the root of a non-git job's owned-file manifest (never re-derived). */
+  pinnedRealCwd?: string;
+  /** Device and inode of the cwd validated at admission; `pinnedRealCwd` only counts while it still names this directory. */
+  pinnedCwdIdentity?: DirectoryIdentity;
+  /** `stuck_detection` of the job: "off" disables the polling watchdog and every stall veto. */
+  stuckDetection?: DefaultsConfig["stuck_detection"];
+  /** Output mode of the running CLI; only a streaming parser can prove a job is still before execution. */
+  outputMode?: "streaming" | "buffered";
+  /** The parser's tool-call count once ALL output was drained and parsed; undefined when that is not reliably known. */
+  drainedToolCalls?: number;
+  /** True once the process tree was confirmed ended. */
+  treeTerminated?: boolean;
   /** In-memory only: monotonic ms at which the child was spawned (exec phase start). */
   execStartedMs?: number;
   /** In-memory only: per-command durations collected from streamed tool events. */
@@ -1047,6 +2258,28 @@ interface JobState {
   execEndedMs?: number;
   /** In-memory only: wall-clock ms spent capturing the worktree artifact and diff. */
   captureMs?: number;
+  /** In-memory only (write jobs): checks the checkout for edits; coalesced, so at most one runs at a time. */
+  writeProbe?: () => Promise<void>;
+  /** In-memory only (write jobs): the pre-spawn baseline probe, never coalesced with `writeProbe`. */
+  baselineProbe?: () => Promise<void>;
+  writeProbeInFlight?: Promise<void>;
+  /** `performance.now()` when the last throttled (shell-triggered) write probe started. */
+  lastShellProbeAt?: number;
+  /** A shell-triggered probe deferred by the throttle; cleared when the job ends. */
+  shellProbeTimer?: ReturnType<typeof setTimeout>;
+  /** In-memory only (write jobs outside Git): bounded set of path-like targets seen in tool calls and the declared scope. */
+  observedPaths?: Set<string>;
+  /**
+   * Tool lifecycle seen from the parser's live counters and tool trail (adapter-agnostic): how many tool starts were observed, and
+   * the calls still open by ordinal (the n-th tool start of the attempt), which is their correlation id from start to end.
+   */
+  toolLifecycle?: { seen: number; open: Map<number, { tool: string; target?: string }>; events: number };
+  /** An unresolved high-confidence stall: vetoes extensions until verified progress or `STALL_CLEAR_OK_ACTIONS` clean actions. */
+  activeStall?: { at: number; okActionsSince: number };
+  /** The open polling call (its ordinal and monotonic start), if any; cleared when it completes or real work starts. */
+  polling?: { openCalls?: Map<number, number>; openCall?: number; openSince?: number; reported: boolean };
+  /** Cancellable watchdog that reports a polling stall once `POLLING_STALL_THRESHOLD_MS` passed without progress. */
+  pollingTimer?: ReturnType<typeof setTimeout>;
 }
 
 /** A staged integration: the staging worktree and the candidate jobs it combines. */
@@ -1073,6 +2306,235 @@ interface CandidateEntry {
   order: number;
 }
 
+/** A repo-scoped review lineage a verdict job will reserve a round in (see `LineageLedger`). */
+interface LineageTarget {
+  repoKey: string;
+  lineageId: string;
+  /** Fingerprint of the artifact version under review. */
+  artifactDigest?: string;
+  reviewerKey: string;
+  context: LineageContextInput;
+  /** Logical plan artifact (author subtask) the lineage tracks, when the review is plan-bound. */
+  artifact?: string;
+  /**
+   * Producer jobs of the reviewed artifact: linked again once reserved (a closed lineage reopened for a new cycle starts without
+   * job IDs), protected from an integration claim at admission (M26), and read for confirmation independence and coverage (M14).
+   */
+  producerJobIds: string[];
+  /**
+   * M14: false when the producers must NOT be linked to this lineage (a coherence review's set lineage: each deliverable keeps its
+   * own lineage and candidate link), so they only inform admission. Defaults to true.
+   */
+  linkProducers?: boolean;
+  /** Plan review stages expected to review this same artifact version as peers of one round (multi-stage reviews). */
+  expectedPeers?: string[];
+  /** Paths and scope globs of the reviewed surface (per-lineage finding attribution, confirmation scope check). */
+  surface?: string[];
+}
+/** Expected peer stages of one review round (the ledger's own per-round reviewer bound). */
+const MAX_EXPECTED_REVIEW_PEERS = MAX_PEER_REVIEWERS_PER_ROUND;
+/** Lineages of one cancelled plan whose open rounds are finalized (M16). */
+const MAX_PLAN_PEER_LINEAGES = 64;
+/**
+ * M34: largest REVIEW_EXHAUSTED packet a job result carries inline, far below the job store's 262,144-byte `meta.json` read
+ * limit; a larger one is cut (see `boundedExhaustedPacket`).
+ */
+export const MAX_RESULT_EXHAUSTED_PACKET_BYTES = 32 * 1024;
+const MAX_EXHAUSTED_PACKET_REVIEWERS = 32;
+const MAX_EXHAUSTED_PACKET_BLOCKERS = 64;
+const MAX_EXHAUSTED_DESCRIPTION_CHARS = 400;
+const MAX_REVIEW_CEILING_ROUNDS = MAX_REVIEW_CEILING;
+
+/**
+ * Internal P11 fingerprint surface of a finished shared write: the exact repository-relative paths whose CONTENT changed (never
+ * clipped, trimmed or redacted, so it is never shown), or `whole_tree` when that set could not be verified or bounded; the scoped
+ * fingerprint then falls back to the whole-tree one instead of hashing a partial set.
+ */
+type FingerprintSurface = { scheme: "paths"; paths: string[] } | { scheme: "whole_tree"; reason: string };
+/** Largest persisted fingerprint surface; a larger one is recorded as `whole_tree`. */
+const MAX_FINGERPRINT_SURFACE_BYTES = 2 * 1024 * 1024;
+/**
+ * F17: total size `plans/.fingerprint-surfaces` is pruned down to, oldest first (sidecars of queued or running jobs are never
+ * removed). Every sidecar counts: a pruning pass inspects them all.
+ */
+const MAX_FINGERPRINT_SURFACES_BYTES = 64 * 1024 * 1024;
+/** F3 (R2): most adapter invocation builds per run while the adapter keeps reporting secrets the prompt was not redacted against. */
+const MAX_SECRET_REBUILD_PASSES = 3;
+/** Most recent lineage jobs searched for a producer's fingerprint surface (a standalone review of a shared checkout). */
+const MAX_PRODUCER_SURFACE_LOOKUPS = 32;
+/**
+ * The lineage ledger keeps at most this many `touched_paths` per lineage (its `MAX_TRACKED_PATHS`): a list that reached it may be
+ * cut, so it never proves the complete delta on its own (M14).
+ */
+const LINEAGE_TRACKED_PATHS_CAP = 512;
+const FINGERPRINT_SURFACES_DIR = ".fingerprint-surfaces";
+/** Private directory of durable lineage bookkeeping markers (pending post-apply closures, unsettled review outcomes). */
+const LINEAGE_PENDING_DIR = ".lineage-pending";
+/** Scope of a review surface that could not be listed exactly: the whole tree (every tracked path intersects it). */
+const WHOLE_TREE_SCOPE = "**";
+/** A post-apply lineage closure persisted around an apply (M27), settled idempotently at the applied generations. */
+interface PendingClosureMarker {
+  integration_id: string;
+  /** True once Git landed the apply; false while it is in progress (in doubt after a crash). */
+  applied: boolean;
+  lineages: Array<{ repo_key: string; lineage_id: string; generation: number }>;
+  /**
+   * Git evidence to decide later whether the apply landed: the target checkout, the staged candidate commit and its tree, the
+   * commit the staged patch starts from, and the target's HEAD just before the apply.
+   */
+  target_repo_path?: string;
+  candidate_sha?: string;
+  artifact_digest?: string;
+  base_commit?: string;
+  pre_apply_head?: string;
+  /**
+   * F7: the apply's outcome, persisted with `applied: true`, so a crash before the stage descriptor, the job records and the plan
+   * ledger were updated is replayed by reconcile (stage promoted to applied, candidates marked integrated and cleaned).
+   */
+  settlement?: PendingClosureSettlement;
+}
+interface PendingClosureSettlement {
+  applied_at: string;
+  job_ids: string[];
+  cleaned_job_ids: string[];
+  plan_id?: string;
+  undo_ref?: string;
+}
+type PendingClosureEvidence = Pick<PendingClosureMarker, "target_repo_path" | "candidate_sha" | "artifact_digest" | "base_commit" | "pre_apply_head">;
+/** F7: a persisted apply settlement, validated (undefined when absent or damaged: reconcile then keeps the stage's own fields). */
+function readClosureSettlement(raw: unknown): PendingClosureSettlement | undefined {
+  const value = asJsonObject(raw);
+  if (!value) return undefined;
+  const { applied_at: appliedAt, job_ids: jobIds, cleaned_job_ids: cleaned, plan_id: planId, undo_ref: undoRef } = value;
+  if (typeof appliedAt !== "string" || !Number.isFinite(Date.parse(appliedAt))) return undefined;
+  if (!Array.isArray(jobIds) || jobIds.length === 0 || jobIds.length > MAX_PENDING_CLOSURE_LINEAGES || !jobIds.every(validPrivateId)) return undefined;
+  if (!Array.isArray(cleaned) || cleaned.length > MAX_PENDING_CLOSURE_LINEAGES + 1 || !cleaned.every(validPrivateId)) return undefined;
+  if (planId !== undefined && !validPrivateId(planId)) return undefined;
+  if (undoRef !== undefined && (typeof undoRef !== "string" || undoRef.length > MAX_PATH_TEXT_CHARS)) return undefined;
+  return {
+    applied_at: appliedAt, job_ids: [...jobIds], cleaned_job_ids: [...cleaned],
+    ...(planId !== undefined ? { plan_id: planId } : {}), ...(undoRef !== undefined ? { undo_ref: undoRef } : {}),
+  };
+}
+
+/** Whether a pending closure's apply is in the target's working tree, proven absent, or undecidable from the evidence. */
+type ClosureLanding = "landed" | "not_landed" | "unknown";
+/** Changed paths an apply's landing is checked over; a larger delta stays undecided (the marker is kept). */
+const MAX_CLOSURE_EVIDENCE_PATHS = 256;
+const MAX_CLOSURE_EVIDENCE_BYTES = 64 * 1024 * 1024;
+/** Failures `applyIntegration` raises before Git writes anything to the target: nothing can have landed. */
+const PRE_APPLY_FAILURE_CODES: ReadonlySet<string> = new Set(["SANDBOX_POLICY_VIOLATION", "TARGET_DIRTY", "INVALID_CWD", "WORKTREE_ERROR"]);
+const MAX_PENDING_CLOSURE_BYTES = 256 * 1024;
+const MAX_PENDING_CLOSURE_LINEAGES = 512;
+/** Markers settled per reconcile pass; the rest wait for the next pass. */
+const MAX_PENDING_CLOSURE_MARKERS = 256;
+/** Repository lineage stores reaped per reconcile pass. */
+const MAX_RECONCILED_LINEAGE_REPOS = 256;
+/** M26: claim, re-lookup, release-and-re-acquire rounds one integration makes before it refuses with a retryable CONCURRENCY_LIMIT. */
+const MAX_INTEGRATION_CLAIM_ATTEMPTS = 3;
+
+type RepoLineages = { repoKey: string; lineages: LineageEntry[] };
+
+/** M26: whether the claim taken over `claimed` still covers every lineage `current` names, each at the generation claimed. */
+function claimCovers(claimed: readonly RepoLineages[], current: readonly RepoLineages[]): boolean {
+  const generations = new Map<string, number>();
+  for (const { repoKey, lineages } of claimed) {
+    for (const entry of lineages) generations.set(`${repoKey}\u0000${entry.lineage_id}`, entry.generation);
+  }
+  return current.every(({ repoKey, lineages }) =>
+    lineages.every((entry) => generations.get(`${repoKey}\u0000${entry.lineage_id}`) === entry.generation));
+}
+
+/** M26: the union of two lineage sets per repository; the current entry (its generation) wins over the earlier one. */
+function unionLineages(earlier: readonly RepoLineages[], current: readonly RepoLineages[]): RepoLineages[] {
+  const byRepo = new Map<string, Map<string, LineageEntry>>();
+  for (const { repoKey, lineages } of [...earlier, ...current]) {
+    const entries = byRepo.get(repoKey) ?? new Map<string, LineageEntry>();
+    for (const entry of lineages) entries.set(entry.lineage_id, entry);
+    byRepo.set(repoKey, entries);
+  }
+  return [...byRepo].map(([repoKey, entries]) => ({ repoKey, lineages: [...entries.values()] }));
+}
+
+/**
+ * M9: a plan review-round hold whose give-back failed, persisted durably in the pending-marker directory so a later reconcile
+ * (after the error or a restart) gives the round back; removed only once that release succeeded.
+ */
+interface PendingPlanReleaseMarker {
+  kind: "plan_round_release";
+  plan_id: string;
+  /** The logical plan artifact (author subtask) whose round the job held. */
+  artifact_key: string;
+  version_key: string;
+  job_id: string;
+  max_rounds: number;
+  recorded_at: string;
+}
+const PENDING_PLAN_RELEASE_PREFIX = "planrelease-";
+const MAX_PENDING_PLAN_RELEASE_BYTES = 16 * 1024;
+/** Pending plan releases retried per reconcile pass; the rest wait for the next pass. */
+const MAX_PENDING_PLAN_RELEASE_MARKERS = 256;
+const MAX_PENDING_PLAN_RELEASE_FIELD_CHARS = 4096;
+
+/** The marker ID of one plan-round hold: stable for the same hold, so a repeated failure rewrites one marker. */
+function pendingPlanReleaseId(hold: { planId: string; artifactId: string; versionKey: string; jobId: string }): string {
+  const digest = createHash("sha256").update(JSON.stringify([hold.planId, hold.artifactId, hold.versionKey, hold.jobId])).digest("hex");
+  return `${PENDING_PLAN_RELEASE_PREFIX}${digest.slice(0, 40)}`;
+}
+
+/** A persisted pending plan release, validated field by field; undefined for anything malformed. */
+function parsePendingPlanRelease(value: unknown): PendingPlanReleaseMarker | undefined {
+  const object = asJsonObject(value);
+  if (!object || object.kind !== "plan_round_release") return undefined;
+  const text = (field: string) => {
+    const raw = object[field];
+    return typeof raw === "string" && raw.length <= MAX_PENDING_PLAN_RELEASE_FIELD_CHARS ? raw : undefined;
+  };
+  const planId = text("plan_id");
+  const artifactKey = text("artifact_key");
+  const versionKey = text("version_key");
+  const jobId = text("job_id");
+  const maxRounds = object.max_rounds;
+  if (!planId || !artifactKey || versionKey === undefined || !jobId || !Number.isInteger(maxRounds) || (maxRounds as number) < 1) return undefined;
+  return {
+    kind: "plan_round_release", plan_id: planId, artifact_key: artifactKey, version_key: versionKey, job_id: jobId,
+    max_rounds: maxRounds as number, recorded_at: text("recorded_at") ?? "",
+  };
+}
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+/** Marker appended to a diff excerpt cut at its byte bound. */
+const DIFF_TRUNCATED_MARKER = "\n[... diff truncated: the full change is larger than this excerpt ...]\n";
+
+/** One lineage round reservation a verdict job holds. */
+interface LineageReservationHold {
+  repoKey: string;
+  lineageId: string;
+  token: string;
+  round: number;
+  isConfirmation: boolean;
+  /** IDs of the blockers open after the previous round: canonical `finding_id`s and their ordinal `id` aliases. */
+  priorOpenIds: string[];
+  /** F13: only the canonical `finding_id`s of `priorOpenIds` (never an ordinal alias). */
+  priorFindingIds: string[];
+  repairScope: string[];
+  /** The job already held this reservation (a restart): never given back on a refusal. */
+  alreadyReserved: boolean;
+  artifact?: string;
+  /** Round ceiling of the lineage (exhaustion details). */
+  ceiling?: number;
+  /** Reviewed surface (paths and scope globs) for per-lineage attribution of findings. */
+  surface?: string[];
+  /** W1: Git tree this reviewer reviews (the inter-round diff's end point), recorded on the round. */
+  reviewTree?: string;
+  /** F6: the checkout the reviewer actually inspects could not be snapshotted; no admission-time tree stands in for it. */
+  reviewTreeUnavailable?: boolean;
+  /** W1: set only once the server's delta packet for this lineage is in the reviewer's prompt (activates attested closure). */
+  deltaPacketInjected?: boolean;
+}
+
 /** Internal-only switches of `run()`. */
 /** Reservations one admission holds until its job is queued (`committed`); `releaseHold` gives them back otherwise. */
 interface RunHold {
@@ -1083,6 +2545,12 @@ interface RunHold {
   claim?: QueuedSlotRequest;
   /** The review round reservation deferred until the capacity checks passed. */
   pendingRounds?: { plan: PersistedPlanRecord; item: StoredPlanItem; reviewed: Record<string, ReviewedUpstream> };
+  /** Review lineages resolved before the queue claim; reserved right after it, ahead of the plan's own rounds. */
+  lineageTargets?: LineageTarget[];
+  /** Lineage rounds this admission reserved; moved to the job when it is queued, released otherwise. */
+  lineage?: LineageReservationHold[];
+  /** Producer links this admission added to a first round (M10); taken back with the reservations when the run is refused. */
+  producerLinks?: Array<{ repoKey: string; lineageId: string; jobId: string }>;
   committed: boolean;
   /** Opens the `client_request_id` admission gate for concurrent duplicates (idempotent); set while this admission owns the gate. */
   openRequestGate?: () => void;
@@ -1400,6 +2868,8 @@ function inheritFromParent(request: RunJobRequest, parent: JobRecord | undefined
     effort: request.effort ?? (switchedModel ? undefined : parent.effort),
     mode: request.mode ?? parent.mode,
     isolation: request.isolation ?? parent.isolation,
+    // A review continuation keeps its parent's verdict contract, so it keeps counting against the parent's lineage rounds.
+    ...(request.output === undefined && parent.contract_kind === "verdict" ? { output: "verdict" as const } : {}),
     // A readonly continuation keeps the access its parent needed; a write continuation never carries it (requires is readonly-only).
     // A saved plan subtask's own requires are authoritative: a parent never adds any to a subtask that declared none.
     ...(inheritRequires && request.requires === undefined && parent.requires !== undefined && (request.mode ?? parent.mode) === "readonly"
@@ -1523,12 +2993,37 @@ function isTerminal(job: JobRecord): boolean {
   return job.status !== "queued" && job.status !== "running";
 }
 
+/** An explicit terminal status read from disk; a missing or unknown one is not. */
+function isTerminalStatus(status: unknown): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled" || status === "timed_out";
+}
+
 function isAllTerminal(states: readonly JobState[]): boolean {
   return states.length > 0 && states.every((state) => isTerminal(state.record));
 }
 
 function timerDuration(ms: number, cap = MAX_TIMER_MS): number {
   return Number.isNaN(ms) ? 0 : Math.max(0, Math.min(cap, ms));
+}
+
+/** Waits for `work`, but never longer than `ms`; the work itself keeps running when the wait gives up. True when it settled. */
+async function withinMs(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let giveUp: ReturnType<typeof setTimeout> | undefined;
+  const unanswered = new Promise<boolean>((resolveWait) => { giveUp = setTimeout(() => resolveWait(false), ms); });
+  try {
+    return await Promise.race([work.then(() => true, () => true), unanswered]);
+  } finally {
+    clearTimeout(giveUp);
+  }
+}
+
+/** The parser's monotonic tool-call count, or undefined when it has no live counters or they fail. */
+function liveToolCalls(parser: AdapterStreamParser): number | undefined {
+  try {
+    return parser.liveProgress?.().tool_calls;
+  } catch {
+    return undefined;
+  }
 }
 
 type WorktreeReuseCheck = "ok" | "missing" | "unsafe";
@@ -1844,6 +3339,10 @@ function safeFlushLength(pending: string, extraSecrets: readonly string[]): numb
  * Copies a stream into its bounded log. When `isForcedDrain()` is true the stream was destroyed on purpose (a leftover
  * process held it open after the CLI exited): the premature close is not an error, what was read is still flushed, and
  * the result is true to tell the caller that trailing output was dropped.
+ *
+ * With `parser` (the stdout parser whose `sanitizeLine` this is), a line the parser suppressed as a repeat (see
+ * `isSuppressedClaudeLogLine`) is skipped together with its newline, and the parser's pending repeat summary
+ * (`flushLogSummary`) is appended as the log's last line at the end of the stream, unless the log was already cut.
  */
 export async function consumeLog(
   stream: Readable,
@@ -1853,12 +3352,15 @@ export async function consumeLog(
   onChunk: (chunk: Buffer) => void,
   sanitizeLine?: (line: string) => string,
   isForcedDrain: () => boolean = () => false,
+  parser?: AdapterStreamParser,
 ): Promise<boolean> {
   const lines = new LineBuffer(maxBytes + redactionLookahead(extraSecrets));
   const chunks: Buffer[] = [];
   /** Text that may be the start of a secret: it is redacted together with what follows, never alone. */
   let carry = "";
   let oversized = false;
+  /** The last persisted line has no newline yet (the stream's final, unterminated line). */
+  let lineOpen = false;
   let sanitizerFailed = false;
   const reportSanitizerFailure = (cause: unknown) => {
     if (sanitizerFailed) return;
@@ -1869,10 +3371,32 @@ export async function consumeLog(
     if (oversized) return;
     // A cut-off line is not valid input for a sanitizer, so only complete lines are rewritten; with a sanitizer present
     // its raw prefix is never persisted, because the sanitizer exists to keep such bodies out of the log.
-    if (sanitizeLine && tooLong) chunks.push(Buffer.from(OVERSIZED_LOG_LINE_PLACEHOLDER));
-    else chunks.push(sanitizeLine && !tooLong ? sanitizeLineBytes(bytes, sanitizeLine, reportSanitizerFailure) : bytes);
+    if (sanitizeLine && tooLong) {
+      chunks.push(Buffer.from(OVERSIZED_LOG_LINE_PLACEHOLDER));
+    } else {
+      const output = sanitizeLine && !tooLong ? sanitizeLineBytes(bytes, sanitizeLine, reportSanitizerFailure) : bytes;
+      // A suppressed repeat leaves no trace at all: its count arrives later as one summary line.
+      if (sanitizeLine && parser && isSuppressedClaudeLogLine(parser)) return;
+      chunks.push(output);
+    }
     if (newline && !tooLong) chunks.push(NEWLINE);
+    lineOpen = !newline || tooLong;
     oversized = tooLong;
+  }
+  /** The parser's pending repeat summary, as the log's last line (after the newline an unterminated last line lacks). */
+  function writeRepeatSummary(): void {
+    if (oversized || !sanitizeLine || !parser?.flushLogSummary) return;
+    let summary: string | undefined;
+    try {
+      summary = parser.flushLogSummary();
+    } catch (cause) {
+      reportSanitizerFailure(cause);
+      return;
+    }
+    if (!summary) return;
+    if (lineOpen) chunks.push(NEWLINE);
+    chunks.push(Buffer.from(summary), NEWLINE);
+    lineOpen = false;
   }
   async function flush(final = false): Promise<void> {
     const everything = final || oversized;
@@ -1902,6 +3426,7 @@ export async function consumeLog(
   }
   if (!writer.truncated) {
     lines.finish(writeLine);
+    writeRepeatSummary();
     await flush(true);
   }
   return droppedAfterForcedDrain;
@@ -2038,6 +3563,84 @@ function dependenciesOf(item: Pick<StoredPlanItem, "depends_on" | "inputs" | "cw
     ...(item.depends_on ?? []), ...(item.inputs ?? []).map(({ from }) => from),
     ...(item.cwd_from ? [item.cwd_from] : []), ...(item.judge_candidates ?? []),
   ])];
+}
+
+/** The literal directory a scope entry names: a literal path itself, `dir/**` -> `dir`, `**` -> `""` (the whole tree). */
+function recursiveScopeRoot(entry: string): string | undefined {
+  if (entry === "**") return "";
+  if (entry.endsWith("/**") && !/[*?[\]{}]/.test(entry.slice(0, -3))) return entry.slice(0, -3);
+  return /[*?[\]{}]/.test(entry) ? undefined : entry;
+}
+
+/** The literal directory prefix of a glob (its segments before the first one holding a metacharacter). */
+function globStaticDirectory(pattern: string): string {
+  const segments = pattern.split("/");
+  const first = segments.findIndex((segment) => /[*?[\]{}]/.test(segment));
+  return segments.slice(0, first === -1 ? segments.length : first).join("/");
+}
+
+/**
+ * M14: whether a reviewer's scope COVERS one entry of a lineage surface (not merely overlaps it). A literal path is covered by
+ * itself, a directory above it, a recursive glob above it, or (when it names a file) a glob matching it. A glob or a directory
+ * is covered only by a scope entry that contains all of it: an equal entry, or a directory / recursive glob above its literal
+ * prefix. `src/one.ts` therefore never covers `src`, nor `src/two.ts`.
+ */
+function scopeCoversSurfaceEntry(scope: readonly string[], entry: string): boolean {
+  const entryIsGlob = /[*?[\]{}]/.test(entry);
+  const fileLike = !entryIsGlob && /\.[^./]+$/.test(entry.split("/").at(-1) ?? "");
+  return scope.some((candidate) => {
+    if (candidate === entry) return true;
+    const root = recursiveScopeRoot(candidate);
+    if (root !== undefined) {
+      const contained = entryIsGlob ? globStaticDirectory(entry) : entry;
+      return root === "" || contained === root || contained.startsWith(`${root}/`);
+    }
+    // A non-recursive glob covers a file it matches, never a directory or another glob.
+    return fileLike && findScopeViolations([entry], [candidate]).length === 0;
+  });
+}
+
+/**
+ * The write producer nodes a plan node reviews, from the plan graph alone: its write (non-review) dependencies, walking through
+ * readonly intermediaries and earlier reviews transitively (the same walk as the runner's `reviewedProducers`).
+ */
+function plannedProducersOf(nodes: Readonly<Record<string, PersistedPlanNode>>, nodeId: string): Set<string> {
+  const producers = new Set<string>();
+  if (!Object.hasOwn(nodes, nodeId)) return producers;
+  // M33: every reachable node is visited (the `visited` set bounds the walk to O(V + E)); no depth cap drops a producer.
+  const pending = [...dependenciesOf(nodes[nodeId])];
+  const visited = new Set<string>([nodeId]);
+  for (let next = 0; next < pending.length; next++) {
+    const id = pending[next];
+    if (visited.has(id) || !Object.hasOwn(nodes, id)) continue;
+    visited.add(id);
+    const node = nodes[id];
+    if (node.mode === "write" && !isReviewNode(node)) producers.add(id);
+    else pending.push(...dependenciesOf(node));
+  }
+  return producers;
+}
+
+/**
+ * Whether `start` can only run after `gate` approves: `gate` is reached from `start` over gating edges only (`depends_on`,
+ * `cwd_from`, judge candidates; never an evidence-only `inputs` edge to a verdict).
+ */
+function gatedBehind(nodes: Readonly<Record<string, PersistedPlanNode>>, start: string, gate: string): boolean {
+  const pending = [start];
+  const visited = new Set<string>();
+  while (pending.length > 0) {
+    const id = pending.pop()!;
+    if (visited.has(id) || !Object.hasOwn(nodes, id)) continue;
+    visited.add(id);
+    const node = nodes[id];
+    for (const dependency of dependenciesOf(node)) {
+      const upstream = Object.hasOwn(nodes, dependency) ? nodes[dependency] : undefined;
+      if (isEvidenceOnlyEdge(node, dependency, upstream)) continue;
+      if (dependency === gate) return true;
+      pending.push(dependency);
+    }
+  }
+  return false;
 }
 
 function hasUpstream(nodes: Record<string, PersistedPlanNode>, start: string, target: string): boolean {
@@ -2222,6 +3825,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     mcpRequest?: string;
   }>();
   private readonly degradations = new Map<string, RuntimeDegradation>();
+  /** Model pools (`[harness, model]`) whose queued jobs wait after a definitive PROVIDER_OVERLOADED; value: wall-clock expiry ms. */
+  private readonly overloadHolds = new Map<string, number>();
+  /** Re-pumps the queue when the earliest overload hold expires. */
+  private overloadPumpTimer?: ReturnType<typeof setTimeout>;
   private readonly queue: JobState[] = [];
   /** Queue slots claimed by admissions that reserve ledger state before their job is queued; they count like queued jobs. */
   private readonly admissionClaims = new Set<QueuedSlotRequest>();
@@ -2257,6 +3864,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private seq = 0;
   private accepting = true;
   private readonly planLedger: PlanLedger;
+  /** Durable repo-scoped review lineages (`<plansDir>/lineage/`): the review cap holds across plans, standalone reviews and continuations. */
+  private readonly lineageLedger: LineageLedger;
+  /** Bounded cache: working directory (and known Git common dir) -> lineage repository key. */
+  private readonly repoKeys = new Map<string, string>();
   /** Tail of the ledger writes per plan, so reads and shutdown can wait for every pending write. */
   private readonly ledgerWrites = new Map<string, Promise<void>>();
   /** Finished worktrees inspected by readonly `cwd_from` jobs: path -> reader job IDs. Writers and cleanup wait for them. */
@@ -2264,6 +3875,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   /** Staged integrations of this process, by integration ID. */
   private readonly stagedIntegrations = new Map<string, StagedIntegration>();
   private readonly mutatingStages = new Set<string>();
+  /** M27: whether this process already synced the parent (`plans/`) of the pending-marker directory. */
+  private pendingParentSynced = false;
   private readonly inFlightIntegrations = new Set<Promise<IntegrateResponse>>();
   private readonly integrationAbort = new AbortController();
   /** Plans whose auto_advance was paused by `cancelPlan` in this process (also persisted). */
@@ -2289,9 +3902,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   /** Git common dirs a wave snapshot was taken in, so `pruneDiskRuns` can expire their snapshot refs (bounded). */
   private readonly snapshotCommonDirs = new Set<string>();
 
+  /** Startup reconciliation of jobs a previous (dead) orchestrator left queued or running; awaited by `shutdown`. */
+  private readonly startupReconcile: Promise<string[]>;
+
   constructor(private readonly options: RunnerOptions) {
     this.store = new JobStore(options.runsDir);
     this.planLedger = options.planLedger ?? new PlanLedger(this.store.getPlansDir());
+    this.lineageLedger = new LineageLedger(this.store.getPlansDir());
+    this.startupReconcile = this.reconcileOrphanedJobs(true);
   }
 
   getRuntimeDegradations(): RuntimeDegradation[] {
@@ -2302,15 +3920,22 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     return Array.from(this.degradations.values(), (entry) => ({ ...entry }));
   }
 
-  /** Clears cooldowns for one harness, or all cooldowns when no harness is given. */
+  /**
+   * Clears cooldowns for one harness, or all cooldowns when no harness is given, together with the PROVIDER_OVERLOADED holds of the
+   * same model pools, so admission, the queue explanation and the pump all see the cleared state at once.
+   */
   clearRuntimeDegradations(harnessId?: string): void {
-    if (harnessId === undefined) {
-      this.degradations.clear();
-      return;
-    }
     for (const [key, entry] of this.degradations) {
-      if (entry.harness === harnessId) this.degradations.delete(key);
+      if (harnessId === undefined || entry.harness === harnessId) this.degradations.delete(key);
     }
+    let released = false;
+    for (const key of [...this.overloadHolds.keys()]) {
+      const [heldHarness] = JSON.parse(key) as [string, string];
+      if (harnessId === undefined || heldHarness === harnessId) released = this.overloadHolds.delete(key) || released;
+    }
+    if (!released) return;
+    this.scheduleOverloadPump();
+    this.pump();
   }
 
   private recordOutcome(job: JobRecord): void {
@@ -2323,9 +3948,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         const entry = this.degradations.get(key);
         if (entry && startedAt >= Date.parse(entry.failed_at)) this.degradations.delete(key);
       }
+      const held = this.overloadHolds.get(modelKey);
+      if (held !== undefined && startedAt >= held - (COOLDOWNS.PROVIDER_OVERLOADED ?? 0)) this.releaseOverloadHold(modelKey);
       return;
     }
     const error = job.error;
+    // A sibling stopped because of another job's overload says nothing new about the provider.
+    if (error?.details?.[OVERLOAD_SIBLING_ABORT] === true) return;
+    if (job.status === "failed" && error?.code === "PROVIDER_OVERLOADED") this.holdOverloadedPool(job);
     const duration = error && COOLDOWNS[error.code];
     if (!error || !duration) return;
     this.getRuntimeDegradations();
@@ -2339,6 +3969,98 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       scope: modelScoped ? "model" : "harness",
     });
     if (this.degradations.size > MAX_STORED_TERMINAL_JOBS) this.degradations.delete(this.degradations.keys().next().value!);
+  }
+
+  /**
+   * The first definitive PROVIDER_OVERLOADED of a model pool holds the pool's queued jobs for the overload cooldown, and stops
+   * every running job of the same pool that is positively still before execution (see `isPreExecution`): it would only hit the
+   * same overloaded provider. Those fail retryable with PROVIDER_OVERLOADED; `describeFailure` decides `safe_to_reroute`.
+   */
+  private holdOverloadedPool(job: JobRecord): void {
+    const key = JSON.stringify([job.harness, job.model]);
+    const now = Date.now();
+    const current = this.overloadHolds.get(key);
+    if (current !== undefined && current > now) return;
+    const expiresAt = now + (COOLDOWNS.PROVIDER_OVERLOADED ?? 0);
+    this.overloadHolds.delete(key);
+    this.overloadHolds.set(key, expiresAt);
+    if (this.overloadHolds.size > MAX_OVERLOAD_HOLDS) this.overloadHolds.delete(this.overloadHolds.keys().next().value!);
+    for (const state of this.jobs.values()) {
+      const record = state.record;
+      if (record.job_id === job.job_id || record.status !== "running" || record.harness !== job.harness || record.model !== job.model) continue;
+      if (!this.isPreExecution(state)) continue;
+      this.markStopped(state, overloadSiblingFailure(job));
+      this.stopChild(state);
+    }
+    this.scheduleOverloadPump();
+  }
+
+  /**
+   * Positively before execution, which only a STREAMING parser can prove: the CLI is spawned with streaming output and still runs
+   * (it neither exited nor is the job finalizing), its parser has live counters and a checkpoint, missed no line and never failed,
+   * saw no turn and no tool call (nor did the tool lifecycle), holds no partial text, and no edit was verified. A buffered CLI (its
+   * parser sees nothing until the end), a parser without those reports, or one that throws counts as already executing.
+   */
+  private isPreExecution(state: JobState): boolean {
+    if (state.stop || state.finishing || !state.child || state.lastProductiveAt !== undefined) return false;
+    if (state.child.exitCode !== null || state.child.signalCode !== null || state.livePhase === "finalizing") return false;
+    if (state.parserIncomplete === true) return false;
+    if (state.outputMode !== "streaming" || (state.toolLifecycle?.seen ?? 0) !== 0) return false;
+    const parser = state.liveParser;
+    if (!parser?.liveProgress || !parser.checkpoint) return false;
+    try {
+      const stats = parser.liveProgress();
+      if (stats.tool_calls !== 0 || stats.turns !== 0 || stats.last_tool !== undefined) return false;
+      const checkpoint = parser.checkpoint();
+      return !checkpoint.partial_text && checkpoint.tool_trail.length === 0 && checkpoint.turns === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * A sibling stopped before execution because of another job's PROVIDER_OVERLOADED may move to another route only when that is
+   * proven: its process tree was confirmed ended, ALL of its output was drained and parsed with zero tool calls, and no edit was
+   * verified. This holds for every isolation mode; a shared checkout must ALSO pass `isSafeToReroute`.
+   */
+  private async overloadSiblingSafeToReroute(state: JobState, job: JobRecord, error: StructuredError): Promise<boolean> {
+    await state.termination;
+    if (state.treeTerminated !== true || state.terminationError !== undefined) return false;
+    if (state.drainedToolCalls !== 0 || state.lastProductiveAt !== undefined) return false;
+    if ((job.progress?.tool_calls ?? 0) > 0 || (job.progress?.files_touched ?? 0) > 0) return false;
+    return this.isSafeToReroute(state, job, error);
+  }
+
+  private releaseOverloadHold(key: string): void {
+    if (!this.overloadHolds.delete(key)) return;
+    this.scheduleOverloadPump();
+    this.pump();
+  }
+
+  /** Whether a queued job's model pool is held at `now`; drops expired holds. */
+  private overloadHeld(record: Pick<JobRecord, "harness" | "model">, now: number): boolean {
+    const key = JSON.stringify([record.harness, record.model]);
+    const expiresAt = this.overloadHolds.get(key);
+    if (expiresAt === undefined) return false;
+    if (expiresAt > now) return true;
+    this.overloadHolds.delete(key);
+    return false;
+  }
+
+  /** One unref'd timer wakes the queue at the earliest hold expiry. */
+  private scheduleOverloadPump(): void {
+    clearTimeout(this.overloadPumpTimer);
+    this.overloadPumpTimer = undefined;
+    if (this.overloadHolds.size === 0) return;
+    const earliest = Math.min(...this.overloadHolds.values());
+    this.overloadPumpTimer = setTimeout(() => {
+      this.overloadPumpTimer = undefined;
+      const now = Date.now();
+      for (const [key, expiresAt] of this.overloadHolds) if (expiresAt <= now) this.overloadHolds.delete(key);
+      this.scheduleOverloadPump();
+      this.pump();
+    }, timerDuration(Math.max(1, earliest - Date.now())));
+    this.overloadPumpTimer.unref?.();
   }
 
   savePlan<T extends Plan>(plan: T): void {
@@ -2410,9 +4132,63 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   async getPlanProgress(planId: string): Promise<PlanProgressSummary | undefined> {
     const plan = await this.getPersistedPlan(planId);
     if (!plan) return undefined;
-    return computePlanProgress(plan, this.liveJobsOf(planId), {
+    return (await this.planProgressOf(plan)).progress;
+  }
+
+  /**
+   * M33: the plan's progress with the durable review lineages' exhaustion decision applied BEFORE `ready` and `next_actions` are
+   * derived, so progress, admission and integration share one answer. Returns the packets of the exhausted lineages too.
+   */
+  private async planProgressOf(
+    plan: PersistedPlanRecord, jobs: ReadonlyMap<string, JobRecord> = this.liveJobsOf(plan.plan_id),
+  ): Promise<{ progress: PlanProgressSummary; packets: Map<string, ReviewExhaustedDetails>; entries: Map<string, LineageEntry> }> {
+    const lineage = await this.lineageExhaustionOf(plan);
+    const progress = computePlanProgress(plan, jobs, {
       currentFingerprints: await this.currentFingerprints(plan), maxReviewRounds: this.maxReviewRounds(),
+      ...(lineage && lineage.tracked.size > 0
+        ? { lineageExhaustion: { tracked: [...lineage.tracked], exhausted: [...lineage.packets.keys()] } } : {}),
     });
+    for (const [artifactId, entry] of lineage?.entries ?? []) {
+      if (entry.earned_round_used && entry.rounds.length > 0) {
+        progress.review_rounds = { ...progress.review_rounds, [artifactId]: { round: entry.rounds.length, max_rounds: entry.ceiling } };
+      }
+    }
+    return { progress, packets: lineage?.packets ?? new Map(), entries: lineage?.entries ?? new Map() };
+  }
+
+  /**
+   * The durable review lineages of a plan's artifacts: every author's lineage (an exhausted one, possibly reached through another
+   * plan or a standalone review, is the artifact's exhaustion) and the cross-deliverable coherence review's own lineage.
+   */
+  private async lineageExhaustionOf(plan: PersistedPlanRecord): Promise<{
+    tracked: Set<string>; packets: Map<string, ReviewExhaustedDetails>; entries: Map<string, LineageEntry>;
+  } | undefined> {
+    if (!plan.cwd) return undefined;
+    const bound = Object.values(plan.nodes).filter((node) =>
+      (!isReviewNode(node) && node.state.lineage_id !== undefined) || (node.id === COHERENCE_NODE_ID && (node.state.job_ids?.length ?? 0) > 0));
+    if (bound.length === 0) return undefined;
+    let all: LineageEntry[];
+    try {
+      all = await this.lineageLedger.listLineages(await this.repoKeyOf(plan.cwd));
+    } catch (cause) {
+      logger.warn("Could not read the review lineages of a plan.", { planId: plan.plan_id, error: asStructuredError(cause, []) });
+      return undefined;
+    }
+    const byId = new Map(all.map((entry) => [entry.lineage_id, entry]));
+    const tracked = new Set<string>();
+    const packets = new Map<string, ReviewExhaustedDetails>();
+    const entries = new Map<string, LineageEntry>();
+    for (const node of bound) {
+      const entry = isReviewNode(node)
+        ? all.find((candidate) => candidate.artifact_key === node.id && (node.state.job_ids ?? []).some((id) => entryHoldsJob(candidate, id)))
+        : byId.get(node.state.lineage_id!);
+      if (!entry) continue;
+      const artifactId = isReviewNode(node) ? node.id : logicalArtifactId(plan.nodes, node.id);
+      tracked.add(artifactId);
+      if (!entries.has(artifactId) || entry.status === "exhausted") entries.set(artifactId, entry);
+      if (entry.status === "exhausted" && !packets.has(artifactId)) packets.set(artifactId, this.lineageLedger.exhaustedPacket(entry));
+    }
+    return { tracked, packets, entries };
   }
 
   private liveJobsOf(planId: string): Map<string, JobRecord> {
@@ -2498,6 +4274,19 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const refusal = hold.refusal;
     hold.refusal = undefined;
     const rounds = hold.rounds.splice(0);
+    const lineage = hold.lineage?.splice(0) ?? [];
+    const producerLinks = hold.producerLinks?.splice(0) ?? [];
+    hold.lineageTargets = undefined;
+    // M10: producer links this admission added go first, so releasing the reservation that created a brand-new lineage then
+    // finds it unreferenced and deletes it: a refused admission never leaves an unused lineage behind.
+    for (const link of producerLinks) {
+      await this.lineageLedger.unlinkProducer(link.repoKey, link.lineageId, link.jobId).catch((cause: unknown) => {
+        logger.warn("Could not take back a producer link of a refused review.", { lineageId: link.lineageId, error: asStructuredError(cause, []) });
+      });
+    }
+    for (const reservation of lineage) {
+      if (!reservation.alreadyReserved) await this.releaseLineageReservation(reservation);
+    }
     if (refusal) {
       this.releaseMemoryRefusal(refusal.key);
       if (refusal.viaLedger && refusal.planId !== undefined && refusal.subtaskId !== undefined) {
@@ -2505,9 +4294,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         await this.trackLedger(planId, () => this.planLedger.releaseRefusalReroute(planId, subtaskId, previous));
       }
     }
-    for (const { planId, artifactId, versionKey, jobId, maxRounds } of rounds) {
-      await this.trackLedger(planId, () => this.planLedger.releaseReviewRound(planId, artifactId, versionKey, jobId, maxRounds));
-    }
+    // M9: never through `trackLedger` (which swallows the failure): a release that fails leaves a durable pending marker.
+    for (const round of rounds) await this.releasePlanRoundHold(round);
   }
 
   private async admitRun(input: RunJobRequest, internal: RunInternalOptions, hold: RunHold): Promise<JobRecord> {
@@ -2573,6 +4361,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       throw failure("PLAN_NOT_FOUND", "The plan has no current config revision; generate a fresh plan before running.");
     }
     const output = plannedItem?.output ?? request.output;
+    // M4: a continuation of a verdict review stays a verdict review; another output would skip its lineage admission entirely.
+    if (request.continue_from_job_id !== undefined && output !== "verdict") {
+      const parent = this.lookupJob(request.continue_from_job_id)?.record;
+      if (parent && (parent.contract_kind === "verdict" || (parent.mode === "readonly" && (parent.lineage_ids?.length ?? 0) > 0))) {
+        throw invalidInputError(`continue_from_job_id names a verdict review, so its continuation must keep output "verdict" ` +
+          `(got ${JSON.stringify(output ?? "none")}); start a new job without continue_from_job_id for another contract.`);
+      }
+    }
     const scope = plannedItem?.scope ?? request.scope;
     const acceptance = plannedItem?.acceptance ?? request.acceptance;
     if (request.scope !== undefined && plannedItem?.scope === undefined) {
@@ -2587,6 +4383,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (request.async !== true) request.signal?.throwIfAborted();
     const { harnessId, harness, modelId, model, effort } = resolveSelection(request, config);
     const mode = request.mode;
+    // A verdict is a readonly review contract: a write job returning one would bypass its lineage admission entirely.
+    if (mode === "write" && output === "verdict") {
+      throw invalidInputError('output "verdict" is a readonly review contract; run the review with mode "readonly".');
+    }
     const isolation = request.isolation ?? "shared";
     // Strict single-item plans also support legacy callers that omit subtask_id.
     if (config.defaults.require_plan_id && storedPlan?.items && request.subtask_id === undefined) {
@@ -2627,6 +4427,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
     this.assertCapabilitiesEarly({ ...capabilityInput, readsOtherCheckout: isolation === "worktree", upstreamCwd: plannedItem?.cwd_from !== undefined });
     const cwd = await validateCwd(request.cwd, this.options.allowedCwdRoots ?? allowedRootsFromEnv(env), jobId);
+    // The validated directory itself, not just its name: a directory later swapped in under the same path is never this job's.
+    const cwdIdentity = await directoryIdentity(cwd.realCwd);
     // The parent must also have run in this directory, which is only known once the directory is validated.
     if (request.continue_from_job_id !== undefined) this.assertContinuationScope(request, cwd);
     // Option B: a rerun of a subtask whose latest attempt was refused is the one allowed reroute, and only to an independent vendor.
@@ -2635,6 +4437,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       : undefined;
     // Resolved before the requirements are normalized: a cwd_from reader works in its upstream worktree, not in `cwd`.
     const upstream = plannedItem && request.plan_id ? await this.assertDependenciesMet(request.plan_id, plannedItem, config.defaults.max_review_rounds, hold) : undefined;
+    const transitiveUpstream = plannedItem && request.plan_id && upstream
+      ? await this.transitiveReviewedUpstream(request.plan_id, plannedItem, upstream) : undefined;
     const readerWorktree = plannedItem?.cwd_from !== undefined
       ? await this.resolveCwdFrom(plannedItem, mode, upstream?.[plannedItem.cwd_from]?.job_id) : undefined;
     // Before any slot, worktree or CLI invocation: a run the harness cannot serve fails here with zero cost.
@@ -2660,13 +4464,37 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     // Ledger reservations are made before the synchronous admission section (they are async, under the plan's cross-process
     // lock) and given back by `runInternal` when any admission check below refuses the run, so a rejection never spends them.
     const maxQueued = Math.max(0, Math.floor(config.defaults.max_queue_size));
-    const candidate: QueuedSlotRequest = { sessionKey, harnessId, sessionCap, harnessCap, ready: true };
+    const candidate: AdmissionSlotRequest = { sessionKey, harnessId, sessionCap, harnessCap, ready: true, modelId };
     const capacitySaturation = () => sessionCap < 1 ? this.noSlotsSaturation(candidate) : this.checkCapacity(candidate, hostCap, maxQueued);
     // The queue slot is CLAIMED before any review round or reroute is reserved: the claim counts like a queued job for every other
     // admission (checked and taken in one synchronous step), so a full queue refuses the run before it writes anything and two
     // racing reviewers cannot both reserve on the strength of the same free slot. The claim is released when the job is queued or
     // the run ends; a later refusal still gives back this job's own holds only.
-    const reservesLedger = refusalGate !== undefined || hold.pendingRounds !== undefined;
+    // A verdict review counts against the durable, repo-scoped lineage of the artifact it reviews, whatever plan (or none) it
+    // runs under; the lineage is resolved read-only here and reserved after the queue claim, before the plan's own rounds.
+    /** True once every lineage target was rebound to the explicit base_ref's tree (the version a fresh worktree checks out). */
+    let baseRefBound = false;
+    let pinnedBaseCommit: string | undefined;
+    if (mode === "readonly" && output === "verdict") {
+      const reviewPlan = hold.pendingRounds?.plan ?? (plannedItem && request.plan_id ? await this.getPersistedPlan(request.plan_id) : undefined);
+      hold.lineageTargets = await this.resolveReviewLineageTargets({
+        request, cwd, item: plannedItem, upstream, scope, config, plan: reviewPlan, jobId,
+      });
+      // F6 (R3): a review in a fresh worktree on an explicit base_ref inspects THAT immutable commit's tree, never the
+      // (possibly dirty) shared checkout, a producer's worktree, or a ref that moved while queued.
+      if (request.base_ref !== undefined && isolation === "worktree" && readerWorktree === undefined && cwd.gitTopLevel !== undefined &&
+          hold.lineageTargets.length > 0) {
+        const resolved = await resolveBaseRefCommitAndTree(cwd.realCwd, request.base_ref, jobId);
+        if (resolved === undefined) {
+          throw invalidInputError(`base_ref ${JSON.stringify(request.base_ref)} does not name a Git commit/tree in this repository, so the ` +
+            "review cannot be bound to the version it inspects.");
+        }
+        for (const target of hold.lineageTargets) target.artifactDigest = resolved.tree;
+        pinnedBaseCommit = resolved.commit;
+        baseRefBound = true;
+      }
+    }
+    const reservesLedger = refusalGate !== undefined || hold.pendingRounds !== undefined || (hold.lineageTargets?.length ?? 0) > 0;
     const earlySaturation = reservesLedger ? capacitySaturation() : undefined;
     if (earlySaturation) throw this.queueFullError(earlySaturation, candidate, hostCap, maxQueued);
     if (reservesLedger) {
@@ -2674,7 +4502,30 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       this.admissionClaims.add(candidate);
     }
     if (refusalGate) hold.refusal = await this.reserveRefusalReroute(refusalGate);
+    if (hold.lineageTargets?.length) {
+      // F6: a review in a worktree it creates itself inspects a checkout that does not exist yet (possibly on another base_ref):
+      // the shared checkout never stands in for it; `refreshReviewTrees` snapshots the real one once it exists.
+      const freshWorktree = isolation === "worktree" && readerWorktree === undefined;
+      await this.reserveLineageRounds(hold, {
+        jobId, subtaskId: request.subtask_id, harness: harnessId, model: modelId, vendor: vendorOfRoute(config, harnessId, modelId),
+        reviewRole: plannedItem?.task_type ?? plannedItem?.role ?? request.role, scope, config,
+        reviewCwd: readerWorktree ? worktreeCwd(readerWorktree) : !freshWorktree && cwd.isGitRepo ? cwd.realCwd : undefined,
+        // A base_ref-bound digest IS the tree the fresh worktree checks out, so it is the review tree as well.
+        borrowArtifactTree: baseRefBound || !(freshWorktree && request.base_ref !== undefined),
+      });
+    }
     if (hold.pendingRounds) await this.reserveReviewRounds(hold, jobId, config.defaults.max_review_rounds);
+    // W1/P2: an unpinned pure delta re-review (every held lineage on round >= 2, one with prior open blockers) runs high/xhigh at
+    // "medium" on the same model. A lineage still on round 1, or an effort the plan pinned (`override.effort`), keeps its effort;
+    // a model- or harness-only override does not pin it.
+    const deltaHold = isDeltaOnlyReview(hold.lineage) ? hold.lineage!.find((held) => held.priorOpenIds.length > 0) : undefined;
+    const unpinnedEffort = normalizedInput.effort === undefined && plannedItem?.effort_pinned !== true;
+    // F10a: a `delta_review` item the planner right-sized keeps its routed effort while any held lineage is still on round 1;
+    // GLM F4: and when no lineage resolved at all (nothing to diff against, so it is a full review).
+    const baseEffort = plannedItem?.base_effort;
+    const restoredEffort = !deltaHold && unpinnedEffort && baseEffort !== undefined &&
+      baseEffort !== effort && model.efforts.includes(baseEffort) ? baseEffort : undefined;
+    const runEffort = deltaHold && unpinnedEffort ? rightSizedDeltaEffort(effort, model.efforts) : restoredEffort ?? effort;
 
     // Admission and reservations are synchronous after path validation.
     const concurrentReplay = this.getReplay(request.client_request_id, fingerprint);
@@ -2692,10 +4543,15 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const latestPlanMcp = request.plan_id !== undefined && internal.followPlanMcp
       ? mergeMcpTightening(internal.planMcp, this.planMcpTightening.get(request.plan_id))
       : internal.planMcp;
-    const effectiveRequest: ResolvedRunRequest = latestPlanMcp && mode === "write"
+    const mcpRequest: ResolvedRunRequest = latestPlanMcp && mode === "write"
       ? { ...request, ...rerouteMcpRequest(mode, request, latestPlanMcp) }
       : request;
-    const effectiveMcp = effectiveRequest === request
+    // R3-F4: pin base_ref to the immutable commit hash resolved at admission so a moving branch/HEAD never shifts what the
+    // queued worktree checks out away from the artifact_digest bound to the lineage round.
+    const effectiveRequest: ResolvedRunRequest = pinnedBaseCommit !== undefined
+      ? { ...mcpRequest, base_ref: pinnedBaseCommit }
+      : mcpRequest;
+    const effectiveMcp = mcpRequest === request
       ? mcp
       : resolveRunMcpPolicy({ request: effectiveRequest, mode, harnessId, harness, adapter, defaults: config.defaults });
     const carriedPlanMcp = mergeMcpTightening(latestPlanMcp, mcpTighteningOf(effectiveRequest));
@@ -2733,9 +4589,18 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const parentRecord = parentState?.record;
     const inheritedSource = normalizedInput.harness === undefined && normalizedInput.model === undefined &&
       parentRecord?.harness === harnessId && parentRecord.model === modelId ? parentRecord.selection_source : undefined;
+    const plannedRoute = plannedItem ?? savedRequiresSource?.item;
     const selectionSource = inheritedSource ?? actualSelectionSource({
-      planned: plannedItem ?? savedRequiresSource?.item, harnessId, modelId, reroute: internal.reroute === true, refused: refusedAttempt,
+      planned: plannedRoute, harnessId, modelId, reroute: internal.reroute === true, refused: refusedAttempt,
     });
+    // Judged on the actual route against the planned (or inherited) one, never on the plan's own selection source.
+    const overrideReason = overrideReasonOf({
+      planned: plannedRoute, parent: parentRecord, inherited: normalizedInput.harness === undefined && normalizedInput.model === undefined,
+      reroute: internal.reroute === true, selectionSource, harnessId, modelId,
+      callerNamedRoute: normalizedInput.harness !== undefined || normalizedInput.model !== undefined,
+    });
+    // The record keeps the canonical role id (aliases resolved), and the caller's spelling only when it differs.
+    const canonicalRole = request.role === undefined ? undefined : resolveRoleId(request.role);
     const borrowedWorktree = readerWorktree ?? continuation?.reusedWorktree;
     const launchedVendor = vendorOfRoute(config, harnessId, modelId);
     const record: LaunchedJobRecord = {
@@ -2746,17 +4611,24 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       driver: harness.driver,
       model: modelId,
       cli_model: model.cli_model,
-      effort,
+      effort: runEffort,
       mode,
       isolation,
       security_guarantee: securityGuarantee,
-      role: request.role,
+      role: canonicalRole === "" ? request.role : canonicalRole,
+      ...(request.role !== undefined && canonicalRole !== "" && canonicalRole !== request.role ? { role_requested: request.role } : {}),
+      ...(overrideReason ? { override_reason: overrideReason } : {}),
+      // Lets a later process tell a job orphaned by a dead orchestrator from one another live process still runs.
+      owner: { pid: process.pid, host_id: currentHostId() },
       // meta.json and every status reply carry the label, so a secret a caller put in it never reaches them.
       label: request.label === undefined ? undefined : redactSecrets(request.label, getSecrets(env)),
       plan_id: request.plan_id,
       subtask_id: request.subtask_id,
       context_id: request.context_id,
       continued_from: continuation?.parent.record.job_id,
+      ...(hold.lineage?.length
+        ? { lineage_id: hold.lineage[0].lineageId, lineage_ids: [...new Set(hold.lineage.map((reservation) => reservation.lineageId))] }
+        : {}),
       ...(output ? { contract_kind: output } : {}),
       ...(scope?.length ? { scope: [...scope] } : {}),
       ...(requires ? { requires } : {}),
@@ -2780,6 +4652,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         ...(continuation?.warnings ?? []),
         ...poisonedWarnings,
         ...nativeOffOverrideWarnings(adapter, harness, mode, nativeOverride),
+        ...(deltaHold && runEffort !== effort ? [`Delta re-review (round ${deltaHold.round} of lineage ${deltaHold.lineageId}): effort ` +
+          `right-sized from ${effort} to ${runEffort} on the same model; pass effort explicitly to keep ${effort}.`] : []),
+        ...(restoredEffort !== undefined ? [`A held review lineage is still on its exhaustive round 1: effort restored from ${effort} ` +
+          `to the route's round-one effort ${restoredEffort} on the same model.`] : []),
         // A saved plan subtask's normalization messages were already shown in its preview row.
         ...(plannedItem === undefined ? requiresMessages : []),
       ],
@@ -2811,6 +4687,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         : parentState?.savedSubtaskRef && parentState.savedSubtaskRef.contextId === request.context_id
           ? parentState.savedSubtaskRef
           : undefined;
+    // M10: once the job exists the producer links its admission added belong to the lineage (the job settles its own rounds).
+    hold.producerLinks = undefined;
     const state: JobState = {
       record, execution: {
         request: effectiveRequest, cwd, defaults: config.defaults, harness, model, adapter, env, nativeSubagents, mcp: effectiveMcp, harnessCap,
@@ -2819,7 +4697,11 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       gitCommonDir: cwd.gitCommonDir, sharedWrite, sharedWriteKey, ready: false, admission: Promise.resolve(), done, resolveDone,
       abort: new AbortController(),
       changeSeq: ++this.seq, outputBytes: 0, livePhase: "queued", reservedWorktree: continuation?.reusedWorktree,
-      readerWorktree, reviewedUpstream: upstream, rerouted: internal.reroute === true,
+      readerWorktree, reviewedUpstream: upstream, transitiveReviewedUpstream: transitiveUpstream, rerouted: internal.reroute === true,
+      ...(hold.lineage?.length ? { lineageReservations: hold.lineage.splice(0) } : {}),
+      // Plan round holds travel with the lineage holds: a run that never produces a verdict gives BOTH back.
+      ...(hold.rounds.length ? { planRoundHolds: hold.rounds.splice(0) } : {}),
+      ...(cwdIdentity ? { pinnedCwdIdentity: cwdIdentity } : {}),
       ...(refusalGate ? { refusalReroute: true } : {}),
       ...(savedSubtaskRef ? { savedSubtaskRef } : {}),
       ...(carriedPlanMcp ? { planMcp: carriedPlanMcp } : {}),
@@ -3002,21 +4884,82 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
    */
   private async artifactFingerprintOf(node: PersistedPlanNode, live: JobRecord | undefined, cwd: string | undefined): Promise<string | undefined> {
     if (node.isolation === "worktree") return live?.worktree?.artifact_digest ?? node.state.artifact_digest;
-    return node.mode === "write" ? this.sharedCheckoutTree(cwd) : undefined;
+    if (node.mode !== "write") return undefined;
+    return await this.scopedNodeFingerprint(node, live, cwd) ?? this.sharedCheckoutTree(cwd);
   }
 
-  /** Current fingerprints of the shared-mode authors some review recorded a fingerprint for; worktree authors read their own digest. */
+  /**
+   * P11 versioned scoped fingerprint of a shared write author: `s1:` over its touched paths and scope, so an unrelated edit of
+   * the checkout leaves an approval valid while an in-scope edit invalidates it. Undefined when that set is empty or unreadable.
+   */
+  private async scopedNodeFingerprint(node: PersistedPlanNode, live: JobRecord | undefined, cwd: string | undefined): Promise<string | undefined> {
+    if (!cwd) return undefined;
+    const surface = await this.fingerprintPathsOf(node, live, cwd);
+    if (surface === undefined) return undefined;
+    return scopedArtifactFingerprint(cwd, surface.paths, surface.scope);
+  }
+
+  /**
+   * The internal path surface a shared author's scoped fingerprint covers, identical at review time and at every later check:
+   * the job's exact recorded surface (never the clipped display `touched_paths`), else the plan node's touched paths; with its
+   * scope. An author that changed nothing and declares no scope inherits its lineage's tracked surface, so an unchanged no-op
+   * repair hashes the very set the prior round hashed (S1 fires on an identical digest). Undefined: use the whole tree.
+   */
+  private async fingerprintPathsOf(
+    node: PersistedPlanNode, live: JobRecord | undefined, cwd: string,
+  ): Promise<{ paths: string[]; scope?: string[] } | undefined> {
+    const jobId = live?.job_id ?? node.state.latest_job_id ?? node.state.job_ids?.at(-1);
+    const recorded = jobId !== undefined ? await this.fingerprintSurfaceOf(jobId) : undefined;
+    if (recorded?.scheme === "whole_tree") return undefined;
+    // M21: the clipped, redacted display `touched_paths` are never a fingerprint surface: a write that touched paths but has no
+    // durable internal surface is fingerprinted over the whole tree, exactly as before and after an eviction or a restart.
+    const displayed = live?.result?.touched_paths ?? node.state.touched_paths ?? [];
+    if (recorded === undefined && displayed.length > 0) return undefined;
+    const paths = recorded?.paths ?? [];
+    if (paths.length > 0 || node.scope?.length) return { paths, ...(node.scope?.length ? { scope: node.scope } : {}) };
+    const lineageId = node.state.lineage_id ?? (live as LaunchedJobRecord | undefined)?.lineage_id;
+    if (lineageId === undefined) return undefined;
+    try {
+      const entry = await this.lineageLedger.getLineage(await this.repoKeyOf(cwd), lineageId);
+      if (!entry?.touched_paths?.length && !entry?.scope?.length) return undefined;
+      return { paths: entry.touched_paths ?? [], ...(entry.scope?.length ? { scope: entry.scope } : {}) };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Current fingerprints of the shared-mode authors some review recorded a fingerprint for; worktree authors read their own digest.
+   * Every recorded review is compared in ITS OWN scheme (`fingerprintSchemeKey`): an `s1:` approval against the scoped digest,
+   * a legacy (whole-tree) one against the tree, so mixed legacy and scoped reviewers of one upstream never contaminate each other.
+   * The plain upstream key keeps the earlier meaning (scoped only when every review of it is scoped).
+   */
   private async currentFingerprints(plan: PersistedPlanRecord): Promise<Record<string, string>> {
-    const wanted = new Set<string>();
+    const wanted = new Map<string, { scoped: boolean; legacy: boolean }>();
     for (const node of Object.values(plan.nodes)) {
       for (const [upstreamId, seen] of Object.entries(node.state.reviewed_upstream ?? {})) {
         const upstream = Object.hasOwn(plan.nodes, upstreamId) ? plan.nodes[upstreamId] : undefined;
-        if (seen.artifact_fingerprint !== undefined && upstream && upstream.isolation !== "worktree") wanted.add(upstreamId);
+        if (seen.artifact_fingerprint === undefined || !upstream || upstream.isolation === "worktree") continue;
+        const schemes = wanted.get(upstreamId) ?? { scoped: false, legacy: false };
+        if (isScopedFingerprint(seen.artifact_fingerprint)) schemes.scoped = true;
+        else schemes.legacy = true;
+        wanted.set(upstreamId, schemes);
       }
     }
     if (wanted.size === 0) return {};
-    const tree = await this.sharedCheckoutTree(plan.cwd);
-    return tree === undefined ? {} : Object.fromEntries([...wanted].map((id) => [id, tree]));
+    const fingerprints: Record<string, string> = {};
+    let tree: Promise<string | undefined> | undefined;
+    for (const [upstreamId, schemes] of wanted) {
+      const scoped = schemes.scoped
+        ? await this.scopedNodeFingerprint(plan.nodes[upstreamId], this.latestSubtaskState(plan.plan_id, upstreamId)?.record, plan.cwd ?? undefined)
+        : undefined;
+      const whole = schemes.legacy ? await (tree ??= this.sharedCheckoutTree(plan.cwd ?? undefined)) : undefined;
+      if (scoped !== undefined) fingerprints[fingerprintSchemeKey(upstreamId, scoped)] = scoped;
+      if (whole !== undefined) fingerprints[`${upstreamId}\u0000legacy`] = whole;
+      const plain = schemes.legacy ? whole : scoped;
+      if (plain !== undefined) fingerprints[upstreamId] = plain;
+    }
+    return fingerprints;
   }
 
   /**
@@ -3041,16 +4984,38 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       if (!upstream || isReviewNode(upstream)) continue;
       artifacts.set(logicalArtifactId(plan.nodes, upstreamId), { seen, upstreamId });
     }
-    for (const [artifactId, { seen, upstreamId }] of artifacts) {
-      const versionKey = [seen.job_id ?? "", seen.result_commit ?? "", seen.artifact_fingerprint ?? ""].join("|");
+    // M14: a cross-deliverable coherence review is its own artifact (the SET of deliverables), so its plan-level rounds and
+    // final-verdict preservation are evaluated against the combined set version key, never against an individual unchanged deliverable.
+    const roundTargets: Array<{ artifactId: string; versionKey: string; upstreamId?: string }> = item.id === COHERENCE_NODE_ID
+      ? (artifacts.size > 0 ? [{ artifactId: COHERENCE_NODE_ID, versionKey: coherenceSetVersionKey(plan.nodes, reviewed) }] : [])
+      : [...artifacts.entries()].map(([artifactId, { seen, upstreamId }]) => ({
+        artifactId,
+        versionKey: [seen.job_id ?? "", seen.result_commit ?? "", seen.artifact_fingerprint ?? ""].join("|"),
+        upstreamId,
+      }));
+    for (const { artifactId, versionKey, upstreamId } of roundTargets) {
+      // An artifact with a review lineage is budgeted by that lineage alone (M33: one authoritative exhaustion decision): the
+      // lineage already granted this round, so the plan's own version count is bookkeeping that never refuses on its cap.
+      const lineage = hold.lineage?.find((reservation) => reservation.artifact === artifactId);
+      // The single earned confirmation round (granted by the artifact's lineage) is the one round past the plan's cap.
+      const roundCap = lineage?.isConfirmation ? cap + 1 : cap;
       let reservation: Awaited<ReturnType<PlanLedger["reserveReviewRound"]>>;
       await this.writeLedger(plan.plan_id, async () => {
-        reservation = await this.planLedger.reserveReviewRound(plan.plan_id, artifactId, versionKey, cap, { reviewerId: item.id, upstreamId, jobId });
+        reservation = await this.planLedger.reserveReviewRound(plan.plan_id, artifactId, versionKey, cap, {
+          reviewerId: item.id, ...(upstreamId !== undefined ? { upstreamId } : {}), jobId, ...(roundCap !== cap ? { bonusRound: true } : {}),
+        });
       });
       // Only this admission's own hold is listed (a version a peer or an earlier job holds is never given back with it).
-      if (reservation?.held) hold.rounds.push({ planId: plan.plan_id, artifactId, versionKey, jobId, maxRounds: cap });
+      if (reservation?.held) hold.rounds.push({ planId: plan.plan_id, artifactId, versionKey, jobId, maxRounds: roundCap });
+      if (reservation?.exhausted && reservation.reason === "round_cap" && lineage) {
+        // The plan counts versions, the lineage counts reviewed fingerprints: only the lineage decides exhaustion of an artifact
+        // it tracks (M33), and it already granted this round.
+        logger.info("Plan review-round cap overridden by the artifact's review lineage.", { planId: plan.plan_id, artifactId, lineageId: lineage.lineageId });
+        continue;
+      }
       if (reservation?.exhausted) {
         const preserved = reservation.reason === "final_verdict";
+        const packet = lineage ? await this.lineagePacket(lineage.repoKey, lineage.lineageId) : undefined;
         throw {
           code: "REVIEW_EXHAUSTED",
           message: preserved
@@ -3061,12 +5026,1196 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
               "and still has open blockers or an approval that went stale. Nothing is approved automatically: stop and ask the user how to proceed.",
           retryable: false, failure_scope: "job", safe_to_reroute: false,
           details: {
-            artifact: artifactId, rounds_used: reservation.max_rounds, max_rounds: reservation.max_rounds,
+            // The lineage packet is authoritative when there is one; plan-only counts describe an untracked artifact.
+            ...(packet ? { ...packet, max_rounds: packet.ceiling } : { rounds_used: reservation.max_rounds, max_rounds: reservation.max_rounds }),
+            artifact: artifactId,
             ...(preserved ? { reason: "final_verdict_preserved", reviewer: item.id } : {}),
+            next_step: "ask_user",
           },
         } satisfies StructuredError;
       }
     }
+  }
+
+  // --- review lineages (Ceiling-4 convergence across plans, standalone reviews and continuations) --------------------------
+
+  /** The lineage repository key of `cwd`: its Git common directory (shared by every worktree), else the directory itself. */
+  private async repoKeyOf(cwd: string, gitCommonDir?: string): Promise<string> {
+    const cacheKey = `${gitCommonDir ?? ""}\0${cwd}`;
+    const cached = this.repoKeys.get(cacheKey);
+    if (cached !== undefined) return cached;
+    let commonDir = gitCommonDir;
+    if (commonDir === undefined) {
+      commonDir = (await gitText(cwd, ["rev-parse", "--git-common-dir"], 64 * 1024).catch(() => "")).trim() || undefined;
+    }
+    const key = await deriveRepoKey({ ...(commonDir !== undefined ? { gitCommonDir: commonDir } : {}), cwd });
+    if (this.repoKeys.size >= MAX_REPO_KEY_CACHE) this.repoKeys.delete(this.repoKeys.keys().next().value!);
+    this.repoKeys.set(cacheKey, key);
+    return key;
+  }
+
+  /** Review budget inputs of a plan (`defaults.max_review_rounds` plus its workflow tier and repair allowance). */
+  private lineageBudget(maxReviewRounds: number | undefined, plan: Pick<PersistedPlanRecord, "workflow_policy"> | undefined): LineageContextInput {
+    const policy = plan?.workflow_policy;
+    return {
+      maxReviewRounds: maxReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS,
+      ...(policy?.tier !== undefined ? { tier: policy.tier as LineageContextInput["tier"] } : {}),
+      ...(policy?.repair_allowance !== undefined ? { repairAllowance: policy.repair_allowance } : {}),
+    };
+  }
+
+  /**
+   * EVERY lineage a job was bound to: the ones its record names (`lineage_ids`, else `lineage_id`), else any lineage that linked,
+   * reserved or recorded it. A multi-artifact review is bound to several; none is ever dropped.
+   */
+  private async lineagesOfJob(repoKey: string, jobId: string): Promise<LineageEntry[]> {
+    const record = await this.storedJob(jobId);
+    const named = [...new Set([...(record?.lineage_ids ?? []), ...(record?.lineage_id !== undefined ? [record.lineage_id] : [])])];
+    const found: LineageEntry[] = [];
+    for (const lineageId of named) {
+      const entry = await this.lineageLedger.getLineage(repoKey, lineageId).catch(() => undefined);
+      if (entry) found.push(entry);
+    }
+    if (found.length > 0) return found;
+    const linked = await this.lineageLedger.findLineageByJobId(repoKey, jobId);
+    return linked ? [linked] : [];
+  }
+
+  /**
+   * The write producers a planned review reviews: its direct write upstreams, plus (M2) those behind readonly intermediaries or
+   * earlier reviews, walking the plan's dependency edges transitively. Each comes with what the review sees of it.
+   */
+  /**
+   * M33: the write producers a planned review node reviews through readonly intermediaries, i.e. every transitive producer
+   * `reviewedProducers` finds that is not a direct dependency already in `upstream`. Best effort: a failure only logs, since the
+   * direct upstreams are still recorded.
+   */
+  private async transitiveReviewedUpstream(
+    planId: string, item: StoredPlanItem, upstream: Record<string, ReviewedUpstream>,
+  ): Promise<Record<string, ReviewedUpstream> | undefined> {
+    try {
+      const plan = await this.getPersistedPlan(planId);
+      if (!plan || !Object.hasOwn(plan.nodes, item.id) || !isReviewNode(plan.nodes[item.id])) return undefined;
+      const transitive: Record<string, ReviewedUpstream> = Object.create(null);
+      for (const [id, seen] of await this.reviewedProducers(plan, item, upstream)) {
+        if (!Object.hasOwn(upstream, id)) transitive[id] = seen;
+      }
+      return Object.keys(transitive).length > 0 ? transitive : undefined;
+    } catch (cause) {
+      logger.warn("Could not resolve the transitive producers of a planned review.", { planId, subtaskId: item.id, error: asStructuredError(cause, []) });
+      return undefined;
+    }
+  }
+
+  private async reviewedProducers(
+    plan: PersistedPlanRecord, item: StoredPlanItem, upstream: Record<string, ReviewedUpstream> | undefined,
+  ): Promise<Map<string, ReviewedUpstream>> {
+    const producers = new Map<string, ReviewedUpstream>();
+    // M33: the walk visits EVERY node reachable from the review (bounded by the plan's own size through `visited`, O(V + E)), so
+    // a producer behind any number of readonly intermediaries is always recorded; no depth cap silently drops one.
+    const pending = [...dependenciesOf(item)];
+    const visited = new Set<string>([item.id]);
+    for (let next = 0; next < pending.length; next++) {
+      const id = pending[next];
+      if (visited.has(id) || !Object.hasOwn(plan.nodes, id)) continue;
+      visited.add(id);
+      const node = plan.nodes[id];
+      if (node.mode !== "write" || isReviewNode(node)) {
+        pending.push(...dependenciesOf(node));
+        continue;
+      }
+      const direct = upstream && Object.hasOwn(upstream, id) ? upstream[id] : undefined;
+      if (direct) {
+        producers.set(id, direct);
+        continue;
+      }
+      const jobId = latestJobIdOf(node.state);
+      const live = this.latestSubtaskState(plan.plan_id, id)?.record ?? (jobId !== undefined ? await this.storedJob(jobId) : undefined);
+      const fingerprint = await this.artifactFingerprintOf(node, live, plan.cwd ?? undefined);
+      const resultCommit = live?.worktree?.result_commit ?? node.state.captured_commit;
+      producers.set(id, {
+        ...(live?.job_id ?? jobId ? { job_id: live?.job_id ?? jobId } : {}),
+        ...(resultCommit !== undefined ? { result_commit: resultCommit } : {}),
+        ...(fingerprint !== undefined ? { artifact_fingerprint: fingerprint } : {}),
+      });
+    }
+    return producers;
+  }
+
+  /**
+   * The version identity of a reviewed producer: its artifact fingerprint, else its captured commit, else (a worktree author that
+   * changed nothing) the commit its worktree started from, so sequential review stages of one unchanged artifact join one round.
+   */
+  private async producerDigest(seen: ReviewedUpstream, producer: JobRecord | undefined, cwd?: string): Promise<string | undefined> {
+    if (seen.artifact_fingerprint !== undefined) return seen.artifact_fingerprint;
+    // M22: a commit stands for the bare tree it records, the very digest a standalone review computes inside that unchanged
+    // worktree (`sharedCheckoutTree`), so both entry points land on one fingerprint scheme. `commit:` is only a last resort.
+    const commit = seen.result_commit ?? producer?.worktree?.result_commit ?? producer?.worktree?.base_commit;
+    if (commit === undefined) return undefined;
+    // The objects live in the repository's common store: the author's worktree may be gone, the shared checkout still reads them.
+    const tree = (producer?.worktree?.path !== undefined ? await treeOfCommit(producer.worktree.path, commit) : undefined) ??
+      (cwd !== undefined ? await treeOfCommit(cwd, commit) : undefined);
+    return tree ?? `commit:${commit}`;
+  }
+
+  /**
+   * M16: reviewer keys of EVERY planned review node that reviews the same producer node (so the same artifact version) as `item`,
+   * whatever its wave: a parallel `code_review` + `ui_review` stage, a later sequential stage (`spec_review` -> `code_review`), and
+   * a review behind readonly intermediaries. The lineage round waits for all of them before any terminal rule runs; one that can
+   * no longer run is dropped by `finalizeUnreachablePeers`. A review of a later version (behind a repair node) reviews another
+   * producer, and a cross-deliverable coherence review is never a peer of a deliverable's own reviews.
+   */
+  private expectedReviewPeers(plan: PersistedPlanRecord, item: StoredPlanItem, producerId: string): string[] {
+    if (!Object.hasOwn(plan.nodes, item.id)) return [item.id];
+    const peers = Object.values(plan.nodes)
+      .filter((node) => node.id !== item.id && node.id !== COHERENCE_NODE_ID && isReviewNode(node) &&
+        plannedProducersOf(plan.nodes, node.id).has(producerId))
+      .map((node) => node.id).sort(compareCodeUnits);
+    return [item.id, ...peers].slice(0, MAX_EXPECTED_REVIEW_PEERS);
+  }
+
+  /**
+   * Resolves the lineages a verdict review counts against, read-only. A plan review reviews the write upstreams it depends on:
+   * each resolves through the producer job's linked lineage, the author node's recorded lineage, the continued job's lineage, or
+   * the deterministic repo-scoped identity, so a fresh plan of the same repository surface lands on the same lineage. A
+   * standalone review resolves through `continue_from_job_id`, the worktree it runs in, an overlap of the dirty paths and scope
+   * with a tracked lineage, or the derived identity of its dirty surface; a clean checkout with no scope is not tracked.
+   */
+  private async resolveReviewLineageTargets(input: {
+    request: ResolvedRunRequest; cwd: ValidatedCwd; item?: StoredPlanItem; upstream?: Record<string, ReviewedUpstream>;
+    scope?: string[]; config: ConfigSnapshot; plan?: PersistedPlanRecord; jobId: string;
+  }): Promise<LineageTarget[]> {
+    const { request, cwd, item, upstream, config, plan, jobId } = input;
+    const repoKey = await this.repoKeyOf(cwd.realCwd, cwd.gitCommonDir);
+    const parentId = request.continue_from_job_id;
+    // M25: a worktree of an earlier, finished generation of a lineage never rejoins its reopened cycle, not even via continue_from_job_id.
+    const excludedHistorical = await this.historicalWorktreeLineages(repoKey, cwd.realCwd);
+    // M4: a continuation keeps EVERY lineage its parent was bound to (except lineages whose historical worktree this checkout is).
+    const parentLineages = parentId !== undefined
+      ? (await this.lineagesOfJob(repoKey, parentId)).filter((entry) => !excludedHistorical.has(entry.lineage_id))
+      : [];
+    if (item && plan) {
+      const node = Object.hasOwn(plan.nodes, item.id) ? plan.nodes[item.id] : undefined;
+      if (node && isReviewNode(node)) {
+        const planned = await this.plannedReviewTargets({ repoKey, cwd, item, upstream, config, plan, jobId, parentLineages, parentId });
+        if (planned.length > 0) {
+          // M4: a plan that remaps the upstream artifacts never sheds a parent lineage: every lineage the parent was bound to that
+          // no planned target already covers stays a target too, so its rounds keep counting.
+          const covered = new Set(planned.map((target) => target.lineageId));
+          for (const entry of parentLineages) {
+            if (covered.has(entry.lineage_id)) continue;
+            covered.add(entry.lineage_id);
+            planned.push(await this.surfaceTarget({ repoKey, cwd, entry, request, config, jobId, parentId, item, plan }));
+          }
+          return planned;
+        }
+      }
+    }
+    // M12: the active plan (when there is one) budgets every path below too: a carried-over parent lineage and a planned review
+    // with no write producer keep the plan's `fast` tier and its round-2 ceiling.
+    if (parentLineages.length > 0) {
+      const targets: LineageTarget[] = [];
+      for (const entry of parentLineages) targets.push(await this.surfaceTarget({ repoKey, cwd, entry, request, config, jobId, parentId, item, plan }));
+      return targets;
+    }
+    // M2: a planned review with no write producer upstream (a fresh single-node review, a review of readonly work) and every
+    // standalone review: the worktree it runs in, an overlap of its dirty surface and scope, or the derived dirty-surface identity.
+    return this.standaloneReviewTargets({ repoKey, cwd, request, scope: input.scope ?? [], config, jobId, item, plan });
+  }
+
+  /** Lineage targets of a planned review: one per reviewed artifact, or one cross-deliverable target for a coherence review. */
+  private async plannedReviewTargets(input: {
+    repoKey: string; cwd: ValidatedCwd; item: StoredPlanItem; upstream?: Record<string, ReviewedUpstream>; config: ConfigSnapshot;
+    plan: PersistedPlanRecord; jobId: string; parentLineages: LineageEntry[]; parentId?: string;
+  }): Promise<LineageTarget[]> {
+    const { repoKey, cwd, item, upstream, config, plan, jobId, parentLineages, parentId } = input;
+    const budget = this.lineageBudget(config.defaults.max_review_rounds, plan);
+    const producers = await this.reviewedProducers(plan, item, upstream);
+    if (producers.size === 0) return [];
+    // M18: only the reserved coherence node reviews the SET of deliverables; any other review of several (even namespaced) producers
+    // holds one reservation per artifact, validated and attributed per lineage.
+    if (item.id === COHERENCE_NODE_ID) {
+      return [await this.coherenceTarget({ repoKey, cwd, item, plan, jobId, producers, budget, parentLineages, parentId })];
+    }
+    const targets = new Map<string, LineageTarget>();
+    for (const [upstreamId, seen] of producers) {
+      const author = plan.nodes[upstreamId];
+      const artifact = logicalArtifactId(plan.nodes, upstreamId);
+      if (targets.has(artifact)) continue;
+      const producer = seen.job_id !== undefined ? await this.storedJob(seen.job_id) : undefined;
+      const touched = author.state.touched_paths ?? producer?.worktree?.changed_files ?? producer?.result?.touched_paths ?? [];
+      const baseCommit = producer?.worktree?.snapshot?.head ?? producer?.worktree?.base_commit ?? await gitHeadOf(cwd.realCwd, jobId);
+      const context: LineageContextInput = {
+        ...budget, ...(baseCommit !== undefined ? { baseCommit } : {}), ...(artifactKeyOf(upstreamId) ? { artifactKey: artifactKeyOf(upstreamId) } : {}),
+        ...(author.scope?.length ? { scope: author.scope } : {}), ...(touched.length ? { touchedPaths: touched } : {}),
+        ...(plan.context_id ? { contextId: plan.context_id } : {}), planId: plan.plan_id,
+      };
+      const parent = parentLineages.length === 1 && producers.size === 1 ? parentLineages[0]
+        : parentLineages.find((entry) => (seen.job_id !== undefined && entryHoldsJob(entry, seen.job_id)) ||
+          (entry.artifact_key !== undefined && entry.artifact_key === artifactKeyOf(upstreamId)));
+      const linked = parent ?? (seen.job_id !== undefined ? await this.lineageLedger.findLineageByJobId(repoKey, seen.job_id) : undefined);
+      const recorded = linked ?? (author.state.lineage_id !== undefined
+        ? await this.lineageLedger.getLineage(repoKey, author.state.lineage_id).catch(() => undefined) : undefined);
+      const lineageId = recorded?.lineage_id ?? deriveLineageId({ repoKey, ...context });
+      const digest = await this.producerDigest(seen, producer, cwd.realCwd);
+      // M16: the earned confirmation round admits ONE reviewer, so it never waits for the plan's other review stages as peers.
+      const expectedPeers = recorded !== undefined && confirmationRoundNext(recorded) ? [item.id] : this.expectedReviewPeers(plan, item, upstreamId);
+      targets.set(artifact, {
+        repoKey, lineageId, ...(digest !== undefined ? { artifactDigest: digest } : {}),
+        reviewerKey: parent && parentId !== undefined ? reviewerKeyOfJob(parent, parentId) : item.id, context, artifact,
+        producerJobIds: seen.job_id !== undefined ? [seen.job_id] : [], expectedPeers,
+        surface: [...(context.touchedPaths ?? []), ...(context.scope ?? [])],
+      });
+    }
+    return [...targets.values()];
+  }
+
+  /**
+   * A cross-deliverable coherence review is its own artifact (the SET of deliverables), never a duplicate peer of one deliverable's
+   * reviews: its lineage is keyed on the coherence node and the union of the deliverables' surfaces, and its version is the
+   * combined fingerprint of every deliverable it reads.
+   */
+  private async coherenceTarget(input: {
+    repoKey: string; cwd: ValidatedCwd; item: StoredPlanItem; plan: PersistedPlanRecord; jobId: string;
+    producers: Map<string, ReviewedUpstream>; budget: LineageContextInput; parentLineages: LineageEntry[]; parentId?: string;
+  }): Promise<LineageTarget> {
+    const { repoKey, cwd, item, plan, jobId, producers, budget, parentLineages, parentId } = input;
+    const surface = new Set<string>();
+    const versions: Array<[string, string]> = [];
+    const producerJobIds = new Set<string>();
+    for (const [upstreamId, seen] of producers) {
+      const author = plan.nodes[upstreamId];
+      if (seen.job_id !== undefined) producerJobIds.add(seen.job_id);
+      const producer = seen.job_id !== undefined ? await this.storedJob(seen.job_id) : undefined;
+      for (const path of [...(author.scope ?? []), ...(author.state.touched_paths ?? [])]) surface.add(path);
+      versions.push([logicalArtifactId(plan.nodes, upstreamId), await this.producerDigest(seen, producer, cwd.realCwd) ?? `job:${seen.job_id ?? "unknown"}`]);
+    }
+    versions.sort(([a], [b]) => compareCodeUnits(a, b));
+    const baseCommit = await gitHeadOf(cwd.realCwd, jobId);
+    const context: LineageContextInput = {
+      ...budget, ...(baseCommit !== undefined ? { baseCommit } : {}), artifactKey: item.id,
+      ...(surface.size ? { scope: [...surface] } : {}), ...(plan.context_id ? { contextId: plan.context_id } : {}), planId: plan.plan_id,
+    };
+    const parent = parentLineages.find((entry) => entry.artifact_key === item.id) ?? (parentLineages.length === 1 ? parentLineages[0] : undefined);
+    const lineageId = parent?.lineage_id ?? deriveLineageId({ repoKey, ...context });
+    return {
+      repoKey, lineageId, artifactDigest: `set:${createHash("sha256").update(JSON.stringify(versions)).digest("hex")}`,
+      reviewerKey: parent && parentId !== undefined ? reviewerKeyOfJob(parent, parentId) : item.id, context, artifact: item.id,
+      // M14: the deliverables' producers prove the confirmation reviewer's vendor independence and the full delta it must cover;
+      // they are never linked to the set lineage (each keeps its own lineage and integrate-gate link).
+      producerJobIds: [...producerJobIds], linkProducers: false, expectedPeers: [item.id], surface: [...surface],
+    };
+  }
+
+  /** A target on a known lineage, fingerprinted over that lineage's own surface (a continuation of a standalone review). */
+  private async surfaceTarget(input: {
+    repoKey: string; cwd: ValidatedCwd; entry: LineageEntry; request: ResolvedRunRequest; config: ConfigSnapshot; jobId: string;
+    parentId?: string; item?: StoredPlanItem;
+    /** M12: the active plan, so its workflow tier (a `fast` round-2 cap) applies on every planned review path. */
+    plan?: Pick<PersistedPlanRecord, "workflow_policy">;
+    /** M5: the review's dirty scan was incomplete or undecodable: the version is fingerprinted over the whole tree. */
+    wholeTree?: boolean;
+  }): Promise<LineageTarget> {
+    const { repoKey, cwd, entry, request, config, jobId, parentId, item, plan, wholeTree } = input;
+    const baseCommit = cwd.gitTopLevel !== undefined ? await gitHeadOf(cwd.realCwd, jobId) : undefined;
+    const context: LineageContextInput = {
+      ...this.lineageBudget(config.defaults.max_review_rounds, plan), ...(baseCommit !== undefined ? { baseCommit } : {}),
+      ...(request.context_id ? { contextId: request.context_id } : {}),
+    };
+    const digest = cwd.gitTopLevel === undefined ? undefined
+      : wholeTree === true ? await this.sharedCheckoutTree(cwd.realCwd)
+        : await this.lineageSurfaceDigest(cwd.realCwd, entry, request.scope ?? [], jobId);
+    return {
+      repoKey, lineageId: entry.lineage_id, ...(digest !== undefined ? { artifactDigest: digest } : {}),
+      reviewerKey: parentId !== undefined ? reviewerKeyOfJob(entry, parentId) : item?.id ?? `job:${jobId}`, context,
+      producerJobIds: [], surface: [...(entry.touched_paths ?? []), ...(entry.scope ?? [])],
+    };
+  }
+
+  /**
+   * M22: one fingerprint scheme per lineage surface, whatever the entry point. A review inside a lineage's worktree binds to the
+   * worktree's tree (the scheme of a planned worktree author's `artifact_digest`); a shared checkout binds to the scoped `s1:`
+   * digest of the lineage's tracked paths and scope (the scheme of a planned shared author), else its whole tree.
+   */
+  private async lineageSurfaceDigest(realCwd: string, entry: LineageEntry, requestScope: readonly string[], jobId: string): Promise<string | undefined> {
+    const worktrees = [...new Set([...(entry.worktree_paths ?? []), ...(entry.worktree_path !== undefined ? [entry.worktree_path] : [])])];
+    if (worktrees.some((path) => isInsidePath(path, realCwd))) return this.sharedCheckoutTree(realCwd);
+    // M5: on a continuation (`continue_from_job_id`) or re-review of an existing narrow-scope lineage, inspect the checkout's dirty
+    // surface first: if it exceeds `LINEAGE_TRACKED_PATHS_CAP` (512) or is truncated, round 1 used the whole tree, so every later
+    // round MUST hash the whole tree too instead of falling back to an `s1:` digest.
+    const dirty = await dirtySurfaceOf(realCwd, jobId);
+    if (dirty.ok && (dirty.truncated || dirty.paths.length > LINEAGE_TRACKED_PATHS_CAP)) return this.sharedCheckoutTree(realCwd);
+    // M22: a shared checkout's lineage written by a tracked producer is fingerprinted over that producer's DURABLE internal surface
+    // (the very set its own digest hashed; whole tree when that surface is `whole_tree`), never over `lineage.touched_paths`,
+    // which the ledger normalizes and caps on its own.
+    const producer = await this.latestProducerSurface(entry);
+    if (producer) return this.sharedWriteDigest(realCwd, producer.surface, [], producer.scope, entry, jobId);
+    const scope = entry.scope ?? [...requestScope];
+    return this.reviewArtifactDigest(realCwd, await this.exactTrackedPaths(realCwd, entry.touched_paths ?? [], jobId, dirty), scope, false, jobId);
+  }
+
+  /**
+   * M5: the lineage's tracked paths are the ledger's normalized display form (trimmed, `\` -> `/`). Each one a dirty path of the
+   * checkout normalizes to (`"foo "` -> `foo`) is hashed under that exact Git identity instead, so a re-review fingerprints the
+   * same file its first round did. Without a readable dirty listing the tracked paths are used as they are.
+   */
+  private async exactTrackedPaths(
+    realCwd: string, tracked: readonly string[], jobId: string, preScanned?: Awaited<ReturnType<typeof dirtySurfaceOf>>,
+  ): Promise<string[]> {
+    if (tracked.length === 0) return [];
+    const dirty = preScanned ?? await dirtySurfaceOf(realCwd, jobId);
+    if (!dirty.ok) return [...tracked];
+    const exact = new Set(dirty.paths);
+    const origins = new Map<string, string[]>();
+    for (const path of dirty.paths) {
+      const display = normalizeRepoPath(path);
+      if (display !== path) origins.set(display, [...(origins.get(display) ?? []), path]);
+    }
+    // EVERY exact dirty name a tracked path stands for: `x.txt` itself AND `x.txt ` (or a POSIX `x\txt` sibling) dirty at once are
+    // both hashed, exactly as the first round's dirty surface hashed them; an exact match never hides its normalized aliases.
+    return [...new Set(tracked.flatMap((path) => {
+      const matches = [...(exact.has(path) ? [path] : []), ...(origins.get(path) ?? [])];
+      return matches.length > 0 ? matches : [path];
+    }))].sort(compareCodeUnits);
+  }
+
+  /** The newest job of a lineage that recorded a shared-write fingerprint surface, with the scope it ran under. */
+  private async latestProducerSurface(entry: LineageEntry): Promise<{ surface: FingerprintSurface; scope: string[] } | undefined> {
+    const reviewers = reviewerJobIdsOf(entry);
+    for (const jobId of [...entry.job_ids].reverse().slice(0, MAX_PRODUCER_SURFACE_LOOKUPS)) {
+      if (reviewers.has(jobId)) continue;
+      const surface = await this.fingerprintSurfaceOf(jobId);
+      const record = this.lookupJob(jobId)?.record ?? await this.storedJob(jobId);
+      if (surface !== undefined) return { surface, scope: [...(record?.scope ?? [])] };
+      if (record !== undefined && record.mode !== "write") continue;
+      // A worktree producer has no shared-checkout surface: the lineage's tracked surface stands (as before any shared producer).
+      if (record?.worktree !== undefined) return undefined;
+      // M21: the LATEST producer has no readable surface (a shared write whose sidecar is missing, or a record that can no longer
+      // be read): its surface is the whole tree, never an earlier producer's surface borrowed in its place.
+      return { surface: { scheme: "whole_tree", reason: "producer_surface_unavailable" }, scope: [...(record?.scope ?? [])] };
+    }
+    return undefined;
+  }
+
+  /** Standalone (or producer-less planned) review: worktree, applicable lineage, or the derived identity of its dirty surface. */
+  private async standaloneReviewTargets(input: {
+    repoKey: string; cwd: ValidatedCwd; request: ResolvedRunRequest; scope: string[]; config: ConfigSnapshot; jobId: string;
+    item?: StoredPlanItem; plan?: Pick<PersistedPlanRecord, "workflow_policy">;
+  }): Promise<LineageTarget[]> {
+    const { repoKey, cwd, request, config, jobId, item, plan } = input;
+    const budget = this.lineageBudget(config.defaults.max_review_rounds, plan);
+    const inRepo = cwd.gitTopLevel !== undefined;
+    const surfaceScan = inRepo ? await this.reviewDirtySurface(cwd.realCwd, jobId) : { paths: [], wholeTree: false };
+    const dirty = surfaceScan.paths;
+    const baseCommit = inRepo ? await gitHeadOf(cwd.realCwd, jobId) : undefined;
+    const requestScope = input.scope;
+    const artifactKey = artifactKeyOf(item?.id);
+    let entry: LineageEntry | undefined = (await this.lineageLedger.findLineagesByWorktreePath(repoKey, cwd.realCwd))[0];
+    entry ??= await this.supersededWorktreeLineage(repoKey, cwd.realCwd);
+    // M25: a worktree of an EARLIER generation of a lineage never rejoins its later cycle, not even through the overlap of a local
+    // dirty edit or an explicit scope, nor through the derived identity of that surface.
+    const excluded = entry === undefined ? await this.historicalWorktreeLineages(repoKey, cwd.realCwd) : new Set<string>();
+    entry ??= (await this.lineageLedger.findApplicableLineages(repoKey, {
+      touchedPaths: dirty, scope: surfaceScan.wholeTree ? [...requestScope, WHOLE_TREE_SCOPE] : requestScope,
+      ...(baseCommit !== undefined ? { baseCommit } : {}), ...(artifactKey !== undefined ? { artifactKey } : {}),
+    })).find((candidate) => !excluded.has(candidate.lineage_id));
+    // M5: an incomplete or undecodable dirty scan ALWAYS fingerprints the whole tree, on an already-found lineage too.
+    if (entry) return [await this.surfaceTarget({ repoKey, cwd, entry, request, config, jobId, item, plan, wholeTree: surfaceScan.wholeTree })];
+    if (dirty.length === 0 && requestScope.length === 0 && !surfaceScan.wholeTree) return [];
+    // A dirty surface too large to list exactly is the whole tree: a stable identity, and every lineage of the base applies.
+    const identityScope = surfaceScan.wholeTree ? [WHOLE_TREE_SCOPE] : requestScope;
+    const context: LineageContextInput = {
+      ...budget, ...(baseCommit !== undefined ? { baseCommit } : {}), ...(identityScope.length ? { scope: identityScope } : {}),
+      ...(dirty.length && !surfaceScan.wholeTree ? { touchedPaths: dirty } : {}), ...(artifactKey !== undefined ? { artifactKey } : {}),
+      ...(request.context_id ? { contextId: request.context_id } : {}),
+    };
+    let lineageId = deriveLineageId({ repoKey, ...context });
+    if (excluded.has(lineageId)) {
+      // M25: the surface derives the later cycle's own identity: this historical worktree gets an identity of its own instead.
+      context.artifactKey = historicalWorktreeArtifactKey(artifactKey, cwd.realCwd);
+      lineageId = deriveLineageId({ repoKey, ...context });
+    }
+    const digest = inRepo
+      ? await this.reviewArtifactDigest(cwd.realCwd, surfaceScan.wholeTree ? [] : dirty, requestScope, surfaceScan.wholeTree, jobId)
+      : undefined;
+    return [{
+      repoKey, lineageId, ...(digest !== undefined ? { artifactDigest: digest } : {}), reviewerKey: item?.id ?? `job:${jobId}`, context,
+      producerJobIds: [], surface: [...dirty, ...identityScope],
+    }];
+  }
+
+  /**
+   * M25: the lineages `realCwd` is a worktree of ONLY in an earlier, finished generation (a worktree of the generation-0 cycle
+   * after the lineage was closed and reopened as generation 1): matched across every generation, minus those whose current (or
+   * just closed) cycle the worktree belongs to.
+   */
+  private async historicalWorktreeLineages(repoKey: string, realCwd: string): Promise<Set<string>> {
+    const everyGeneration = await this.lineageLedger.findLineagesByWorktreePath(repoKey, realCwd, {
+      includeClosed: true, includeHistoricalGenerations: true,
+    });
+    if (everyGeneration.length === 0) return new Set();
+    const inCycle = new Set((await this.lineageLedger.findLineagesByWorktreePath(repoKey, realCwd, { includeClosed: true }))
+      .map((entry) => entry.lineage_id));
+    return new Set(everyGeneration.map((entry) => entry.lineage_id).filter((id) => !inCycle.has(id)));
+  }
+
+  /**
+   * M25: a repair written into a superseded (closed) lineage belongs to its next cycle, which only the next review reopens. A
+   * standalone review inside that repair's worktree resolves to the lineage too (so it is counted and reopens the cycle) when a
+   * write linked in the lineage's CURRENT generation produced the worktree; a worktree of an earlier, finished cycle never does.
+   */
+  private async supersededWorktreeLineage(repoKey: string, realCwd: string): Promise<LineageEntry | undefined> {
+    const closed = await this.lineageLedger.findLineagesByWorktreePath(repoKey, realCwd, { includeClosed: true });
+    for (const entry of closed) {
+      if (entry.status !== "closed" || entry.closed_reason !== "superseded") continue;
+      for (const jobId of [...entry.job_ids].reverse().slice(0, MAX_PRODUCER_SURFACE_LOOKUPS)) {
+        const record = this.lookupJob(jobId)?.record ?? await this.storedJob(jobId);
+        if (record?.mode !== "write" || record.lineage_id !== entry.lineage_id || record.lineage_generation !== entry.generation) continue;
+        const worktree = record.worktree?.path;
+        // M25: the remembered worktree must ALSO be tagged with the current generation: a generation-0 worktree (re-linked or
+        // reused by a later job) never rejoins the reopened cycle through a current-generation record.
+        if (worktree !== undefined && isInsidePath(worktree, realCwd) && worktreeTagOf(entry, worktree) === entry.generation) return entry;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * The dirty surface a standalone review is admitted against (M5): every dirty path, both sides of a rename or copy. A Git
+   * failure is never mistaken for a clean checkout (the review is refused, retryable); a listing too large to keep exactly is
+   * the whole tree.
+   */
+  private async reviewDirtySurface(realCwd: string, jobId: string): Promise<{ paths: string[]; wholeTree: boolean }> {
+    const surface = await dirtySurfaceOf(realCwd, jobId);
+    if (!surface.ok) {
+      throw failure("CONCURRENCY_LIMIT", "The dirty paths of the checkout could not be listed, so the review cannot be bound to its " +
+        "review lineage; retry once Git can read the checkout.", true);
+    }
+    // M5: the ledger keeps at most `LINEAGE_TRACKED_PATHS_CAP` touched paths, and a later round of the lineage hashes what it kept.
+    // A longer listing would make round 1 hash more paths than round 2 can (a different digest on an unchanged tree), so it is the
+    // whole tree from round 1 on: the same bounded, restart-proof surface for every round.
+    return { paths: surface.paths, wholeTree: surface.truncated || surface.paths.length > LINEAGE_TRACKED_PATHS_CAP };
+  }
+
+  /**
+   * The fingerprint a review binds to: the scoped `s1:` digest of its surface, else (or for a whole-tree surface) the tree. A
+   * scope naming the whole tree (`**`) is the whole tree too, so a lineage recorded with that scope (M5) is hashed the same way
+   * by every later round.
+   */
+  private async reviewArtifactDigest(
+    realCwd: string, paths: readonly string[], scope: readonly string[], wholeTree: boolean, jobId: string,
+  ): Promise<string | undefined> {
+    const whole = wholeTree || scope.some((pattern) => normalizeRepoPath(pattern) === WHOLE_TREE_SCOPE);
+    const scoped = whole ? undefined : await scopedArtifactFingerprint(realCwd, paths, scope, jobId);
+    return scoped ?? this.sharedCheckoutTree(realCwd);
+  }
+
+  /**
+   * Reserves the lineage rounds resolved for this review, after the queue claim. An exhausted lineage refuses the run with its
+   * REVIEW_EXHAUSTED escalation packet (S1, S2, the base budget or a failed confirmation); an open round of a different version
+   * refuses it as retryable; the confirmation round admits one reviewer. Every reservation is listed in `hold`, so a later
+   * refusal gives it back.
+   */
+  private async reserveLineageRounds(
+    hold: RunHold, route: {
+      jobId: string; subtaskId?: string; harness: string; model: string; vendor?: string; reviewRole?: string; scope?: string[];
+      config: ConfigSnapshot; reviewCwd?: string;
+      /** False when the review checks out another base (`base_ref`): the artifact's tree digest is then not what it reviews. */
+      borrowArtifactTree?: boolean;
+    },
+  ): Promise<void> {
+    const targets = hold.lineageTargets ?? [];
+    hold.lineageTargets = undefined;
+    const held = hold.lineage ??= [];
+    const reaped = new Set<string>();
+    for (const target of targets) {
+      // M8: reservations of processes proven gone are given back before this admission is judged against them.
+      if (!reaped.has(target.repoKey)) {
+        reaped.add(target.repoKey);
+        await this.reapLineageReservations(target.repoKey);
+      }
+      await this.releaseOrphanedLineageReservations(target.repoKey, target.lineageId);
+      // W1: the reviewed Git tree; a bare tree digest is reused, anything else (`s1:`, `set:`) costs one snapshot of the checkout.
+      const reviewTree = route.borrowArtifactTree !== false && isGitObjectHash(target.artifactDigest)
+        ? target.artifactDigest : await this.sharedCheckoutTree(route.reviewCwd);
+      let result: Awaited<ReturnType<LineageLedger["reserveReviewRound"]>>;
+      try {
+        result = await this.lineageLedger.reserveReviewRound({
+          ...target.context, repoKey: target.repoKey, lineageId: target.lineageId, reviewerKey: target.reviewerKey,
+          ...(target.artifactDigest !== undefined ? { artifactDigest: target.artifactDigest } : {}),
+          ...(reviewTree !== undefined ? { reviewTree } : {}),
+          ...(target.expectedPeers?.length ? { expectedPeers: target.expectedPeers } : {}),
+          jobId: route.jobId, ...(route.subtaskId !== undefined ? { subtaskId: route.subtaskId } : {}),
+          harness: route.harness, model: route.model, ...(route.vendor !== undefined ? { vendor: route.vendor } : {}),
+          // M26: a review of a producer an integration holds as its candidate is refused (`integration_claimed`, retryable).
+          ...(target.producerJobIds.length > 0 ? { producerJobIds: target.producerJobIds } : {}),
+          owner: currentLineageOwner(),
+        });
+      } catch (cause) {
+        if (cause instanceof LineageCapacityError) {
+          throw failure("CONCURRENCY_LIMIT", `The review lineage ledger of this repository is full: ${cause.message} Integrate or ` +
+            "discard finished work so its lineages close, then run the review again.", true);
+        }
+        throw cause;
+      }
+      if (!result.ok) {
+        if ("exhausted" in result) throw reviewExhaustedError(result.exhausted, target.artifact);
+        throw lineageRefusalError(result.refused, result.round, result.lineage_id, result.message);
+      }
+      const reservation: LineageReservationHold = {
+        repoKey: target.repoKey, lineageId: result.lineage_id, token: result.reservation_token, round: result.round,
+        isConfirmation: result.is_confirmation, priorOpenIds: result.prior_open_ids, priorFindingIds: result.prior_finding_ids,
+        repairScope: result.repair_scope,
+        alreadyReserved: result.already_reserved, ceiling: result.ceiling,
+        ...(target.artifact !== undefined ? { artifact: target.artifact } : {}), ...(target.surface?.length ? { surface: target.surface } : {}),
+        ...(reviewTree !== undefined ? { reviewTree } : {}),
+      };
+      held.push(reservation);
+      if (result.is_confirmation && !result.already_reserved) {
+        const refusal = await this.confirmationRouteRefusal(target, route);
+        if (refusal !== undefined) {
+          // The earned round goes back to eligible: an unfit reviewer never consumes it.
+          held.pop();
+          await this.releaseLineageReservation(reservation);
+          throw invalidInputError(`The earned confirmation round ${result.round} of lineage ${result.lineage_id} needs one unified, ` +
+            `cross-vendor reviewer of the full delta: ${refusal} Route it to an independent vendor with a code_review (or broader) role.`);
+        }
+      }
+      // A first round (a new or a reopened lineage) links the producer it reviews, so the integrate gate finds it.
+      if (result.round === 1 && !result.joined && !result.already_reserved && target.linkProducers !== false) {
+        for (const producer of target.producerJobIds) {
+          // M10: a link this admission adds is remembered in the hold, so a later refusal of this run takes it back too.
+          const linkedBefore = (await this.lineageLedger.findLineageByJobId(target.repoKey, producer).catch(() => undefined))?.lineage_id === result.lineage_id;
+          const record = this.lookupJob(producer)?.record ?? await this.storedJob(producer);
+          const vendor = record ? (record as LaunchedJobRecord).resolved_vendor ?? vendorOfRoute(route.config, record.harness, record.model) : undefined;
+          // M22/M25: the producer's worktree is linked too (a later standalone review of that very worktree resolves to this
+          // lineage), tagged with the generation the producer was linked in when it is a historical one (never a later cycle).
+          const worktreePath = record?.worktree?.path;
+          await this.lineageLedger.linkJobToLineage(target.repoKey, result.lineage_id, {
+            jobId: producer, kind: "author", ...(vendor !== undefined && vendor !== UNKNOWN_VENDOR ? { vendor } : {}),
+            ...(worktreePath !== undefined ? { worktreePath } : {}),
+            ...(worktreePath !== undefined && record?.lineage_id === result.lineage_id && record.lineage_generation !== undefined
+              ? { worktreeGeneration: record.lineage_generation } : {}),
+          }).catch((cause: unknown) => {
+            // M26: an integration claimed the producer after the admission; the reservation in `hold` is given back by the caller.
+            throw cause instanceof LineageIntegrationClaimedError ? integrationClaimedError(cause, result.lineage_id) : cause;
+          });
+          if (!linkedBefore) (hold.producerLinks ??= []).push({ repoKey: target.repoKey, lineageId: result.lineage_id, jobId: producer });
+        }
+      }
+    }
+  }
+
+  /** Releases the reservations of dead owners in one repository; a failure is logged, never fatal (the lock owner reaps later). */
+  private async reapLineageReservations(repoKey: string): Promise<void> {
+    try {
+      const reaped = await this.lineageLedger.reapDeadReservations(repoKey);
+      if (reaped.length) logger.info("Released review lineage reservations of dead processes.", { repoKey, count: reaped.length });
+    } catch (cause) {
+      logger.warn("Could not reap dead review lineage reservations.", { repoKey, error: asStructuredError(cause, []) });
+    }
+  }
+
+  /**
+   * M14: why a route may not take the earned confirmation round, or undefined when it may. The confirmation reviewer is ONE
+   * independent reviewer of the whole delta: a known vendor different from every vendor that wrote the artifact, a role broader
+   * than a spec check, and (standalone) a scope that covers the lineage's whole surface.
+   */
+  private async confirmationRouteRefusal(
+    target: LineageTarget, route: { harness: string; model: string; vendor?: string; reviewRole?: string; scope?: string[]; subtaskId?: string; config: ConfigSnapshot },
+  ): Promise<string | undefined> {
+    const vendor = route.vendor;
+    if (vendor === undefined || vendor === UNKNOWN_VENDOR || !isKnownVendor(vendor)) {
+      return `the vendor of ${route.harness}/${route.model} is unknown, so its independence cannot be proven.`;
+    }
+    if (route.reviewRole !== undefined && resolveRoleId(route.reviewRole) === "spec_review") {
+      return "a spec_review checks the spec only, not the full delta.";
+    }
+    const entry = await this.lineageLedger.getLineage(target.repoKey, target.lineageId).catch(() => undefined);
+    if (!entry) return "the lineage could not be read, so the reviewer's independence and coverage cannot be proven.";
+    // Full-delta coverage, for standalone and plan-bound reviewers alike: the reviewer's scope must COVER every path and pattern of
+    // the lineage's surface (merely overlapping it is not enough). A standalone reviewer must pass a scope; a plan-bound one
+    // without a scope reviews the whole checkout.
+    // M14: the target's own producers count too: a coherence review's set lineage never links the deliverables it reads.
+    const targetProducers = target.producerJobIds ?? [];
+    const delta = await this.confirmationDeltaSurface(entry, targetProducers);
+    const scope = normalizePathSet(route.scope ?? []);
+    if (!delta.complete) {
+      // The exact delta cannot be verified from a non-truncated surface (the ledger's capped touched paths, a whole_tree or
+      // unavailable producer surface): only a whole-tree reviewer (no scope, or a `**` scope) covers it.
+      if (scope.length > 0 && !scopeCoversSurfaceEntry(scope, WHOLE_TREE_SCOPE)) {
+        return `the lineage's exact delta cannot be verified from a complete surface (${delta.reason}), so the reviewer's scope ` +
+          "must cover the whole tree (omit scope or pass \"**\").";
+      }
+    } else if (delta.paths.length > 0 && (scope.length > 0 || route.subtaskId === undefined)) {
+      const uncovered = delta.paths.filter((path) => !scopeCoversSurfaceEntry(scope, path));
+      if (uncovered.length > 0) {
+        return `the reviewer's scope must cover the lineage's whole surface (${uncovered.length} path(s) not covered, e.g. ` +
+          `${JSON.stringify(uncovered[0])}).`;
+      }
+    }
+    // Positive independence evidence: the lineage's durable producer-vendor history (it survives job eviction and restarts) and
+    // the readable producer records. With neither naming a producer vendor, independence is unproven: refused (fail closed).
+    const history = entry.producer_vendors ?? [];
+    if (history.includes(UNKNOWN_PRODUCER_VENDOR)) return "the vendor of a producer is unknown, so independence from it cannot be proven.";
+    if (history.includes(vendor)) return `the reviewer's vendor ${vendor} also produced the artifact.`;
+    const proven = new Set<string>(history);
+    // A lineage linked before that history existed: every non-reviewer job must be readable, and none may share the vendor.
+    const reviewers = reviewerJobIdsOf(entry);
+    for (const jobId of new Set([...entry.job_ids, ...targetProducers])) {
+      if (reviewers.has(jobId)) continue;
+      const job = this.jobs.get(jobId)?.record ?? await this.storedJob(jobId);
+      if (!job) {
+        if (history.length > 0) continue;
+        return `producer job ${jobId} can no longer be read, so independence from it cannot be proven.`;
+      }
+      if (job.mode !== "write") continue;
+      const producerVendor = (job as LaunchedJobRecord).resolved_vendor ?? vendorOfRoute(route.config, job.harness, job.model);
+      if (producerVendor === undefined || producerVendor === UNKNOWN_VENDOR) {
+        return `the vendor of producer ${jobId} is unknown, so independence from it cannot be proven.`;
+      }
+      if (producerVendor === vendor) return `the reviewer's vendor ${vendor} also produced the artifact (job ${jobId}).`;
+      proven.add(producerVendor);
+    }
+    if (proven.size === 0) {
+      return "no producer vendor of the artifact is recorded or readable, so the reviewer's independence cannot be proven.";
+    }
+    return undefined;
+  }
+
+  /**
+   * M14: the surface the confirmation reviewer must cover. Complete only when every producer's exact delta is known from a
+   * non-truncated surface: the ledger's tracked paths below their cap, no whole-tree scope, and every producer's own surface
+   * readable and exact (a shared write's `paths` sidecar, a worktree producer's changed files). The exact producer paths are
+   * part of it, so a delta larger than the ledger's capped list is still covered path by path.
+   */
+  private async confirmationDeltaSurface(
+    entry: LineageEntry, extraProducers: readonly string[] = [],
+  ): Promise<{ complete: true; paths: string[] } | { complete: false; reason: string }> {
+    const tracked = entry.touched_paths ?? [];
+    if (tracked.length >= LINEAGE_TRACKED_PATHS_CAP) return { complete: false, reason: `the tracked paths reached their ${LINEAGE_TRACKED_PATHS_CAP}-path cap` };
+    if ((entry.scope ?? []).some((pattern) => normalizeRepoPath(pattern) === WHOLE_TREE_SCOPE)) return { complete: false, reason: "the surface is the whole tree" };
+    const reviewers = reviewerJobIdsOf(entry);
+    const producers = [...new Set([...entry.job_ids, ...extraProducers])].filter((jobId) => !reviewers.has(jobId));
+    if (producers.length > MAX_PRODUCER_SURFACE_LOOKUPS) return { complete: false, reason: "too many producers to verify" };
+    const paths = [...tracked, ...(entry.scope ?? [])];
+    for (const jobId of producers) {
+      const surface = await this.fingerprintSurfaceOf(jobId);
+      if (surface?.scheme === "whole_tree") return { complete: false, reason: `producer ${jobId} has a whole_tree surface (${surface.reason})` };
+      if (surface?.scheme === "paths") {
+        paths.push(...surface.paths);
+        continue;
+      }
+      const record = this.jobs.get(jobId)?.record ?? await this.storedJob(jobId);
+      if (record !== undefined && record.mode !== "write") continue;
+      const changed = record?.worktree?.changed_files;
+      if (record?.worktree !== undefined && changed !== undefined && changed.length < LINEAGE_TRACKED_PATHS_CAP &&
+        !changed.some((path) => path.startsWith("[... "))) {
+        paths.push(...changed);
+        continue;
+      }
+      return { complete: false, reason: `the surface of producer ${jobId} is unavailable` };
+    }
+    return { complete: true, paths: normalizePathSet(paths) };
+  }
+
+  /** Gives back the reservations of jobs that ended without settling them (a crashed process); live and unknown holders stay. */
+  private async releaseOrphanedLineageReservations(repoKey: string, lineageId: string): Promise<void> {
+    const entry = await this.lineageLedger.getLineage(repoKey, lineageId).catch(() => undefined);
+    for (const reservation of entry?.active_reservations ?? []) {
+      const holder = reservation.job_id;
+      if (holder === undefined) continue;
+      const live = this.jobs.get(holder);
+      if (live && !isTerminal(live.record)) continue;
+      const stored = live?.record ?? await this.storedJob(holder);
+      if (stored && isTerminal(stored)) {
+        await this.releaseLineageReservation({ repoKey, lineageId, token: reservation.reservation_token });
+      }
+    }
+  }
+
+  private async releaseLineageReservation(reservation: Pick<LineageReservationHold, "repoKey" | "lineageId" | "token">): Promise<void> {
+    try {
+      await this.lineageLedger.releaseReviewRoundReservation(reservation.repoKey, reservation.lineageId, reservation.token);
+    } catch (cause) {
+      logger.warn("Could not release a review lineage reservation.", { lineageId: reservation.lineageId, error: asStructuredError(cause, []) });
+    }
+  }
+
+  /** The persisted escalation packet of an exhausted lineage; undefined when the lineage is not exhausted or cannot be read. */
+  private async lineagePacket(repoKey: string, lineageId: string): Promise<ReviewExhaustedDetails | undefined> {
+    const entry = await this.lineageLedger.getLineage(repoKey, lineageId).catch(() => undefined);
+    if (entry?.status !== "exhausted") return undefined;
+    return this.lineageLedger.exhaustedPacket(entry);
+  }
+
+  /**
+   * M9: gives back plan review rounds, awaiting each release directly (never through `trackLedger`, which would swallow the
+   * failure): a failure is logged, reported on the job and retried once; the holds that still could not be released are returned.
+   */
+  private async releasePlanRoundHolds(holds: RunHold["rounds"], terminal: JobRecord): Promise<RunHold["rounds"]> {
+    const retained: RunHold["rounds"] = [];
+    for (const hold of holds) {
+      const released = await this.releasePlanRoundHold(hold);
+      if (released.ok) continue;
+      retained.push(hold);
+      terminal.warnings = [...terminal.warnings, `Could not give back the plan review round of ${hold.artifactId}: ${released.message}` +
+        (released.pendingPersisted ? " (a durable pending release is kept; reconcile retries it)." : "")];
+    }
+    return retained;
+  }
+
+  /**
+   * M9: gives back one plan review-round hold, awaited directly (never through `trackLedger`) and retried once. When that fails, a
+   * durable pending-release marker is persisted BEFORE the in-memory hold can be dropped, so `reconcileOrphanedJobs` gives the
+   * round back after the error or a restart. Never throws.
+   */
+  private async releasePlanRoundHold(hold: RunHold["rounds"][number]): Promise<{ ok: true } | { ok: false; message: string; pendingPersisted: boolean }> {
+    const { planId, artifactId, versionKey, jobId, maxRounds } = hold;
+    const released = await retryOnce(() => this.writeLedger(planId, () => this.planLedger.releaseReviewRound(planId, artifactId, versionKey, jobId, maxRounds)));
+    if (released.ok) return { ok: true };
+    let pendingPersisted = false;
+    try {
+      const marker: PendingPlanReleaseMarker = {
+        kind: "plan_round_release", plan_id: planId, artifact_key: artifactId, version_key: versionKey, job_id: jobId, max_rounds: maxRounds,
+        recorded_at: new Date().toISOString(),
+      };
+      await this.writeDurablePendingMarker(pendingPlanReleaseId(hold), marker, MAX_PENDING_PLAN_RELEASE_BYTES);
+      pendingPersisted = true;
+    } catch (cause) {
+      logger.warn("Could not persist a pending plan review-round release.", { planId, artifactId, error: asStructuredError(cause, []) });
+    }
+    logger.warn("Could not give back a plan review round.", { planId, artifactId, error: released.message, pendingPersisted });
+    return { ok: false, message: released.message, pendingPersisted };
+  }
+
+  /**
+   * M9: retries every persisted pending plan review-round release (idempotent: the plan ledger releases a job's hold only while
+   * it still holds it). A marker is removed only once its release succeeded durably; a failed one is kept for the next pass.
+   */
+  private async reconcilePendingPlanReleases(): Promise<void> {
+    let names: string[];
+    try {
+      names = await readdir(await this.lineagePendingDirectory());
+    } catch {
+      return;
+    }
+    const ids = names.filter((name) => name.startsWith(PENDING_PLAN_RELEASE_PREFIX) && name.endsWith(".json"))
+      .map((name) => name.slice(0, -".json".length)).filter(validPrivateId).slice(0, MAX_PENDING_PLAN_RELEASE_MARKERS);
+    for (const id of ids) {
+      try {
+        const marker = parsePendingPlanRelease(await readPrivateJson(await this.lineagePendingDirectory(), id, MAX_PENDING_PLAN_RELEASE_BYTES));
+        if (!marker) {
+          logger.warn("Ignoring an unreadable pending plan review-round release.", { id });
+          continue;
+        }
+        const { plan_id: planId, artifact_key: artifactId, version_key: versionKey, job_id: jobId, max_rounds: maxRounds } = marker;
+        // A job of this process still holding the round settles it itself.
+        const live = this.jobs.get(jobId);
+        if (live && !isTerminal(live.record)) continue;
+        await this.writeLedger(planId, () => this.planLedger.releaseReviewRound(planId, artifactId, versionKey, jobId, maxRounds));
+        await this.removeDurablePendingMarker(id);
+        if (live?.planRoundHolds) {
+          live.planRoundHolds = live.planRoundHolds.filter((hold) => pendingPlanReleaseId(hold) !== id);
+          if (live.planRoundHolds.length === 0) live.planRoundHolds = undefined;
+        }
+      } catch (cause) {
+        logger.warn("Could not settle a pending plan review-round release.", { id, error: asStructuredError(cause, []) });
+      }
+    }
+  }
+
+  /**
+   * M34: the REVIEW_EXHAUSTED packet a job result carries, bounded to `MAX_RESULT_EXHAUSTED_PACKET_BYTES` so `meta.json` stays far
+   * below the job store's read limit. Every top-level field is kept; past the bound long texts are shortened, blockers and
+   * reviewers capped and `details_truncated` set, with the complete packet saved as `review-exhausted.json` in the job directory
+   * (and always in the lineage store, `ledger_path`).
+   */
+  private async boundedExhaustedPacket(jobId: string, packet: ReviewExhaustedDetails): Promise<ReviewExhaustedDetails> {
+    if (Buffer.byteLength(JSON.stringify(packet)) <= MAX_RESULT_EXHAUSTED_PACKET_BYTES) return packet;
+    const fullPacketPath = await this.store.saveReviewExhaustedPacket(jobId, packet).catch((cause: unknown) => {
+      logger.warn("Could not save the complete REVIEW_EXHAUSTED packet.", { jobId, error: asStructuredError(cause, []) });
+      return undefined;
+    });
+    const shorten = (text: string, max: number) => text.length > max ? `${text.slice(0, max - 1)}…` : text;
+    const base: ReviewExhaustedDetails = {
+      ...packet,
+      earned_round: { status: packet.earned_round.status, ineligible_because: packet.earned_round.ineligible_because.slice(0, 32) },
+      blockers_per_round: packet.blockers_per_round.slice(0, MAX_REVIEW_CEILING_ROUNDS),
+      closed_per_round: packet.closed_per_round.slice(0, MAX_REVIEW_CEILING_ROUNDS),
+      last_fingerprint: shorten(packet.last_fingerprint, 256),
+      reviewers: packet.reviewers.slice(0, MAX_EXHAUSTED_PACKET_REVIEWERS).map((reviewer) => ({
+        ...reviewer, job_id: shorten(reviewer.job_id, 256), harness: shorten(reviewer.harness, 128), model: shorten(reviewer.model, 128),
+        ...(reviewer.subtask_id !== undefined ? { subtask_id: shorten(reviewer.subtask_id, 256) } : {}),
+      })),
+      open_blockers: [],
+      details_truncated: true,
+      open_blockers_total: packet.open_blockers.length,
+      ...(fullPacketPath !== undefined ? { full_packet_path: fullPacketPath } : {}),
+    };
+    // As many blockers as fit, each with a shortened description and anchors; the highest severity comes first in the packet.
+    const blockers = packet.open_blockers.slice(0, MAX_EXHAUSTED_PACKET_BLOCKERS).map((blocker) => ({
+      ...blocker, finding_id: shorten(blocker.finding_id, 256), description: shorten(blocker.description, MAX_EXHAUSTED_DESCRIPTION_CHARS),
+      ...(blocker.file !== undefined ? { file: shorten(blocker.file, 512) } : {}),
+      ...(blocker.requirement_id !== undefined ? { requirement_id: shorten(blocker.requirement_id, 256) } : {}),
+    }));
+    let size = Buffer.byteLength(JSON.stringify(base));
+    for (const blocker of blockers) {
+      const added = Buffer.byteLength(JSON.stringify(blocker)) + 1;
+      if (size + added > MAX_RESULT_EXHAUSTED_PACKET_BYTES) break;
+      base.open_blockers.push(blocker);
+      size += added;
+    }
+    return base;
+  }
+
+  /**
+   * M16: drops the expected peers of this review's lineage rounds that can no longer review the version: the review itself when
+   * it ended without a counted verdict, and every peer gated (over approval edges) behind it when it did not approve. A round left
+   * with no outstanding reservation and no missing peer is then merged and judged. Returns the escalation packet of every lineage
+   * this finalization exhausted (the review whose settlement finalized the round carries it). Never throws.
+   */
+  private async finalizeUnreachablePeers(
+    terminal: JobRecord, reservations: readonly LineageReservationHold[], approved: boolean,
+  ): Promise<Array<{ lineageId: string; packet: ReviewExhaustedDetails }>> {
+    const exhausted: Array<{ lineageId: string; packet: ReviewExhaustedDetails }> = [];
+    const planId = terminal.plan_id;
+    const subtaskId = terminal.subtask_id;
+    if (planId === undefined || subtaskId === undefined || reservations.length === 0 || approved) return exhausted;
+    const plan = await this.getPersistedPlan(planId).catch(() => undefined);
+    if (!plan || !Object.hasOwn(plan.nodes, subtaskId)) return exhausted;
+    for (const reservation of reservations) {
+      try {
+        const entry = await this.lineageLedger.getLineage(reservation.repoKey, reservation.lineageId);
+        const round = entry?.rounds.find((candidate) => candidate.round === reservation.round);
+        if (!entry || !round || round.status !== "open" || !round.expected_peers?.length) continue;
+        const recorded = new Set(round.reviewers.map((reviewer) => reviewer.reviewer_key));
+        const unreachable = round.expected_peers.filter((peer) => !recorded.has(peer) &&
+          (peer === subtaskId || (Object.hasOwn(plan.nodes, peer) && gatedBehind(plan.nodes, peer, subtaskId))));
+        if (unreachable.length === 0) continue;
+        const finalized = await this.lineageLedger.finalizeRound(reservation.repoKey, reservation.lineageId, round.round, { peers: unreachable });
+        // M16/M34: only an exhaustion this finalization caused is reported (a lineage exhausted earlier already had its packet).
+        if (entry.status !== "exhausted" && finalized?.status === "exhausted") {
+          exhausted.push({ lineageId: reservation.lineageId, packet: this.lineageLedger.exhaustedPacket(finalized) });
+        }
+      } catch (cause) {
+        logger.warn("Could not finalize the expected peers of a review round.", { lineageId: reservation.lineageId, error: asStructuredError(cause, []) });
+      }
+    }
+    return exhausted;
+  }
+
+  /**
+   * M34: the review whose settlement exhausted a lineage (directly, or by finalizing the round of its unreachable peers) carries
+   * the escalation packet next to its verdict, bounded so its `meta.json` always stays readable (the complete packet stays in the
+   * lineage store and, when bounded, in the job directory), plus a warning naming the lineage.
+   */
+  private async attachExhaustedPacket(terminal: JobRecord, lineageId: string, packet: ReviewExhaustedDetails): Promise<void> {
+    if (terminal.result && terminal.result.review_exhausted === undefined) {
+      terminal.result.review_exhausted = await this.boundedExhaustedPacket(terminal.job_id, packet);
+    }
+    terminal.warnings = [...terminal.warnings, `Review lineage ${lineageId} is now exhausted (${packet.reason}) ` +
+      `with ${packet.open_blockers.length} open blocker(s): REVIEW_EXHAUSTED. Nothing is approved automatically; ` +
+      "escalate the open blockers to the user."];
+  }
+
+  /**
+   * F1: replaces the job's verdict with its vetoed `request_changes` form (in memory, so `structured.json` and `meta.json`, both
+   * written by `finalize` only after this settlement, the plan node and every live reader see it) and warns which prior blockers
+   * were not attested.
+   */
+  private applyAttestationVeto(terminal: JobRecord, vetoed: VerdictContract, unattested: readonly string[]): void {
+    terminal.result = { ...terminal.result!, structured: vetoed };
+    terminal.warnings = [...terminal.warnings, attestationVetoReason(unattested)];
+  }
+
+  /**
+   * M16: once a plan is cancelled, none of its review stages that never recorded will review the current versions: they are
+   * dropped from every open round of the plan's lineages, which are then merged and judged with the reviewers that did record.
+   */
+  private async finalizePlanPeers(planId: string): Promise<void> {
+    const plan = await this.getPersistedPlan(planId);
+    if (!plan?.cwd) return;
+    const realCwd = await realpath(plan.cwd).catch(() => undefined);
+    if (realCwd === undefined) return;
+    const repoKey = await this.repoKeyOf(realCwd);
+    const lineageIds = new Set<string>();
+    for (const node of Object.values(plan.nodes)) {
+      if (node.state.lineage_id !== undefined) lineageIds.add(node.state.lineage_id);
+      const latest = node.state.latest_job_id ?? node.state.job_ids?.at(-1);
+      const record = latest !== undefined ? this.lookupJob(latest)?.record ?? await this.storedJob(latest) : undefined;
+      for (const id of [...(record?.lineage_ids ?? []), ...(record?.lineage_id !== undefined ? [record.lineage_id] : [])]) lineageIds.add(id);
+      if (lineageIds.size >= MAX_PLAN_PEER_LINEAGES) break;
+    }
+    for (const lineageId of lineageIds) {
+      try {
+        const entry = await this.lineageLedger.getLineage(repoKey, lineageId);
+        const round = entry?.rounds.at(-1);
+        if (!round || round.status !== "open" || !round.expected_peers?.length) continue;
+        const recorded = new Set(round.reviewers.map((reviewer) => reviewer.reviewer_key));
+        const planPeers = round.expected_peers.filter((peer) => !recorded.has(peer) && Object.hasOwn(plan.nodes, peer));
+        if (planPeers.length > 0) await this.lineageLedger.finalizeRound(repoKey, lineageId, round.round, { peers: planPeers });
+      } catch (cause) {
+        logger.warn("Could not finalize the review round of a cancelled plan.", { planId, lineageId, error: asStructuredError(cause, []) });
+      }
+    }
+  }
+
+  /**
+   * Settles a verdict job's lineage reservations before its terminal record is written: a completed verdict records its outcome
+   * (merged once its round is complete, which may approve, earn the confirmation round, or exhaust the lineage); every other
+   * outcome gives the reservation back. Never throws.
+   */
+  private async settleLineageReservations(
+    state: JobState, terminal: JobRecord,
+    /** F10: collects every outcome this call recorded (an idempotent repeat included), so a failed finalize can take them back. */
+    newlyRecorded: Array<Pick<LineageReservationHold, "repoKey" | "lineageId" | "token">> = [],
+  ): Promise<void> {
+    const reservations = state.lineageReservations ?? [];
+    const planHolds = state.planRoundHolds ?? [];
+    state.lineageReservations = undefined;
+    state.planRoundHolds = undefined;
+    const result = terminal.result;
+    const recordable = terminal.status === "completed" && terminal.contract_kind === "verdict" && result?.contract !== undefined;
+    // M9: a review that never produced a recordable verdict (cancelled, failed to initialize or spawn, timed out) gives back BOTH
+    // its plan round and its lineage round; a recorded verdict spends both.
+    const retainedPlanHolds = recordable ? [] : await this.releasePlanRoundHolds(planHolds, terminal);
+    const unsettled: string[] = [];
+    const unrecorded: LineageReservationHold[] = [];
+    const retainedReservations: LineageReservationHold[] = [];
+    const verdict = recordable && result!.contract === "valid" && result!.structured !== undefined ? result!.structured as VerdictContract : undefined;
+    const unattested: string[] = [];
+    for (const reservation of reservations) {
+      if (!recordable) {
+        const released = await retryOnce(() => this.lineageLedger.releaseReviewRoundReservation(reservation.repoKey, reservation.lineageId, reservation.token));
+        if (!released.ok) {
+          unsettled.push(`${reservation.lineageId}: ${released.message}`);
+          retainedReservations.push(reservation);
+        }
+        continue;
+      }
+      const attributed = verdict !== undefined && reservations.length > 1 ? attributeVerdict(verdict, reservation, reservations) : verdict;
+      const outcome = await retryOnce(async () => {
+        const recorded = await this.lineageLedger.recordReviewOutcome({
+          repoKey: reservation.repoKey, lineageId: reservation.lineageId, reservationToken: reservation.token,
+          contract: result!.contract!, ...(attributed ? { verdict: attributed } : {}),
+          hasAccessDenials: (result!.access_denials?.length ?? 0) > 0,
+          ...(result!.approval_evidence !== undefined ? { approvalEvidence: result!.approval_evidence } : {}),
+          jobId: terminal.job_id, ...(terminal.subtask_id !== undefined ? { subtaskId: terminal.subtask_id } : {}),
+          harness: terminal.harness, model: terminal.model,
+          ...((terminal as LaunchedJobRecord).resolved_vendor !== undefined ? { vendor: (terminal as LaunchedJobRecord).resolved_vendor } : {}),
+          ...(reservation.reviewTree !== undefined ? { reviewTree: reservation.reviewTree } : {}),
+          ...(reservation.reviewTreeUnavailable === true ? { reviewTreeUnavailable: true } : {}),
+          ...(reservation.deltaPacketInjected === true ? { deltaPacketInjected: true } : {}),
+        });
+        // An idempotent repeat names the round it was already recorded in; anything else never counted (M11).
+        if (!recorded.recorded && recorded.round === undefined) throw new Error("the ledger did not record the outcome (unknown reservation)");
+        return recorded;
+      });
+      if (!outcome.ok) {
+        unsettled.push(`${reservation.lineageId}: ${outcome.message}`);
+        unrecorded.push(reservation);
+        continue;
+      }
+      // F8 (R2): an idempotent hit (`recorded: false` with its round) is this very settlement's own earlier attempt (one whose
+      // directory fsync failed after the write), so a failed finalize takes it back exactly like a fresh record.
+      newlyRecorded.push({ repoKey: reservation.repoKey, lineageId: reservation.lineageId, token: reservation.token });
+      if (outcome.value.exhausted) await this.attachExhaustedPacket(terminal, reservation.lineageId, outcome.value.exhausted);
+      // F1b: this reviewer's own unattested blockers (the ledger stored its approve as request_changes), plus whatever its round
+      // carried forward unattested.
+      unattested.push(...(outcome.value.vetoed_unattested_ids ?? []), ...unattestedPriorIdsOf(outcome.value.entry, outcome.value.round));
+    }
+    // F1: an approval that left prior blockers unattested (the lineage carried them forward) is a request_changes for the job,
+    // its plan node, its dependents and orch_integrate alike.
+    const vetoed = verdict !== undefined ? vetoUnattestedApproval(verdict, unattested) : undefined;
+    if (vetoed) this.applyAttestationVeto(terminal, vetoed, unattested);
+    if (recordable && unrecorded.length > 0) {
+      // M9: a recordable review whose settlement failed is not counted, so it spends nothing: its unrecorded lineage holds and
+      // its plan holds are given back (whatever cannot be given back is retained on the job state, never silently dropped).
+      for (const reservation of unrecorded) {
+        const released = await retryOnce(() => this.lineageLedger.releaseReviewRoundReservation(reservation.repoKey, reservation.lineageId, reservation.token));
+        if (!released.ok) {
+          retainedReservations.push(reservation);
+          logger.warn("Could not give back the lineage round of an unsettled review.", { lineageId: reservation.lineageId, error: released.message });
+        }
+      }
+      retainedPlanHolds.push(...await this.releasePlanRoundHolds(planHolds, terminal));
+    }
+    if (retainedReservations.length > 0) state.lineageReservations = retainedReservations;
+    if (retainedPlanHolds.length > 0) state.planRoundHolds = retainedPlanHolds;
+    // M16: expected peers that can no longer review this version (this review failed or blocked the stages gated behind it) are
+    // dropped from their round, so the round is finalized instead of staying open forever.
+    const approved = recordable && unsettled.length === 0 && verdict?.decision === "approve" && vetoed === undefined;
+    for (const { lineageId, packet } of await this.finalizeUnreachablePeers(terminal, reservations, approved)) {
+      await this.attachExhaustedPacket(terminal, lineageId, packet);
+    }
+    if (unsettled.length === 0) return;
+    // M11: an outcome the lineage never durably settled must not pass as a counted review; the job fails closed.
+    terminal.lineage_settlement = "incomplete";
+    if (terminal.status === "completed") {
+      terminal.status = "failed";
+      terminal.error = {
+        code: "INTERNAL_ERROR", retryable: true, failure_scope: "job", safe_to_reroute: false,
+        message: `The review lineage round could not be settled durably (${unsettled.join("; ")}); the verdict is not counted. Run the review again.`,
+        details: { lineage_settlement: "incomplete" },
+      };
+    } else {
+      terminal.warnings = [...terminal.warnings, `Could not give back the review lineage round: ${unsettled.join("; ")}`];
+    }
+  }
+
+  /**
+   * Links a completed write job to the lineage of the artifact it produced or repaired: its continued job's lineage, its own
+   * node's earlier attempts, the plan nodes it depends on, a tracked lineage its touched paths overlap, or the derived identity.
+   * An approved lineage the write changes again is superseded (closed), so the next review opens a new cycle. Never throws.
+   */
+  private async linkWriteLineage(state: JobState, terminal: JobRecord): Promise<void> {
+    const execution = state.execution;
+    if (!execution || terminal.mode !== "write" || terminal.status !== "completed") return;
+    try {
+      const worktree = terminal.worktree;
+      if (worktree?.artifact_status === "failed") return;
+      const jobId = terminal.job_id;
+      const repoKey = await this.repoKeyOf(execution.cwd.realCwd, execution.cwd.gitCommonDir);
+      const touched = normalizePathSet(worktree?.changed_files ?? terminal.result?.touched_paths ?? []);
+      const scope = terminal.scope ?? [];
+      // M19: a shared write whose exact before -> after delta could not be captured has an UNKNOWN surface (bound to whole_tree):
+      // it is linked to a lineage even with no scope and no touched paths, so it never escapes the review budget and gate.
+      const sharedResult = terminal.result as LineageJobResult | undefined;
+      const surfaceUnknown = !worktree && (state.fingerprintSurface?.scheme === "whole_tree" ||
+        sharedResult?.touched_paths_incomplete === true || sharedResult?.diff_unavailable !== undefined);
+      const wholeTreeOnly = surfaceUnknown && touched.length === 0 && scope.length === 0;
+      const baseCommit = worktree ? worktree.snapshot?.head ?? worktree.base_commit : await gitHeadOf(execution.cwd.realCwd, jobId);
+      const plan = terminal.plan_id !== undefined ? await this.getPersistedPlan(terminal.plan_id) : undefined;
+      const node = plan && terminal.subtask_id !== undefined && Object.hasOwn(plan.nodes, terminal.subtask_id) ? plan.nodes[terminal.subtask_id] : undefined;
+      const writerKey = artifactKeyOf(terminal.subtask_id);
+      const context: LineageContextInput = {
+        ...this.lineageBudget(execution.defaults.max_review_rounds, plan),
+        ...(baseCommit ? { baseCommit } : {}), ...(writerKey ? { artifactKey: writerKey } : {}),
+        ...(scope.length ? { scope } : wholeTreeOnly ? { scope: [WHOLE_TREE_SCOPE] } : {}), ...(touched.length ? { touchedPaths: touched } : {}),
+        ...(terminal.context_id ? { contextId: terminal.context_id } : {}), ...(terminal.plan_id ? { planId: terminal.plan_id } : {}),
+      };
+      const lineages = await this.lineageLedger.listLineages(repoKey);
+      const holding = (id: string | undefined) => id === undefined ? undefined : lineages.find((entry) => entryHoldsJob(entry, id));
+      let entry = holding(terminal.continued_from);
+      if (!entry && node) {
+        const history = [...(node.state.job_ids ?? [])].reverse().filter((id) => id !== jobId);
+        for (const id of history) entry ??= holding(id);
+        entry ??= lineages.find((candidate) => candidate.lineage_id === node.state.lineage_id);
+        for (const dependency of dependenciesOf(node)) {
+          // M18: an upstream's lineage is inherited only within ONE deliverable (equal artifact keys, or neither namespaced):
+          // `b.author` depending on `a.author` never collapses b's write into a's lineage.
+          if (artifactKeyOf(dependency) !== writerKey) continue;
+          const upstream = Object.hasOwn(plan!.nodes, dependency) ? plan!.nodes[dependency] : undefined;
+          entry ??= holding(upstream?.state.latest_job_id ?? upstream?.state.job_ids?.at(-1));
+        }
+      }
+      if (!entry) {
+        // M6: the writer's deliverable key scopes the lookup, so an overlapping lineage of ANOTHER deliverable never absorbs it;
+        // a lineage of the same deliverable wins over a legacy one without a key.
+        const applicable = await this.lineageLedger.findApplicableLineages(repoKey, {
+          touchedPaths: [...touched, ...scope, ...(wholeTreeOnly ? [WHOLE_TREE_SCOPE] : [])], ...(baseCommit ? { baseCommit } : {}),
+          ...(writerKey ? { artifactKey: writerKey } : {}),
+        });
+        // M18: a namespaced writer never lands on ANOTHER deliverable's lineage (only its own, else a legacy keyless one).
+        entry = writerKey
+          ? applicable.find((candidate) => candidate.artifact_key === writerKey) ?? applicable.find((candidate) => candidate.artifact_key === undefined)
+          : applicable[0];
+      }
+      if (!entry && touched.length === 0 && scope.length === 0 && !surfaceUnknown) return;
+      const lineageId = entry?.lineage_id ?? deriveLineageId({ repoKey, ...context });
+      entry ??= lineages.find((candidate) => candidate.lineage_id === lineageId);
+      if (entry?.status === "approved") await this.lineageLedger.markLineageClosed(repoKey, lineageId, "superseded");
+      const reviewed = entry !== undefined && (entry.status === "active" || entry.status === "exhausted") &&
+        entry.rounds.some((round) => round.status === "completed");
+      const digest = worktree?.artifact_digest ??
+        await this.sharedWriteDigest(execution.cwd.realCwd, state.fingerprintSurface, touched, scope, entry, jobId);
+      // M14: the producer's vendor is recorded durably on the lineage (an unknown one is recorded as unknown, failing closed).
+      const producerVendor = (terminal as LaunchedJobRecord).resolved_vendor ??
+        inferVendorFamily(execution.model, execution.harness.driver, execution.harness.default_upstream_provider);
+      let claimed: LineageIntegrationClaimedError | undefined;
+      const linked = await retryOnce(() => this.lineageLedger.linkJobToLineage(repoKey, lineageId, {
+        ...context, jobId, kind: reviewed ? "repair" : "author",
+        ...(producerVendor !== undefined && producerVendor !== UNKNOWN_VENDOR ? { vendor: producerVendor } : {}),
+        ...(digest !== undefined ? { artifactDigest: digest } : {}), ...(worktree?.path ? { worktreePath: worktree.path } : {}),
+      }).catch((cause: unknown) => {
+        if (cause instanceof LineageIntegrationClaimedError) claimed = cause;
+        throw cause;
+      }));
+      if (!linked.ok) throw claimed ?? new Error(linked.message);
+      terminal.lineage_id = lineageId;
+      // M25: the review cycle this candidate belongs to, so the integrate gate is generation-aware.
+      terminal.lineage_generation = linked.value.generation;
+    } catch (cause) {
+      // M11: an unlinked write would escape its lineage's budget and integrate gate; it fails closed instead of passing.
+      terminal.lineage_settlement = "incomplete";
+      terminal.status = "failed";
+      const message = `The write result could not be linked to its review lineage: ${failureMessage(cause)}. Its work is kept; ` +
+        "continue the job to link it before review or integration.";
+      // M26: refused because an integration holds the job as its candidate: retryable once that integration released its claim.
+      terminal.error = cause instanceof LineageIntegrationClaimedError
+        ? {
+          code: "CONCURRENCY_LIMIT", retryable: true, failure_scope: "job", safe_to_reroute: false, message,
+          details: { lineage_settlement: "incomplete", refused: cause.refused, job_id: cause.job_id },
+        }
+        : {
+          code: "INTERNAL_ERROR", retryable: true, failure_scope: "job", safe_to_reroute: false, message,
+          details: { lineage_settlement: "incomplete" },
+        };
+    }
+  }
+
+  /**
+   * M22: the fingerprint of a shared write, in the scheme every review entry point computes for the same surface: the scoped
+   * `s1:` digest of its exact changed paths and scope, the whole tree when that set was not verifiable, and (a repair that changed
+   * nothing and named no scope) the lineage's own tracked surface, so an unchanged artifact keeps its fingerprint and S1 fires.
+   */
+  private async sharedWriteDigest(
+    cwd: string, surface: FingerprintSurface | undefined, touched: readonly string[], scope: readonly string[],
+    entry: LineageEntry | undefined, jobId: string,
+  ): Promise<string | undefined> {
+    if (surface?.scheme === "whole_tree") return this.sharedCheckoutTree(cwd);
+    // M21: without a durable internal surface, the display paths (clipped, redacted) never stand in for it.
+    if (surface === undefined && touched.length > 0) return this.sharedCheckoutTree(cwd);
+    let paths = surface?.scheme === "paths" ? surface.paths : [];
+    let scopes = [...scope];
+    if (paths.length === 0 && scopes.length === 0 && entry) {
+      paths = entry.touched_paths ?? [];
+      scopes = entry.scope ?? [];
+    }
+    if (paths.length === 0 && scopes.length === 0) return undefined;
+    return await scopedArtifactFingerprint(cwd, paths, scopes, jobId) ?? this.sharedCheckoutTree(cwd);
+  }
+
+  /**
+   * `orch_integrate` gate: candidates of an exhausted lineage are refused (check, stage and apply) with the lineage's structured
+   * REVIEW_EXHAUSTED escalation packet. Returns the lineages the candidates belong to, keyed by repository.
+   */
+  private async assertLineagesIntegrable(candidates: readonly CandidateEntry[]): Promise<Array<{ repoKey: string; lineages: LineageEntry[] }>> {
+    // M25: rich, generation-aware refs: the lineage(s) each candidate's record names and the generation it was linked in.
+    const byRepo = new Map<string, IntegrationCandidateRef[]>();
+    for (const { candidate, commonDir, record } of candidates) {
+      if (commonDir === undefined) continue;
+      const named = [...new Set([...(record.lineage_id !== undefined ? [record.lineage_id] : []), ...(record.lineage_ids ?? [])])];
+      const refs: IntegrationCandidateRef[] = named.length === 0 ? [{ jobId: candidate.job_id }] : named.map((lineageId) => ({
+        jobId: candidate.job_id, lineageId,
+        ...(lineageId === record.lineage_id && record.lineage_generation !== undefined ? { generation: record.lineage_generation } : {}),
+      }));
+      byRepo.set(commonDir, [...(byRepo.get(commonDir) ?? []), ...refs]);
+    }
+    const found: Array<{ repoKey: string; lineages: LineageEntry[] }> = [];
+    for (const [commonDir, refs] of byRepo) {
+      const repoKey = await this.repoKeyOf(commonDir, commonDir);
+      const gate = await this.lineageLedger.checkIntegrationAllowed(repoKey, refs);
+      if (!gate.allowed) {
+        // F5: an active lineage whose latest round declined is pending a repair round, not exhausted: refuse retryably.
+        if (gate.blocked) throw failure("DEPENDENCY_PENDING", gate.blocked.reason, true);
+        const error = reviewExhaustedError(gate.exhausted);
+        throw { ...error, message: `Integration refused: ${error.message}` } satisfies StructuredError;
+      }
+      found.push({ repoKey, lineages: gate.lineages });
+    }
+    return found;
   }
 
   private isRefusal(job: JobRecord | RefusedJob | undefined): job is (JobRecord | RefusedJob) & { error: StructuredError } {
@@ -3398,13 +6547,25 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const role = record.role ? getRoleDefinition(record.role) : undefined;
     const isReview = role?.category === "review" || record.role === "judge" ||
       record.contract_kind === "verdict" || record.contract_kind === "judge";
-    const reviewed = isReview ? this.lookupJob(jobId)?.reviewedUpstream : undefined;
+    const live = isReview ? this.lookupJob(jobId) : undefined;
+    // M33: direct upstreams win over a transitive entry of the same id; both stale the review once their producer reruns.
+    const reviewed = live?.reviewedUpstream || live?.transitiveReviewedUpstream
+      ? { ...live.transitiveReviewedUpstream, ...live.reviewedUpstream } : undefined;
     return this.trackNode(record.plan_id, record.subtask_id, (state) => {
       if (state.latest_job_id !== jobId) return undefined;
-      const { blocked_reason: _stall, refusal: _earlierRefusal, ...rest } = state;
+      // Touched paths, the shared diff and the approval evidence describe one attempt; the lineage outlives attempts.
+      const {
+        blocked_reason: _stall, refusal: _earlierRefusal, touched_paths: _touched, shared_diff_excerpt: _diff,
+        approval_evidence: _evidence, ...rest
+      } = state;
       const hint = record.error?.details?.hint;
+      const touched = record.result?.touched_paths ?? (worktree?.changed_files?.length ? worktree.changed_files : undefined);
       return {
         ...rest, status: record.status,
+        ...(record.lineage_id !== undefined ? { lineage_id: record.lineage_id } : {}),
+        ...(record.result?.approval_evidence !== undefined ? { approval_evidence: record.result.approval_evidence } : {}),
+        ...(touched !== undefined ? { touched_paths: touched } : {}),
+        ...(record.result?.diff_excerpt ? { shared_diff_excerpt: record.result.diff_excerpt } : {}),
         // Durable refusal facts: the reroute admission still works when this job's meta.json is later deleted.
         ...(record.error?.code === "CONTENT_REFUSAL" ? {
           refusal: {
@@ -3476,9 +6637,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   ): Promise<LaunchReadyResult> {
     const plan = await this.getPersistedPlan(planId);
     if (!plan) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
-    const progress = computePlanProgress(plan, this.liveJobsOf(planId), {
-      currentFingerprints: await this.currentFingerprints(plan), maxReviewRounds: this.maxReviewRounds(),
-    });
+    const { progress } = await this.planProgressOf(plan);
     const launched: JobRecord[] = [];
     const skipped: LaunchReadyResult["skipped"] = [];
     const runnable = progress.ready.flatMap((id) => {
@@ -3577,6 +6736,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       else this.cancellingPlans.delete(planId);
       this.releasePlanGeneration(planId);
     }
+    // M16: the plan's review stages that never ran no longer hold their lineage rounds open.
+    await this.finalizePlanPeers(planId).catch((cause: unknown) => {
+      logger.warn("Could not finalize the review rounds of a cancelled plan.", { planId, error: asStructuredError(cause, []) });
+    });
     return { plan_id: planId, cancelled_job_ids: active, paused_auto_advance: true };
   }
 
@@ -3941,7 +7104,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     let planId = requestedPlan;
     let ledger = planId === undefined ? undefined : await this.getPersistedPlan(planId);
     if (planId !== undefined && !ledger && !this.plans.has(planId)) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
-    const staged = stageId === undefined ? undefined : await this.findStagedIntegration(stageId, ledger);
+    let staged = stageId === undefined ? undefined : await this.findStagedIntegration(stageId, ledger);
     if (stageId !== undefined && !staged) {
       throw invalidInputError("The staged integration could not be found; stage the candidates again.");
     }
@@ -3957,6 +7120,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         (new Set(request.job_ids).size !== staged.job_ids.length || staged.job_ids.some((id) => !request.job_ids!.includes(id)))) {
       throw invalidInputError("job_ids must match the jobs of the staged integration.");
     }
+    // M27: post-apply lineage closures a crash left pending are settled before any gate reads the lineages.
+    // R3-F5: only apply/discard hold the exclusive `mutatingStages` lock on `stageId`; check/stage never steal another call's lock.
+    const ownMutatingStage = action === "apply" || action === "discard" ? stageId : undefined;
+    await this.reconcilePendingClosures(warnings, ownMutatingStage);
+    // F7: reconcile may have promoted this very stage to applied (a crash after its apply landed): its current state decides.
+    if (stageId !== undefined) staged = await this.findStagedIntegration(stageId, ledger) ?? staged;
     if (action === "apply" && staged?.status === "applied") {
       await this.saveStaged(stageId!, staged);
       await this.recordIntegrationOutcome(stageId!, staged, ledger);
@@ -3990,34 +7159,163 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       ...(staged ? { integration_id: stageId } : {}),
     };
     const storage = { worktreesDir: this.options.worktreesDir ?? getWorktreesDir(), locksDir: this.options.locksDir };
-
-    if (action === "discard") {
-      const targets: IntegrationCandidate[] = candidates.map((entry) => entry.candidate);
-      if (staged && staged.status === "staged") targets.push({ job_id: stageId!, worktree: staged.worktree });
-      const commonDir = candidates[0]?.commonDir ?? staged?.commonDir;
-      if (!commonDir) throw failure("WORKTREE_ERROR", "The candidates' Git repository is unknown.");
-      const release = this.reserveCleanup(targets.map(({ worktree }) => worktree.path));
-      try {
-        response.discard = await discardCandidates({ ...storage, gitCommonDir: commonDir, candidates: targets });
-        const removed = new Set(response.discard.results.filter(({ removed }) => removed).map(({ job_id }) => job_id));
-        for (const target of targets) {
-          if (removed.has(target.job_id)) this.markWorktreeRemoved(target.worktree.path);
+    if (action === "discard") return this.discardIntegration({ candidates, staged, stageId, storage, response, orderedIds, ledger });
+    // Check, stage and apply refuse an exhausted lineage, then (M26) claim every candidate lineage before the target, the
+    // prerequisites or Git are touched: no review of these lineages is admitted until the claim is released.
+    let gated = await this.assertLineagesIntegrable(candidates);
+    const owner = mintLineageOwner();
+    // M26: every repository whose claim was STARTED, recorded before the ledger is called: an error after the claim was renamed
+    // into place (a failed directory fsync) still releases it in `finally`. Releasing a claim never taken is a no-op.
+    const claimed = new Set<string>();
+    // M26: every candidate job, per repository, is held by the claim too (even one without any lineage yet), so no review or link
+    // can bind a candidate to a lineage (new or known) behind the integration's last lineage read.
+    const candidateJobIds = await this.integrationCandidateJobIds(candidates);
+    try {
+      let candidateLineages: Array<{ repoKey: string; lineages: LineageEntry[] }> | undefined;
+      for (let attempt = 1; candidateLineages === undefined; attempt++) {
+        const claim = await this.claimIntegrationLineages(gated, candidateJobIds, owner, claimed, action);
+        // Re-read under the claim: a review that settled between the gate and the claim may have exhausted a lineage, and a lineage
+        // newly bound to a candidate (or one reopened at another generation) is not covered by the claim just taken.
+        let current = claim.ok ? await this.assertLineagesIntegrable(candidates) : undefined;
+        if (current !== undefined && claimCovers(gated, current)) {
+          candidateLineages = current;
+          break;
         }
-        const cleaned = orderedIds.filter((id) => removed.has(id));
-        if (staged && removed.has(stageId!)) {
-          const discarded: StagedIntegration = { ...staged, status: "discarded", cleaned_job_ids: cleaned };
-          await this.saveStaged(stageId!, discarded);
-          await this.recordIntegrationOutcome(stageId!, discarded, ledger);
-        } else {
-          await this.recordIntegrationJobs(cleaned, new Set(cleaned), false);
+        // Partial claims (other repositories) go back before the candidates' lineages are discovered again.
+        await this.releaseIntegrationClaims(claimed, owner);
+        if (attempt >= MAX_INTEGRATION_CLAIM_ATTEMPTS) {
+          throw claim.ok
+            ? failure("CONCURRENCY_LIMIT", `The review lineages of the candidates kept changing while the ${action} claimed them; ` +
+              `retry the ${action} once their reviews settled.`, true)
+            : claim.error;
         }
-      } finally {
-        release();
+        // A lineage whose generation changed since the gate is gated again at its current generation (re-discovered from scratch).
+        current ??= await this.assertLineagesIntegrable(candidates);
+        gated = claim.ok ? unionLineages(gated, current) : current;
       }
-      return response;
+      // Every lineage the claim covers is verified idle and integrable before check, stage or apply touches anything.
+      for (const { lineages } of candidateLineages) {
+        for (const entry of lineages) {
+          if (entry.active_reservations.length > 0) {
+            throw failure("CONCURRENCY_LIMIT", `Review lineage ${entry.lineage_id} has a review in flight; wait for its verdict, then ${action}.`, true);
+          }
+        }
+      }
+      return await this.integrateClaimed({
+        request: { ...request, plan_id: planId }, action, ledger, planId, staged, stageId, candidates, orderedIds, response, warnings,
+        storage, extraSecrets, config, candidateLineages, ownerToken: owner.token,
+      });
+    } finally {
+      await this.releaseIntegrationClaims(claimed, owner);
+      retireLineageOwner(owner);
     }
+  }
 
-    const target = await this.integrationTarget({ ...request, plan_id: planId }, ledger, candidates);
+  /**
+   * M26: claims every lineage of `gated` for this integration, one atomic step per repository under the ledger lock, for check,
+   * stage AND apply alike: the claim is taken only while no review of these lineages is in flight and each is still at the
+   * generation the gate saw. Reservations of dead owners go first. Each repository is recorded in `claimed` BEFORE its claim is
+   * attempted, so any failure (even one after the claim was persisted) is released by the caller.
+   */
+  private async claimIntegrationLineages(
+    gated: ReadonlyArray<{ repoKey: string; lineages: LineageEntry[] }>, candidateJobIds: ReadonlyMap<string, readonly string[]>,
+    owner: ReturnType<typeof mintLineageOwner>, claimed: Set<string>, action: IntegrateRequest["action"],
+  ): Promise<{ ok: true } | { ok: false; error: StructuredError }> {
+    const lineagesByRepo = new Map(gated.map(({ repoKey, lineages }) => [repoKey, lineages]));
+    for (const repoKey of new Set([...lineagesByRepo.keys(), ...candidateJobIds.keys()])) {
+      const lineages = lineagesByRepo.get(repoKey) ?? [];
+      const jobIds = candidateJobIds.get(repoKey) ?? [];
+      if (lineages.length === 0 && jobIds.length === 0) continue;
+      await this.reapLineageReservations(repoKey);
+      const generations = Object.fromEntries(lineages.map((entry) => [entry.lineage_id, entry.generation]));
+      claimed.add(repoKey);
+      const claim = await this.lineageLedger.acquireIntegrationClaim(
+        repoKey, lineages.map((entry) => entry.lineage_id), { owner, refuseActiveReviews: true, generations, candidateJobIds: jobIds },
+      );
+      if (claim.ok) continue;
+      if ("refused" in claim && claim.refused === "generation_changed") {
+        // M26: the lineage moved to another review cycle since the gate read it: the caller re-gates and retries (bounded).
+        return {
+          ok: false,
+          error: failure("CONCURRENCY_LIMIT", `${claim.message} Retry the ${action} so it is gated against the current review cycle.`, true),
+        };
+      }
+      if ("refused" in claim) {
+        throw failure("CONCURRENCY_LIMIT", `Review lineage ${claim.lineage_id} has a review in flight; wait for its verdict, then ${action}.`, true);
+      }
+      throw failure("CONCURRENCY_LIMIT", `Review lineage ${claim.lineage_id} is held by another orch_integrate call; retry once it finished.`, true);
+    }
+    return { ok: true };
+  }
+
+  /** M26: the job IDs of the integration's candidates, per repository key (the keys `assertLineagesIntegrable` gates under). */
+  private async integrationCandidateJobIds(candidates: readonly CandidateEntry[]): Promise<Map<string, string[]>> {
+    const byRepo = new Map<string, string[]>();
+    for (const { candidate, commonDir } of candidates) {
+      if (commonDir === undefined) continue;
+      const repoKey = await this.repoKeyOf(commonDir, commonDir);
+      const jobIds = byRepo.get(repoKey) ?? [];
+      if (!jobIds.includes(candidate.job_id)) jobIds.push(candidate.job_id);
+      byRepo.set(repoKey, jobIds);
+    }
+    return byRepo;
+  }
+
+  /** Releases this integration's claim in every repository it was started in; a failure is logged (the claim's owner retires). */
+  private async releaseIntegrationClaims(claimed: Set<string>, owner: ReturnType<typeof mintLineageOwner>): Promise<void> {
+    for (const repoKey of claimed) {
+      await this.lineageLedger.releaseIntegrationClaim(repoKey, owner.token).catch((cause: unknown) => {
+        logger.warn("Could not release an integration claim.", { repoKey, error: asStructuredError(cause, []) });
+      });
+    }
+    claimed.clear();
+  }
+
+  /** Discard never touches a lineage: an exhausted one stays exhausted, an open one stays open. */
+  private async discardIntegration(input: {
+    candidates: CandidateEntry[]; staged: StagedIntegration | undefined; stageId: string | undefined;
+    storage: { worktreesDir: string; locksDir?: string }; response: IntegrateResponse; orderedIds: string[]; ledger: PersistedPlanRecord | undefined;
+  }): Promise<IntegrateResponse> {
+    const { candidates, staged, stageId, storage, response, orderedIds, ledger } = input;
+    const targets: IntegrationCandidate[] = candidates.map((entry) => entry.candidate);
+    if (staged && staged.status === "staged") targets.push({ job_id: stageId!, worktree: staged.worktree });
+    const commonDir = candidates[0]?.commonDir ?? staged?.commonDir;
+    if (!commonDir) throw failure("WORKTREE_ERROR", "The candidates' Git repository is unknown.");
+    const release = this.reserveCleanup(targets.map(({ worktree }) => worktree.path));
+    try {
+      response.discard = await discardCandidates({ ...storage, gitCommonDir: commonDir, candidates: targets });
+      const removed = new Set(response.discard.results.filter(({ removed }) => removed).map(({ job_id }) => job_id));
+      for (const target of targets) {
+        if (removed.has(target.job_id)) this.markWorktreeRemoved(target.worktree.path);
+      }
+      const cleaned = orderedIds.filter((id) => removed.has(id));
+      if (staged && removed.has(stageId!)) {
+        const discarded: StagedIntegration = { ...staged, status: "discarded", cleaned_job_ids: cleaned };
+        await this.saveStaged(stageId!, discarded);
+        await this.recordIntegrationOutcome(stageId!, discarded, ledger);
+      } else {
+        await this.recordIntegrationJobs(cleaned, new Set(cleaned), false);
+      }
+    } finally {
+      release();
+    }
+    return response;
+  }
+
+  /** Check, stage or apply under the integration claim of every candidate lineage (see `integrateNow`). */
+  private async integrateClaimed(input: {
+    request: IntegrateRequest; action: IntegrateRequest["action"]; ledger: PersistedPlanRecord | undefined; planId: string | undefined;
+    staged: StagedIntegration | undefined; stageId: string | undefined; candidates: CandidateEntry[]; orderedIds: string[];
+    response: IntegrateResponse; warnings: string[]; storage: { worktreesDir: string; locksDir?: string }; extraSecrets: string[];
+    config: ConfigSnapshot; candidateLineages: Array<{ repoKey: string; lineages: LineageEntry[] }>;
+    /** F8: token of the integration claim this call holds on the candidate lineages. */
+    ownerToken: string;
+  }): Promise<IntegrateResponse> {
+    const {
+      request, action, ledger, planId, staged, stageId, candidates, orderedIds, response, warnings, storage, extraSecrets, config, candidateLineages,
+      ownerToken,
+    } = input;
+    const target = await this.integrationTarget(request, ledger, candidates);
     const targetOptions = {
       ...storage, gitCommonDir: target.gitCommonDir, targetCwd: target.realCwd, gitTopLevel: target.gitTopLevel,
       extraSecrets, signal: request.signal,
@@ -4065,6 +7363,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (alreadyApplied) {
       response.already_integrated = true;
       warnings.push("Every candidate of this integration was already applied; nothing was applied again.");
+      // M27: a crash between the apply and its lineage closure left the marker; this retry settles it at its generations.
+      await this.settlePendingClosure(stageId!, warnings, { ownerToken });
       return response;
     }
     if (stagedEntry.status !== "staged") throw invalidInputError(`The staged integration was ${stagedEntry.status}; stage it again.`);
@@ -4075,7 +7375,18 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       warnings.push("Worktree cleanup was skipped: a readonly job (cwd_from) is still inspecting a candidate worktree.");
     }
     const release = this.reserveCleanup(cleanup ? cleanupPaths : [stagedEntry.worktree.path]);
+    let landed = false;
     try {
+      // M27: the closure this apply owes its lineages is persisted first (inside the cleanup boundary), at the exact generations
+      // being applied, with the Git evidence a later reconcile needs to tell whether the apply landed.
+      const preApplyHead = await gitHeadOf(target.realCwd);
+      const artifactDigest = stagedEntry.worktree.artifact_digest ?? await treeOfCommit(target.realCwd, stagedEntry.candidate_sha);
+      await this.writePendingClosure(stageId!, candidateLineages, false, {
+        target_repo_path: target.realCwd, candidate_sha: stagedEntry.candidate_sha,
+        ...(stagedEntry.worktree.base_commit ? { base_commit: stagedEntry.worktree.base_commit } : {}),
+        ...(artifactDigest !== undefined ? { artifact_digest: artifactDigest } : {}),
+        ...(preApplyHead !== undefined ? { pre_apply_head: preApplyHead } : {}),
+      });
       const apply = await applyIntegration({
         ...targetOptions, stagedWorktree: stagedEntry.worktree, sourceCandidates: list,
         allowApply: config.defaults.allow_integrate_apply, cleanup,
@@ -4087,12 +7398,246 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       for (const target of [...list, { job_id: stageId!, worktree: stagedEntry.worktree }]) {
         if (apply.cleaned_job_ids.includes(target.job_id)) this.markWorktreeRemoved(target.worktree.path);
       }
+      if (apply.applied) {
+        landed = true;
+        // F7: the outcome travels with the applied marker, so reconcile can replay the bookkeeping below after a crash.
+        await this.writePendingClosure(stageId!, candidateLineages, true, {}, {
+          applied_at: new Date().toISOString(), job_ids: [...applied.job_ids], cleaned_job_ids: [...apply.cleaned_job_ids],
+          ...(applied.plan_id !== undefined ? { plan_id: applied.plan_id } : {}), ...(apply.undo_ref !== undefined ? { undo_ref: apply.undo_ref } : {}),
+        });
+      }
       await this.saveStaged(stageId!, applied);
       await this.recordIntegrationOutcome(stageId!, applied, ledger);
+      // F8: closed under this integration's own claim, which the closure then drops (another live owner's claim never is).
+      if (apply.applied) await this.settlePendingClosure(stageId!, warnings, { ownerToken, outcomeRecorded: true });
+      else await this.removePendingClosure(stageId!);
+    } catch (cause) {
+      // The marker goes only when nothing can have landed: never once Git applied (even if a later write failed), never while the
+      // landing is in doubt. Reconcile settles or drops a kept marker once its evidence decides.
+      if (!landed) await this.dropUnlandedClosure(stageId!, ledger, cause).catch((error: unknown) => {
+        logger.warn("Could not decide a pending lineage closure after a failed apply.", { stageId, error: asStructuredError(error, []) });
+      });
+      throw cause;
     } finally {
       release();
     }
     return response;
+  }
+
+  // --- M27: durable post-apply lineage closure ------------------------------------------------------------------------
+
+  private pendingClosureId(stageId: string): string {
+    return `closure-${stageId}`;
+  }
+
+  /** Persists the lineages (and their generations) an apply of `stageId` closes; `applied` once Git landed it. */
+  private async writePendingClosure(
+    stageId: string, found: ReadonlyArray<{ repoKey: string; lineages: LineageEntry[] }>, applied: boolean,
+    evidence: PendingClosureEvidence = {}, settlement?: PendingClosureSettlement,
+  ): Promise<void> {
+    const previous = applied ? await this.readPendingClosure(stageId) : undefined;
+    const lineages = previous?.lineages ?? found.flatMap(({ repoKey, lineages: entries }) => entries
+      .filter((entry) => entry.status !== "exhausted" && entry.status !== "closed")
+      .map((entry) => ({ repo_key: repoKey, lineage_id: entry.lineage_id, generation: entry.generation })));
+    if (lineages.length === 0 && !(applied && settlement !== undefined)) return;
+    const { integration_id: _id, applied: _applied, lineages: _lineages, ...kept } = previous ?? { integration_id: stageId, applied, lineages };
+    const marker: PendingClosureMarker = {
+      ...kept, ...evidence, integration_id: stageId, applied, lineages: lineages.slice(0, MAX_PENDING_CLOSURE_LINEAGES),
+      ...(settlement ? { settlement } : {}),
+    };
+    await this.writeDurablePendingMarker(this.pendingClosureId(stageId), marker, MAX_PENDING_CLOSURE_BYTES);
+  }
+
+  /**
+   * M27/M9: writes one lineage bookkeeping marker atomically AND durably: the file is synced and renamed into place, then its
+   * directory is synced (strict on POSIX), so the marker survives a crash before anything that depends on it (a Git apply) runs.
+   * A failed directory sync throws: the caller must not proceed as if the marker were durable.
+   */
+  private async writeDurablePendingMarker(id: string, value: unknown, maxBytes: number): Promise<void> {
+    const directory = await this.lineagePendingDirectory();
+    await writePrivateJson(directory, id, value, maxBytes);
+    await this.syncPendingDirectory(directory);
+    // M27: the entry of `.lineage-pending` itself lives in `plans/`: that directory is synced (strictly) once per process, on the
+    // first marker this process writes, so a crash can never lose the directory (and the marker in it) that an apply relied on.
+    // Once per process is enough: the runner never removes `.lineage-pending`, so its synced entry stays durable. A failed sync
+    // throws (and is retried by the next marker write).
+    if (!this.pendingParentSynced) {
+      await this.syncPendingDirectory(dirname(directory));
+      this.pendingParentSynced = true;
+    }
+  }
+
+  /** Removes one lineage bookkeeping marker and syncs its directory, so the removal itself is durable. */
+  private async removeDurablePendingMarker(id: string): Promise<void> {
+    const directory = await this.lineagePendingDirectory();
+    await rm(join(directory, `${id}.json`), { force: true });
+    await this.syncPendingDirectory(directory);
+  }
+
+  /** The strict directory sync of `plan-ledger.ts` on the pending-marker directory (its own method, so tests can observe it). */
+  private async syncPendingDirectory(directory: string): Promise<void> {
+    await syncDirectory(directory);
+  }
+
+  private async readPendingClosure(stageId: string): Promise<PendingClosureMarker | undefined> {
+    const id = this.pendingClosureId(stageId);
+    if (!validPrivateId(id)) return undefined;
+    const value = asJsonObject(await readPrivateJson(await this.lineagePendingDirectory(), id, MAX_PENDING_CLOSURE_BYTES).catch(() => undefined));
+    if (!value || value.integration_id !== stageId || typeof value.applied !== "boolean" || !Array.isArray(value.lineages)) return undefined;
+    const lineages = value.lineages.flatMap((item: unknown) => {
+      const entry = asJsonObject(item);
+      return entry && typeof entry.repo_key === "string" && typeof entry.lineage_id === "string" && Number.isInteger(entry.generation)
+        ? [{ repo_key: entry.repo_key, lineage_id: entry.lineage_id, generation: entry.generation as number }] : [];
+    });
+    const evidence: PendingClosureEvidence = {};
+    for (const field of ["target_repo_path", "candidate_sha", "artifact_digest", "base_commit", "pre_apply_head"] as const) {
+      const text = value[field];
+      if (typeof text === "string" && text.length > 0 && text.length <= MAX_PATH_TEXT_CHARS) evidence[field] = text;
+    }
+    const settlement = readClosureSettlement(value.settlement);
+    return { ...evidence, integration_id: stageId, applied: value.applied, lineages, ...(settlement ? { settlement } : {}) };
+  }
+
+  /**
+   * After a failed apply that never reported landing: drops the pending closure only when nothing can have landed (the failure
+   * precedes any Git write, or the target's working tree still holds the base content at every changed path); a landed apply's
+   * marker is promoted to applied; an undecidable one is kept for reconcile.
+   */
+  private async dropUnlandedClosure(stageId: string, ledger: PersistedPlanRecord | undefined, cause: unknown): Promise<void> {
+    const marker = await this.readPendingClosure(stageId);
+    if (!marker || marker.applied) return;
+    if ((await this.findStagedIntegration(stageId, ledger))?.status === "applied") return;
+    const landing = await this.closureLanded(marker);
+    if (landing === "landed") {
+      await this.writeDurablePendingMarker(this.pendingClosureId(stageId), { ...marker, applied: true }, MAX_PENDING_CLOSURE_BYTES);
+      return;
+    }
+    const code = asJsonObject(cause)?.code;
+    if (landing === "not_landed" || (typeof code === "string" && PRE_APPLY_FAILURE_CODES.has(code))) await this.removePendingClosure(stageId);
+  }
+
+  /**
+   * M27: whether a pending closure's apply is in its target's working tree, from the marker's evidence alone: every path the
+   * staged commit changes from its base is compared (typed mode + blob id) against the working tree. All at the candidate's
+   * content: landed; all at the base content: not landed; anything else (a mix, a later edit, missing evidence, an unreadable or
+   * undecodable path, too many paths): unknown.
+   */
+  private async closureLanded(marker: PendingClosureMarker): Promise<ClosureLanding> {
+    const { target_repo_path: root, candidate_sha: candidate, base_commit: base } = marker;
+    if (root === undefined || candidate === undefined || base === undefined) return "unknown";
+    try {
+      const realRoot = await realpath(root);
+      const names = (await gitText(realRoot, ["diff", "--no-renames", "--no-ext-diff", "--name-only", "-z", base, candidate, "--"], 4 * 1024 * 1024))
+        .split("\0").filter((name) => name.length > 0);
+      if (names.length === 0 || names.length > MAX_CLOSURE_EVIDENCE_PATHS || names.some((name) => name.includes(UNDECODABLE_CHARACTER))) return "unknown";
+      const [after, before] = await Promise.all([typedTreeEntries(realRoot, candidate, names), typedTreeEntries(realRoot, base, names)]);
+      if (!after || !before) return "unknown";
+      const budget = { bytes: MAX_CLOSURE_EVIDENCE_BYTES };
+      let atCandidate = true;
+      let atBase = true;
+      for (const name of names) {
+        if (!after.has(name) && !before.has(name)) return "unknown";
+        const working = await workingBlobOid(realRoot, name, budget);
+        if (working === undefined) return "unknown";
+        if (working !== (after.get(name) ?? null)) atCandidate = false;
+        if (working !== (before.get(name) ?? null)) atBase = false;
+      }
+      return atCandidate ? "landed" : atBase ? "not_landed" : "unknown";
+    } catch {
+      return "unknown";
+    }
+  }
+
+  private async removePendingClosure(stageId: string): Promise<void> {
+    const directory = await this.lineagePendingDirectory();
+    await rm(join(directory, `${this.pendingClosureId(stageId)}.json`), { force: true });
+  }
+
+  /**
+   * Closes the lineages an applied integration owes, each only at the generation that was applied (a cycle reopened since is left
+   * alone), then removes the marker. Idempotent; a failed closure keeps the marker for the next reconcile.
+   *
+   * F7: unless the caller already recorded it (`outcomeRecorded`), the apply's bookkeeping is replayed first: a stage descriptor
+   * still `staged` is promoted to `applied` (with the persisted cleanup outcome), and the candidates' job records and plan ledger
+   * are marked integrated (and cleaned), all idempotently. F8: `ownerToken` is the closing integration's own claim, dropped with
+   * the closure; without it only a dead owner's claim is.
+   */
+  private async settlePendingClosure(
+    stageId: string, warnings: string[], options: { ownerToken?: string; outcomeRecorded?: boolean } = {},
+  ): Promise<void> {
+    const marker = await this.readPendingClosure(stageId);
+    if (!marker) return;
+    if (options.outcomeRecorded !== true) await this.replayApplySettlement(stageId, marker);
+    let settled = true;
+    for (const { repo_key: repoKey, lineage_id: lineageId, generation } of marker.lineages) {
+      try {
+        await this.lineageLedger.markLineageClosed(repoKey, lineageId, "applied", {
+          generation, ...(options.ownerToken !== undefined ? { ownerToken: options.ownerToken } : {}),
+        });
+      } catch (cause) {
+        settled = false;
+        warnings.push(`Could not close review lineage ${lineageId} after the apply: ${failureMessage(cause)}`);
+      }
+    }
+    if (settled) await this.removePendingClosure(stageId);
+  }
+
+  /**
+   * F7: replays an applied integration's bookkeeping from its stage descriptor and the marker's persisted settlement: the stage is
+   * promoted to `applied` (persisted), then its jobs and plan record the integration. Throws on a failed write, so the marker is
+   * kept for the next reconcile. A stage that can no longer be read leaves only the lineage closure to do.
+   */
+  private async replayApplySettlement(stageId: string, marker: PendingClosureMarker): Promise<void> {
+    const settlement = marker.settlement;
+    const stage = await this.findStagedIntegration(stageId, undefined);
+    if (!stage || stage.status === "discarded") return;
+    const applied: StagedIntegration = stage.status === "applied" ? stage : {
+      ...stage, status: "applied",
+      cleaned_job_ids: settlement?.cleaned_job_ids.filter((jobId) => jobId === stageId || stage.job_ids.includes(jobId)) ?? stage.cleaned_job_ids ?? [],
+    };
+    if (stage.status !== "applied") await this.saveStaged(stageId, applied);
+    const planId = applied.plan_id ?? settlement?.plan_id;
+    const ledger = planId !== undefined ? await this.getPersistedPlan(planId) : undefined;
+    await this.recordIntegrationOutcome(stageId, planId !== undefined && applied.plan_id === undefined ? { ...applied, plan_id: planId } : applied, ledger);
+  }
+
+  /**
+   * Settles every pending closure marker: an applied one (marked, or whose stage descriptor says applied) is closed at its
+   * generations; one whose stage was discarded or is gone is dropped; one whose apply is still in doubt is left for its retry.
+   */
+  private async reconcilePendingClosures(warnings: string[] = [], ownStageId?: string): Promise<void> {
+    let names: string[];
+    try {
+      names = await readdir(await this.lineagePendingDirectory());
+    } catch {
+      return;
+    }
+    const listed = names.filter((name) => name.startsWith("closure-") && name.endsWith(".json"))
+      .map((name) => name.slice("closure-".length, -".json".length));
+    // R3-F6: an owning apply/discard retry always reconciles its own marker first even if > MAX_PENDING_CLOSURE_MARKERS exist.
+    const hasOwn = ownStageId !== undefined && listed.includes(ownStageId);
+    const stageIds = hasOwn
+      ? [ownStageId!, ...listed.filter((id) => id !== ownStageId).slice(0, MAX_PENDING_CLOSURE_MARKERS - 1)]
+      : listed.slice(0, MAX_PENDING_CLOSURE_MARKERS);
+    for (const stageId of stageIds) {
+      try {
+        const marker = await this.readPendingClosure(stageId);
+        if (!marker) continue;
+        if (this.mutatingStages.has(stageId) && stageId !== ownStageId) continue;
+        const stage = await this.findStagedIntegration(stageId, undefined);
+        if (marker.applied || stage?.status === "applied") await this.settlePendingClosure(stageId, warnings);
+        else if (stage?.status === "discarded") await this.removePendingClosure(stageId);
+        else {
+          // In doubt (a crash mid-apply): the Git evidence decides. Landed settles; proven not landed with its stage gone drops;
+          // anything ambiguous is retained (a stage still staged is retried by its own apply, which rewrites the marker).
+          const landing = await this.closureLanded(marker);
+          if (landing === "landed") await this.settlePendingClosure(stageId, warnings);
+          else if (landing === "not_landed" && !stage) await this.removePendingClosure(stageId);
+        }
+      } catch (cause) {
+        logger.warn("Could not reconcile a pending lineage closure.", { stageId, error: asStructuredError(cause, []) });
+      }
+    }
   }
 
   private rememberStaged(id: string, entry: StagedIntegration): void {
@@ -4101,7 +7646,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (this.stagedIntegrations.size > PLAN_CACHE_SIZE) this.stagedIntegrations.delete(this.stagedIntegrations.keys().next().value!);
   }
 
-  private async privatePlanDirectory(name: ".stages" | ".judge-maps"): Promise<string> {
+  private async lineagePendingDirectory(): Promise<string> {
+    const plans = this.store.getPlansDir();
+    return join(await realpath(dirname(plans)), basename(plans), LINEAGE_PENDING_DIR);
+  }
+
+  private async privatePlanDirectory(name: ".stages" | ".judge-maps" | typeof FINGERPRINT_SURFACES_DIR): Promise<string> {
     const plans = this.store.getPlansDir();
     return join(await realpath(dirname(plans)), basename(plans), name);
   }
@@ -4113,10 +7663,11 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       ...entry,
       worktree: { path, branch, base_commit, result_commit, artifact_digest, artifact_status, ...(snapshot ? { snapshot } : {}) },
     };
-    // If Git already applied the change, retries in this process must see that outcome even if the disk write fails.
-    if (entry.status !== "staged") this.rememberStaged(id, descriptor);
+    // F7 (R2): the cache follows the disk, never leads it. A cached `applied` the disk never got would let reconcile skip the
+    // stage write and drop the pending closure marker; an apply whose write failed keeps its applied marker instead, which the
+    // next integrate call's reconcile replays (promoting the stage on disk first).
     await writePrivateJson(await this.privatePlanDirectory(".stages"), id, { integration_id: id, ...descriptor }, MAX_STAGE_DESCRIPTOR_BYTES);
-    if (entry.status === "staged") this.rememberStaged(id, descriptor);
+    this.rememberStaged(id, descriptor);
   }
 
   private async matchesStagePath(id: string, path: string, commonDir: string): Promise<boolean> {
@@ -4267,7 +7818,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       if (!plan) continue;
       const jobs = this.liveJobsOf(planId);
       const currentFingerprints = await this.currentFingerprints(plan);
-      const exhausted = computePlanProgress(plan, jobs, { currentFingerprints, maxReviewRounds: this.maxReviewRounds() }).review_exhausted ?? [];
+      // M33: the same lineage-reconciled decision progress and admission use, with the lineage's full packet.
+      const { progress, packets, entries } = await this.planProgressOf(plan, jobs);
+      const exhausted = progress.review_exhausted ?? [];
       const reviews = Object.values(plan.nodes).filter((node) =>
         node.output === "verdict" || node.output === "judge" || node.is_judge ||
         (node.mode === "readonly" && getRoleDefinition(node.task_type)?.category === "review"));
@@ -4280,7 +7833,17 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         }
         // Out of review rounds with open blockers: integration is refused outright, never waved through.
         const artifactId = logicalArtifactId(plan.nodes, subtask);
-        if (exhausted.includes(artifactId)) {
+        // M25: an attempt linked in an earlier, finished cycle (closed as applied or superseded, then reopened) belongs to that
+        // generation: the current cycle's exhaustion never gates it (the lineage gate decides it the same way).
+        const lineage = entries.get(artifactId);
+        const finishedCycle = lineage !== undefined && record.lineage_id === lineage.lineage_id &&
+          record.lineage_generation !== undefined && record.lineage_generation < lineage.generation;
+        if (exhausted.includes(artifactId) && !finishedCycle) {
+          const packet = packets.get(artifactId);
+          if (packet) {
+            const error = reviewExhaustedError(packet, artifactId);
+            throw { ...error, message: `Integration refused: ${error.message}` } satisfies StructuredError;
+          }
           throw {
             code: "REVIEW_EXHAUSTED",
             message: `Artifact ${JSON.stringify(artifactId)} is out of review rounds (defaults.max_review_rounds) with open blockers; ` +
@@ -4288,9 +7851,20 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
             retryable: false, failure_scope: "job", safe_to_reroute: false, details: { artifact: artifactId },
           } satisfies StructuredError;
         }
+        // F12: the earned confirmation round admits ONE independent reviewer of the full delta; its approval of exactly this
+        // attempt's artifact settles every peer review stage of the lineage (their older declining verdicts no longer gate it).
+        const latestAttempt = node.state.latest_job_id ?? node.state.job_ids?.at(-1);
+        const finalRound = lineage?.rounds.at(-1);
+        const confirmed = lineage?.status === "approved" && !finishedCycle && latestAttempt === record.job_id &&
+          finalRound?.is_confirmation === true && finalRound.all_approved && finalRound.artifact_digest !== undefined &&
+          finalRound.artifact_digest === record.worktree?.artifact_digest;
+        const lineagePeers = confirmed
+          ? new Set(lineage!.rounds.flatMap((entry) => entry.reviewers.flatMap((reviewer) => reviewer.subtask_id !== undefined ? [reviewer.subtask_id] : [])))
+          : new Set<string>();
         for (const review of reviews) {
           const downstream = hasUpstream(plan.nodes, review.id, subtask);
           if (!downstream && !hasUpstream(plan.nodes, subtask, review.id)) continue;
+          if (downstream && lineagePeers.has(review.id)) continue;
           const verdict = evaluateNodePrerequisite(review, plan.nodes, jobs, { planId, currentFingerprints });
           if (!verdict.satisfied) throw failure("DEPENDENCY_PENDING", verdict.reason ?? `Review ${review.id} has not approved.`, true);
           if (!downstream) continue;
@@ -4705,6 +8279,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     this.integrationAbort.abort();
     // Pruning deletes files; make sure it has stopped before shutdown reports completion.
     this.pruneController?.abort();
+    clearTimeout(this.overloadPumpTimer);
+    this.overloadPumpTimer = undefined;
+    await this.startupReconcile;
     await Promise.all([...this.jobs.values()]
       .filter((state) => !isTerminal(state.record))
       .map((state) => this.cancelJobNow(state.record.job_id)));
@@ -4726,27 +8303,284 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       const finishedAt = Date.parse(record.finished_at ?? record.created_at);
       if (!isTerminal(record) || now - finishedAt < CONTEXT_TTL_MS) activeJobIds.add(id);
     }
+    // Jobs left running by a dead orchestrator are reconciled (failed) BEFORE anything is pruned; live or unproven ones are never
+    // touched, and `pruneOldRuns` keeps every record that still says queued or running.
+    await this.reconcileOrphanedJobs(true);
+    signal?.throwIfAborted();
+    // Every checkout's last use is read BEFORE runs are pruned: the size cap may delete the record of a recent reader or
+    // continuation, and without it the checkout would look unused since its old owner finished. When pruning actually removes
+    // runs and lowers a checkout's live watermark, persist the pre-prune timestamp in the owner's protected run directory so
+    // later cleanup passes keep the same recent-use watermark (M12).
+    const priorUse = await this.worktreeLastUse(run_retention_days, now);
+    signal?.throwIfAborted();
     const runs = await this.store.pruneOldRuns({
       retentionDays: run_retention_days, maxTotalBytes: max_runs_total_mb * 1024 * 1024, activeJobIds, now, signal,
     });
+    if (runs.removed > 0 && priorUse !== undefined) {
+      const afterUse = await this.worktreeLastUse(run_retention_days, now);
+      if (afterUse !== undefined) await this.persistWorktreeLastUse(priorUse, afterUse);
+    }
     signal?.throwIfAborted();
-    await this.prunePlans(run_retention_days, now);
+    await this.collectInactiveWorktrees(run_retention_days, now, priorUse, signal);
+    signal?.throwIfAborted();
+    await this.prunePlans(run_retention_days, now, signal);
+    await this.pruneFingerprintSurfaces(signal);
     await this.pruneSnapshotRefs(run_retention_days, now);
     return runs;
   }
 
-  /** Removes expired or old plan ledger files; plans with known jobs or an unexpired cache entry are kept. */
-  private async prunePlans(retentionDays: number, now: number): Promise<void> {
+  /**
+   * F17: bounds `plans/.fingerprint-surfaces`. A sidecar whose job is neither queued nor running in this process and has no run
+   * directory any more (pruned with its run) is removed; the rest (every sidecar, none skipped) is capped at
+   * `MAX_FINGERPRINT_SURFACES_BYTES`, oldest first, never touching a queued or running job's. A finished job this process still
+   * remembers is protected only by its run directory. A removed sidecar of a job that still exists is read as the whole tree
+   * (fail closed, see M21). Never throws.
+   */
+  private async pruneFingerprintSurfaces(signal?: AbortSignal): Promise<void> {
+    try {
+      const directory = await this.privatePlanDirectory(FINGERPRINT_SURFACES_DIR);
+      let names: string[];
+      try {
+        names = await readdir(directory);
+      } catch {
+        return;
+      }
+      const kept: Array<{ path: string; size: number; mtimeMs: number; live: boolean }> = [];
+      let removed = 0;
+      for (const name of names) {
+        signal?.throwIfAborted();
+        if (!name.endsWith(".json")) continue;
+        const jobId = name.slice(0, -".json".length);
+        const path = join(directory, name);
+        const info = await lstat(path).catch(() => undefined);
+        if (!info?.isFile()) continue;
+        const status = this.jobs.get(jobId)?.record.status;
+        const live = status === "queued" || status === "running";
+        const stored = live || (SAFE_JOB_ID.test(jobId) && await stat(this.store.getJobDir(jobId)).then((entry) => entry.isDirectory(), () => false));
+        if (!stored) {
+          await rm(path, { force: true });
+          removed += 1;
+          continue;
+        }
+        kept.push({ path, size: info.size, mtimeMs: info.mtimeMs, live });
+      }
+      let total = kept.reduce((sum, entry) => sum + entry.size, 0);
+      for (const entry of kept.filter((candidate) => !candidate.live).sort((a, b) => a.mtimeMs - b.mtimeMs)) {
+        if (total <= MAX_FINGERPRINT_SURFACES_BYTES) break;
+        signal?.throwIfAborted();
+        await rm(entry.path, { force: true });
+        total -= entry.size;
+        removed += 1;
+      }
+      if (removed > 0) logger.info("Pruned shared write fingerprint surfaces.", { removed });
+    } catch (cause) {
+      if (signal?.aborted) return;
+      logger.warn("Could not prune shared write fingerprint surfaces.", { error: asStructuredError(cause, []) });
+    }
+  }
+
+  /**
+   * Marks persisted queued/running jobs failed when their orchestrator process and CLI are proven gone (see
+   * `JobStore.reconcileOrphanedJobs`); jobs this runner owns are skipped. Returns the reconciled job IDs. Never throws.
+   */
+  async reconcileOrphanedJobs(force = false): Promise<string[]> {
+    try {
+      const reconciled = await this.store.reconcileOrphanedJobs({
+        skipJobIds: new Set(this.jobs.keys()), force,
+        // The plan node of a reconciled job is reconciled too (idempotent; a newer attempt is never overwritten).
+        onReconciled: (record) => this.planLedger.reconcileInterruptedJob(record),
+      });
+      if (reconciled.length > 0) {
+        logger.info("Marked orphaned jobs failed.", { count: reconciled.length });
+        this.notify();
+      }
+      await this.reconcileLineageBookkeeping();
+      return reconciled;
+    } catch (cause) {
+      logger.warn("Could not reconcile orphaned jobs.", { error: asStructuredError(cause, []) });
+      return [];
+    }
+  }
+
+  /**
+   * M8 and M27 at startup and on every reconcile pass: review lineage reservations whose owner process is proven gone are given
+   * back in every repository the ledger knows, and post-apply closures a crash left pending are settled. Never throws.
+   */
+  private async reconcileLineageBookkeeping(): Promise<void> {
+    let names: string[] = [];
+    try {
+      names = await readdir(this.lineageLedger.getLineageDir());
+    } catch {
+      names = [];
+    }
+    const repoKeys = names.filter((name) => name.endsWith(".json")).map((name) => name.slice(0, -".json".length))
+      .filter((key) => SAFE_JOB_ID.test(key)).slice(0, MAX_RECONCILED_LINEAGE_REPOS);
+    for (const repoKey of repoKeys) await this.reapLineageReservations(repoKey);
+    await this.reconcilePendingClosures().catch((cause: unknown) => {
+      logger.warn("Could not reconcile pending lineage closures.", { error: asStructuredError(cause, []) });
+    });
+    // M9: plan review-round holds whose give-back failed (persisted, never only in memory) are given back now.
+    await this.reconcilePendingPlanReleases().catch((cause: unknown) => {
+      logger.warn("Could not reconcile pending plan review-round releases.", { error: asStructuredError(cause, []) });
+    });
+  }
+
+  /** Whether this runner itself uses, reserved, reads or poisoned the checkout at `path` right now. */
+  private worktreeBusyHere(path: string): boolean {
+    if (this.poisonedWorktrees.has(path) || this.isInsideActiveWorktree(path)) return true;
+    for (const state of this.jobs.values()) {
+      if (isTerminal(state.record)) continue;
+      const used = [state.record.worktree?.path, state.reservedWorktree?.path, state.readerWorktree?.path, state.ownedWorktreePath];
+      if (used.includes(path)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Age-based removal of inactive worktrees that `clean` could remove without force (clean, or integrated), and only when EVERY job
+   * that used the checkout (its owner, a continuation, a reader) finished more than `retentionDays` ago (`lastUsedAt`; an unknown
+   * use keeps it). At most `MAX_WORKTREE_GC_PER_PASS` per pass. The removal runs under a cross-process lease (one collector per
+   * locks directory), re-inspects the candidates' activity against the whole job store under that lease, skips anything this runner
+   * uses, and is itself non-forced and re-checked for cleanliness under the repository lock, so a modified, unintegrated or newly
+   * used checkout is always kept.
+   */
+  /** The worktree inspection options of one pass: read-only (`reconcile: false`). */
+  private worktreeInspection(now: number) {
+    return { runsDir: this.options.runsDir, worktreesDir: this.options.worktreesDir, locksDir: this.options.locksDir, now, reconcile: false };
+  }
+
+  /**
+   * Owner job id -> last use of its checkout, as the job store shows it now; undefined when age-based collection is off or the
+   * checkouts cannot be inspected (then no checkout is collected in this pass).
+   */
+  private async worktreeLastUse(retentionDays: number, now: number): Promise<ReadonlyMap<string, number> | undefined> {
+    if (!(retentionDays > 0)) return undefined;
+    try {
+      return new Map((await inspectWorktrees(this.worktreeInspection(now))).map((entry) => [entry.manifest.jobId, entry.lastUsedAt]));
+    } catch (cause) {
+      logger.warn("Could not inspect worktrees for cleanup.", { error: asStructuredError(cause, []) });
+      return undefined;
+    }
+  }
+
+  /** Persists each checkout's pre-prune `lastUsedAt` only when the post-prune scan confirms a lower value for that checkout (M12). */
+  private async persistWorktreeLastUse(
+    priorUse: ReadonlyMap<string, number>, afterUse: ReadonlyMap<string, number>,
+  ): Promise<void> {
+    for (const [ownerJobId, lastUsedAt] of priorUse) {
+      if (!Number.isFinite(lastUsedAt) || lastUsedAt <= 0) continue;
+      const current = afterUse.get(ownerJobId);
+      if (current === undefined || current >= lastUsedAt) continue;
+      const ownerDir = this.store.getJobDir(ownerJobId);
+      const markerPath = join(ownerDir, WORKTREE_LAST_USED_FILE);
+      try {
+        const existingRaw = await readFile(markerPath, "utf8").catch(() => undefined);
+        const existing = existingRaw ? (JSON.parse(existingRaw) as { last_used_at?: unknown } | null)?.last_used_at : undefined;
+        if (typeof existing === "number" && Number.isFinite(existing) && existing >= lastUsedAt) continue;
+        const ownerMeta = await this.store.readStoredJobMeta(ownerJobId);
+        if (!ownerMeta) continue;
+        const ownerOwn = Date.parse(ownerMeta.finished_at ?? ownerMeta.created_at ?? "");
+        if (Number.isFinite(ownerOwn) && lastUsedAt <= ownerOwn) continue;
+        const tmpPath = `${markerPath}.${randomUUID()}.tmp`;
+        await writeFile(tmpPath, `${JSON.stringify({ last_used_at: lastUsedAt })}\n`, { mode: 0o600 });
+        await rename(tmpPath, markerPath);
+      } catch {
+        // Best-effort watermark: if writing fails, the in-memory `priorUse` map still protects the current pass.
+      }
+    }
+  }
+
+  private async collectInactiveWorktrees(
+    retentionDays: number, now: number, priorUse: ReadonlyMap<string, number> | undefined, signal?: AbortSignal,
+  ): Promise<void> {
+    if (!(retentionDays > 0) || priorUse === undefined) return;
+    const cutoff = now - retentionDays * DAY_MS;
+    const telemetry = this.worktreeInspection(now);
+    // Both the use seen before runs were pruned (a checkout missing from that look is kept) and the current one must be old.
+    const eligible = (entry: Awaited<ReturnType<typeof inspectWorktrees>>[number]) =>
+      entry.disposition === "free" && entry.existsOnDisk && isTerminalStatus(entry.meta?.status) && entry.lastUsedAt <= cutoff &&
+      (priorUse.get(entry.manifest.jobId) ?? Number.POSITIVE_INFINITY) <= cutoff && !this.worktreeBusyHere(entry.manifest.path);
+    let candidates: Awaited<ReturnType<typeof inspectWorktrees>>;
+    try {
+      candidates = (await inspectWorktrees(telemetry)).filter(eligible).slice(0, MAX_WORKTREE_GC_PER_PASS);
+    } catch (cause) {
+      logger.warn("Could not inspect worktrees for cleanup.", { error: asStructuredError(cause, []) });
+      return;
+    }
+    if (candidates.length === 0 || signal?.aborted) return;
+    try {
+      const locksDir = this.options.locksDir ?? getLocksDir();
+      await mkdir(locksDir, { recursive: true, mode: 0o700 });
+      const canonicalLocks = await realpath(locksDir);
+      const leased = await withOwnedLockFile(join(canonicalLocks, WORKTREE_GC_LEASE_FILE), canonicalLocks, DEFAULT_ORPHAN_PROBE, async () => {
+        // Re-checked under the lease: a job of any process that started using one of these checkouts since the first look keeps it.
+        const fresh = await inspectWorktrees({ ...telemetry, onlyJobIds: new Set(candidates.map(({ manifest }) => manifest.jobId)) });
+        for (const entry of fresh) {
+          if (signal?.aborted) break;
+          if (eligible(entry)) await this.removeInactiveWorktree(entry);
+        }
+        return true;
+      });
+      if (leased === undefined) logger.debug("Another process is collecting inactive worktrees; skipped this pass.");
+    } catch (cause) {
+      logger.warn("Could not collect inactive worktrees.", { error: asStructuredError(cause, []) });
+    }
+  }
+
+  private async removeInactiveWorktree(entry: Awaited<ReturnType<typeof inspectWorktrees>>[number]): Promise<void> {
+    const { manifest, integrated } = entry;
+    const path = manifest.path;
+    let release: () => void;
+    try {
+      release = this.reserveCleanup([path]);
+    } catch {
+      return; // In use by an active job or another cleanup right now.
+    }
+    try {
+      const outcome = await removeWorktree({ path, branch: manifest.branch, base_commit: manifest.baseCommit }, {
+        gitCommonDir: manifest.gitCommonDir, worktreesDir: this.options.worktreesDir, locksDir: this.options.locksDir,
+        allowCapturedCommit: integrated,
+        ...(integrated && manifest.resultCommit ? { integratedCommit: manifest.resultCommit } : {}),
+      });
+      if (outcome.removed) this.markWorktreeRemoved(path);
+    } catch (cause) {
+      logger.warn("Could not remove an inactive worktree.", { jobId: manifest.jobId, error: asStructuredError(cause, []) });
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Removes expired or old plan ledger files; plans with known jobs or an unexpired cache entry are kept, and so are plans whose
+   * task (`context_id`) had a job within `PLAN_CONTEXT_TTL_MS`, in this process or anywhere in the job store (a complete scan, no
+   * newest-N cap). When that scan is incomplete, no plan with a `context_id` is pruned as expired in this pass (fail-safe).
+   */
+  private async prunePlans(retentionDays: number, now: number, signal?: AbortSignal): Promise<void> {
     const activePlanIds = new Set<string>();
+    const activeContextIds = new Set<string>();
     for (const state of this.jobs.values()) {
       if (state.record.plan_id !== undefined) activePlanIds.add(state.record.plan_id);
       if (state.savedSubtaskRef?.planId !== undefined) activePlanIds.add(state.savedSubtaskRef.planId);
+      const record = state.record;
+      if (record.context_id === undefined) continue;
+      const lastAt = Date.parse(record.finished_at ?? record.created_at);
+      if (!isTerminal(record) || !Number.isFinite(lastAt) || now - lastAt < PLAN_CONTEXT_TTL_MS) activeContextIds.add(record.context_id);
     }
     for (const [id, plan] of this.plans) {
       if (plan.expires_at === undefined || Date.parse(plan.expires_at) > now) activePlanIds.add(id);
     }
+    let contextScanComplete = false;
     try {
-      const result = await this.planLedger.pruneOldPlans({ retentionDays, maxTotalBytes: MAX_PLAN_LEDGER_BYTES, activePlanIds, now });
+      const scan = await this.store.collectActiveContexts({ now, windowMs: PLAN_CONTEXT_TTL_MS, signal });
+      for (const contextId of scan.contextIds) activeContextIds.add(contextId);
+      contextScanComplete = scan.complete;
+    } catch (cause) {
+      logger.warn("Could not scan stored jobs for plan pruning.", { error: asStructuredError(cause, []) });
+    }
+    try {
+      const result = await this.planLedger.pruneOldPlans({
+        retentionDays, maxTotalBytes: MAX_PLAN_LEDGER_BYTES, activePlanIds, activeContextIds, contextScanComplete, now,
+      });
       if (result.removed > 0) logger.info("Pruned old plans.", result);
     } catch (cause) {
       logger.warn("Could not prune old plans.", { error: asStructuredError(cause, []) });
@@ -5188,8 +9022,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
 
   private async initialize(state: JobState): Promise<void> {
     try {
-      await this.store.initialize(state.record.job_id);
-      await this.store.persistJobMeta(state.record);
+      const borrowed = state.readerWorktree ?? state.reservedWorktree;
+      if (borrowed) {
+        const allowMissingFallback = state.readerWorktree === undefined && state.reservedWorktree !== undefined;
+        await this.admitUnderWorktreeGcLease(state, borrowed.path, allowMissingFallback);
+      } else {
+        await this.store.initialize(state.record.job_id);
+        await this.store.persistJobMeta(state.record);
+      }
       state.ready = true;
       this.pump();
     } catch (error) {
@@ -5198,6 +9038,38 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         status: state.stop ? "cancelled" : "failed",
         error: state.stop ?? asStructuredError(error, []),
       });
+    }
+  }
+
+  /**
+   * Persists the first record of a job that works in an existing checkout (a `cwd_from` reader, a continuation) under the same
+   * cross-process lease the inactive-worktree collector holds (see `collectInactiveWorktrees`), and only while the checkout still
+   * exists. Either the collector's re-inspection under the lease sees this job's record and keeps the checkout, or the collector
+   * ran first and the job is refused here instead of starting in a removed directory. Waits for the lease at most
+   * `WORKTREE_GC_LEASE_WAIT_MS`.
+   */
+  private async admitUnderWorktreeGcLease(state: JobState, worktreePath: string, allowMissingFallback = false): Promise<void> {
+    const locksDir = this.options.locksDir ?? getLocksDir();
+    await mkdir(locksDir, { recursive: true, mode: 0o700 });
+    const canonicalLocks = await realpath(locksDir);
+    const lease = join(canonicalLocks, WORKTREE_GC_LEASE_FILE);
+    const deadline = Date.now() + WORKTREE_GC_LEASE_WAIT_MS;
+    for (;;) {
+      const admitted = await withOwnedLockFile(lease, canonicalLocks, DEFAULT_ORPHAN_PROBE, async () => {
+        const stats = await lstat(worktreePath).catch(() => undefined);
+        if (!stats?.isDirectory() && !allowMissingFallback) {
+          throw failure("WORKTREE_ERROR", "The worktree this job would work in has been removed.");
+        }
+        await this.store.initialize(state.record.job_id);
+        await this.store.persistJobMeta(state.record);
+        return true;
+      });
+      if (admitted) return;
+      if (state.stop) throw state.stop;
+      if (Date.now() >= deadline) {
+        throw failure("WORKTREE_ERROR", "The worktree cleanup lease stayed busy; the job was not started.", true);
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, WORKTREE_GC_LEASE_RETRY_MS));
     }
   }
 
@@ -5244,26 +9116,36 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
    * the plan says; it is then judged as a waiting job.
    * Returns what is saturated, or undefined when the job is admitted.
    */
-  private checkCapacity(candidate: QueuedSlotRequest, hostCap: number, maxQueued: number): QueueSaturation | undefined {
+  private checkCapacity(candidate: AdmissionSlotRequest, hostCap: number, maxQueued: number): QueueSaturation | undefined {
+    // The same held-pool rule as the pump and `explainQueue`: a queued job (or a claim) of a model pool held after a definitive
+    // PROVIDER_OVERLOADED cannot start, so it only counts as waiting, and so does a candidate of a held pool.
+    const now = Date.now();
+    const held = (request: AdmissionSlotRequest) => request.modelId !== undefined &&
+      this.overloadHeld({ harness: request.harnessId, model: request.modelId }, now);
+    const queued = this.queue.map((state): AdmissionSlotRequest => ({ ...this.slotRequest(state, true), modelId: state.record.model }));
     // Claimed slots of other admissions count like queued jobs (this admission's own claim is the candidate itself).
-    const pending = [
-      ...this.queue.map((state) => this.slotRequest(state, true)),
-      ...[...this.admissionClaims].filter((claim) => claim !== candidate),
-    ];
-    const requests = [...pending, candidate];
+    const others = [...queued, ...[...this.admissionClaims].filter((claim) => claim !== candidate) as AdmissionSlotRequest[]];
+    const pending = others.filter((request) => !held(request));
+    const heldWaiting = others.filter(held);
+    const candidateHeld = held(candidate);
+    const requests = candidateHeld ? pending : [...pending, candidate];
     const plan = planAdmissions(requests, this.ledger.view(), hostCap);
-    const candidateIndex = requests.length - 1;
+    const candidateIndex = candidateHeld ? -1 : requests.length - 1;
     const hostFilled = this.ledger.total + planAdmissions(pending, this.ledger.view(), hostCap).start.length >= hostCap;
-    if (plan.start.includes(candidateIndex) && !hostFilled) return undefined;
-    const hostBound = hostFilled || plan.blocked.get(candidateIndex) === "host_cap";
+    if (!candidateHeld && plan.start.includes(candidateIndex) && !hostFilled) return undefined;
+    const hostBound = hostFilled || (!candidateHeld && plan.blocked.get(candidateIndex) === "host_cap");
     const starting = new Set(plan.start);
     let waitingInSession = 0;
     let waitingTotal = 0;
-    requests.slice(0, -1).forEach((request, index) => {
+    pending.forEach((request, index) => {
       if (starting.has(index)) return;
       waitingTotal++;
       if (request.sessionKey === candidate.sessionKey) waitingInSession++;
     });
+    for (const request of heldWaiting) {
+      waitingTotal++;
+      if (request.sessionKey === candidate.sessionKey) waitingInSession++;
+    }
     const counts = { waitingInSession, waitingTotal };
     // A session that has jobs of its own waiting has filled its queue; one with none is held back by the saturated host.
     if (waitingInSession >= maxQueued) return { scope: hostBound && waitingInSession === 0 ? "host" : "session", ...counts };
@@ -5369,13 +9251,19 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
 
   /** For every queued job: its place in its session's line and what it is waiting for. */
   explainQueue(): Map<string, QueueExplanation> {
-    const plan = planAdmissions(this.queue.map((state) => this.slotRequest(state)), this.ledger.view(), this.hostCap);
+    // The same held-pool rule as the pump: a held job waits for its pool, and only the others compete for slots.
+    const now = Date.now();
+    const eligible = this.queue.filter((state) => !this.overloadHeld(state.record, now));
+    const plan = planAdmissions(eligible.map((state) => this.slotRequest(state)), this.ledger.view(), this.hostCap);
+    const eligibleIndex = new Map(eligible.map((state, index) => [state, index]));
     const places = new Map<string, number>();
-    return new Map(this.queue.map((state, index) => {
+    return new Map(this.queue.map((state) => {
       const sessionKey = state.execution!.sessionKey;
       const position = (places.get(sessionKey) ?? 0) + 1;
       places.set(sessionKey, position);
-      return [state.record.job_id, { position, blocked_by: plan.blocked.get(index) ?? "starting" }] as const;
+      const index = eligibleIndex.get(state);
+      const blockedBy = index === undefined ? "provider_overloaded" : plan.blocked.get(index) ?? "starting";
+      return [state.record.job_id, { position, blocked_by: blockedBy }] as const;
     }));
   }
 
@@ -5385,10 +9273,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
    */
   private pump(): void {
     if (!this.accepting || this.queue.length === 0) return;
-    const plan = planAdmissions(this.queue.map((state) => this.slotRequest(state)), this.ledger.view(), this.hostCap);
+    // Jobs of a model pool held after a definitive PROVIDER_OVERLOADED stay queued until the hold expires (a timer re-pumps).
+    const now = Date.now();
+    const eligible = this.overloadHolds.size === 0 ? this.queue : this.queue.filter((state) => !this.overloadHeld(state.record, now));
+    if (eligible.length === 0) return;
+    const plan = planAdmissions(eligible.map((state) => this.slotRequest(state)), this.ledger.view(), this.hostCap);
     if (plan.start.length === 0) return;
-    const chosen = plan.start.map((index) => this.queue[index]);
-    for (const index of [...plan.start].sort((left, right) => right - left)) this.queue.splice(index, 1);
+    const chosen = plan.start.map((index) => eligible[index]);
+    for (const next of chosen) this.queue.splice(this.queue.indexOf(next), 1);
     for (const next of chosen) {
       const execution = next.execution!;
       this.ledger.acquire(execution.sessionKey, next.record.harness);
@@ -5551,7 +9443,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     state.termination = terminateProcessTree({
       pid, jobId: state.record.job_id, graceMs: this.options.terminateGraceMs, spawnedAt: state.spawnedAt, rootExited,
     }).then((result) => {
-      if (result.terminated) return;
+      if (result.terminated) {
+        state.treeTerminated = true;
+        return;
+      }
       const reason = result.reason ?? "The process tree could not be confirmed ended.";
       // A restricted PowerShell/WMI must not lock every later shared write out after a job that finished cleanly; a
       // timeout, cancellation or failed run keeps the strict rule, because then children may well be running.
@@ -5578,6 +9473,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           ? { ...worktree, artifact_status: "failed" } : worktree,
       };
       try {
+        await this.settleLineageReservations(state, failed);
         await this.store.persistJobMeta(failed);
       } catch (writeError) {
         logger.error("Could not persist the failed job metadata.", { jobId: failed.job_id, error: asStructuredError(writeError, []) });
@@ -5609,22 +9505,40 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     let invocation: BuiltInvocation | undefined;
     // Created before invoke() so its checkpoint is readable even when the run throws, times out or fails to parse.
     let streamParser: AdapterStreamParser | undefined;
+    // Edits a write job makes through a shell (sed -i, cat >, a script) emit no edit event: they are read from the checkout itself.
+    // Throttled shell-triggered checks and the timer's checks are coalesced, so they never overlap; the pre-spawn baseline runs on
+    // its own (see `invoke`) and is never joined by them. Outside Git the manifest is rooted at the cwd validated at admission.
+    state.stuckDetection = defaults.stuck_detection;
+    if (state.record.mode === "write") {
+      // Without the directory's identity from admission, a same-named replacement could not be told apart: no manifest then.
+      if (state.pinnedCwdIdentity !== undefined) state.pinnedRealCwd = cwd.realCwd;
+      state.writeProbe = () => {
+        state.writeProbeInFlight ??= this.probeWriteProgress(state, () => worktree, () => effectiveCwd, cwd.gitTopLevel, state.probeEpoch ?? 0)
+          .finally(() => { state.writeProbeInFlight = undefined; });
+        return state.writeProbeInFlight;
+      };
+      state.baselineProbe = () => this.probeWriteProgress(state, () => worktree, () => effectiveCwd, cwd.gitTopLevel, state.probeEpoch ?? 0);
+    }
     // The clock starts here, before any worktree or CLI setup, exactly like the plain timeout it replaces.
     const deadline = new DeadlineTimer({
       policy: {
         outputMode: "buffered", softSec, hardSec, idleSec: defaults.idle_timeout_sec, autoExtend: defaults.auto_extend_timeout, strict,
         chunkSec: defaults.timeout_extension_sec, windowSec: defaults.activity_window_sec,
-        // A write job's soft limit only moves for real edit/artifact progress and at most `max_extensions` times.
+        // A write job's soft limit only moves for real edit/artifact progress and at most `max_extensions` times. One verified edit
+        // keeps it productive for a whole extension step, so an edit followed by a several-minute test run is not judged stale.
         ...(state.record.mode === "write" ? {
           extensionGate: {
             startedAt: started, maxExtensions: defaults.max_extensions ?? DEFAULT_MAX_EXTENSIONS, lastProductiveAt: () => state.lastProductiveAt,
+            productiveWindowSec: Math.max(defaults.activity_window_sec, defaults.timeout_extension_sec),
           },
         } : {}),
+        // An unresolved high-confidence stall or a long polling wait never earns more time (it is never killed for it either).
+        // `stuck_detection = "off"` turns every such diagnostic off, the veto included.
+        ...(defaults.stuck_detection !== "off" ? { extensionVeto: (now: number) => this.extensionVetoed(state, now, warnings) } : {}),
       },
       startedAt: started,
       toolTrail: () => streamParser?.checkpoint?.().tool_trail,
-      // A buffered write job emits no tool events, so its progress is read from the checkout it edits.
-      ...(state.record.mode === "write" ? { probeProgress: () => this.probeWriteProgress(state, () => worktree, () => effectiveCwd, cwd.gitTopLevel) } : {}),
+      ...(state.writeProbe ? { probeProgress: state.writeProbe } : {}),
       onExtend: (progress) => this.recordExtension(state, warnings, progress),
       onKill: (kind, progress) => {
         if (state.stop) return;
@@ -5704,44 +9618,73 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       if (contractKind) systemContext = [systemContext, buildContractSystemContext(contractKind)].filter(Boolean).join("\n\n");
       const requirements = taskRequirements(execution.plan?.scope, execution.plan?.acceptance);
       if (requirements) systemContext = [systemContext, requirements].filter(Boolean).join("\n\n");
-      let prompt = request.prompt;
       const item = execution.plan?.item;
-      if (!state.stop && item && state.record.plan_id !== undefined) {
-        const packet = item.is_judge && (item.judge_candidates?.length ?? 0) > 0
-          ? await this.buildJudgePacket(state, execution, item, extraSecrets, warnings, requirements)
-          : await this.buildUpstreamArtifacts(state, item, extraSecrets);
-        if (packet) prompt = `${packet}\n\n${request.prompt}`;
-      }
+      const planned = item !== undefined && state.record.plan_id !== undefined;
+      // A blind judge's bundle is built once (its directory is created exclusively); a rebuild only redacts it again.
+      const judgePacket = !state.stop && planned && item.is_judge && (item.judge_candidates?.length ?? 0) > 0
+        ? await this.buildJudgePacket(state, execution, item, extraSecrets, warnings, requirements)
+        : undefined;
+      if (!state.stop && (worktree || reader)) await this.refreshReviewTrees(state, effectiveCwd);
+      // F3: the prompt as built under `secrets`; rebuilt (never patched) when the adapter discovers secrets of its own, so a value
+      // straddling an artifact or diff cap is redacted whole instead of leaving a prefix.
+      const buildPrompt = async (secrets: string[]): Promise<string> => {
+        let built = request.prompt;
+        if (!state.stop && planned) {
+          const packet = judgePacket !== undefined ? redactSecrets(judgePacket, secrets) : await this.buildUpstreamArtifacts(state, item, secrets);
+          if (packet) built = `${packet}\n\n${request.prompt}`;
+        }
+        return state.stop ? built : this.withDeltaReviewPackets(state, built, effectiveCwd, secrets);
+      };
+      let prompt = await buildPrompt(extraSecrets);
       // One snapshot for the adapter and the child: both see the same variables (the adapter's own overrides come after).
       const baseChildEnv = buildChildEnv({
         baseEnv: env, nextDepth: getCurrentOrchDepth(env) + 1, jobId: state.record.job_id, maxDepth: defaults.orch_max_depth,
       });
       // A write worktree builds into its own Cargo directory (outside the checkout), never one shared with other worktrees.
       if (worktree && state.record.mode === "write") baseChildEnv.CARGO_TARGET_DIR = getWorktreeCargoTargetDir(worktree.path);
-      if (!state.stop) {
-        invocation = await raceAbort(adapter.buildInvocation({
-          harnessId: state.record.harness,
-          harness: execution.harness,
-          modelId: state.record.model,
-          model: execution.model,
-          effort: state.record.effort,
-          mode: state.record.mode,
-          prompt,
-          systemContext,
-          cwd: effectiveCwd,
-          sourceCwd: state.record.cwd,
-          jobDir: state.record.log_path,
-          inheritMcp: execution.mcp.inheritMcp,
-          ...(execution.mcp.mcpAllowlist ? { mcpAllowlist: execution.mcp.mcpAllowlist } : {}),
-          allowUnsandboxedWrite: defaults.allow_unsandboxed_write,
-          isGitRepo: cwd.isGitRepo,
-          nativeSubagents: execution.nativeSubagents,
-          signal: state.abort.signal,
-          env: baseChildEnv,
-          ...(contractKind ? { outputSchema: contractJsonSchema(contractKind) } : {}),
-        }), state.abort.signal, removeAdapterTempFiles);
-        warnings.push(...invocation.warnings);
+      const buildAdapterInvocation = (text: string): Promise<BuiltInvocation> => raceAbort(adapter.buildInvocation({
+        harnessId: state.record.harness,
+        harness: execution.harness,
+        modelId: state.record.model,
+        model: execution.model,
+        effort: state.record.effort,
+        mode: state.record.mode,
+        prompt: text,
+        systemContext,
+        cwd: effectiveCwd,
+        sourceCwd: state.record.cwd,
+        jobDir: state.record.log_path,
+        inheritMcp: execution.mcp.inheritMcp,
+        ...(execution.mcp.mcpAllowlist ? { mcpAllowlist: execution.mcp.mcpAllowlist } : {}),
+        allowUnsandboxedWrite: defaults.allow_unsandboxed_write,
+        isGitRepo: cwd.isGitRepo,
+        nativeSubagents: execution.nativeSubagents,
+        signal: state.abort.signal,
+        env: baseChildEnv,
+        ...(contractKind ? { outputSchema: contractJsonSchema(contractKind) } : {}),
+      }), state.abort.signal, removeAdapterTempFiles);
+      // F3 (R2): the adapter may know secrets the prompt was not redacted against, and a rebuilt prompt may make it report more:
+      // the prompt is rebuilt until a build introduces no unseen secret, at most MAX_SECRET_REBUILD_PASSES builds; a build that
+      // still introduces one fails closed instead of spawning with a prompt that may carry it.
+      for (let pass = 1; !state.stop; pass += 1) {
+        invocation = await buildAdapterInvocation(prompt);
+        const known = new Set(extraSecrets);
+        const discovered = [...new Set([
+          ...(invocation.secrets ?? []), ...getSecrets(applyEnvOverrides(baseChildEnv, invocation.envOverrides)),
+        ])].filter((secret) => secret !== "" && !known.has(secret));
+        if (discovered.length === 0) break;
+        extraSecrets = [...extraSecrets, ...discovered];
+        registerSecretValues(discovered);
+        const stale = invocation;
+        invocation = undefined;
+        await removeAdapterTempFiles(stale);
+        if (pass >= MAX_SECRET_REBUILD_PASSES) {
+          throw failure("INTERNAL_ERROR", `The adapter kept reporting new secrets after ${MAX_SECRET_REBUILD_PASSES} prompt builds; the CLI ` +
+            "was not started, so no prompt redacted against an incomplete secret list was sent.");
+        }
+        prompt = await buildPrompt(extraSecrets);
       }
+      if (invocation) warnings.push(...invocation.warnings);
       if (!state.stop && invocation) {
         const childEnv = applyEnvOverrides(baseChildEnv, invocation.envOverrides);
         const adapterSecrets = invocation.secrets ?? [];
@@ -5751,7 +9694,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         // Every job secret is registered before the child runs, so streaming parsers redact it before any truncation.
         registerSecretValues(extraSecrets);
         tail = new StderrTail(extraSecrets);
-        streamParser = adapter.createStreamParser({ extraSecrets, cwd: effectiveCwd, mode: state.record.mode });
+        streamParser = adapter.createStreamParser({ extraSecrets, cwd: effectiveCwd, mode: state.record.mode, env: childEnv });
         state.liveParser = streamParser;
         state.liveCtx = { extraSecrets, cwd: effectiveCwd };
         state.liveActivityCache = undefined;
@@ -5829,13 +9772,16 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       }
     }
     state.workingTree = worktree;
+    // P11: a shared write always records what it touched and a bounded, redacted before -> after diff (saved as its diff
+    // artifact), so a delta reviewer reading `part: "diff"` gets the real change.
+    const sharedArtifact = !worktree && state.sharedWrite ? await this.captureSharedWriteArtifact(state, effectiveCwd, extraSecrets, warnings) : undefined;
 
     let result: JobRecord["result"];
     if (parsed) {
       const contractKind = execution.plan?.output;
       const expectedLabels = state.judgeLabelMap && Object.keys(state.judgeLabelMap);
       const contract = contractKind && !error && !state.stop
-        ? extractAndValidateContract(contractKind, parsed.summary, extraSecrets, expectedLabels ? { expectedLabels } : undefined)
+        ? extractAndValidateContract(contractKind, parsed.summary, extraSecrets, this.contractOptions(state, contractKind, parsed, expectedLabels))
         : undefined;
       const summary = redactSecrets(parsed.summary, extraSecrets);
       const formatted = formatMcpSummary(summary, { maxBytes: defaults.max_mcp_output_bytes, logPath: state.record.log_path });
@@ -5858,12 +9804,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         // A missing or invalid contract never fails the job: the caller gets a ready-made repair call instead.
         result.contract = contract.status;
         if (contract.status === "valid" && contract.structured !== undefined) {
+          // F1a: `structured.json` is written once, by `finalize`, after the lineage settlement may have vetoed this verdict.
           result.structured = contract.structured;
-          try {
-            await this.store.saveStructured(state.record.job_id, contract.structured);
-          } catch (cause) {
-            error ??= asStructuredError(cause, extraSecrets);
-          }
+          if (contractKind === "verdict") result.approval_evidence = verdictApprovalEvidence(contract.structured as VerdictContract);
         }
         if (contract.status !== "valid") {
           if (contract.errors?.length) result.contract_errors = contract.errors;
@@ -5883,9 +9826,18 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     // Denied tool calls never change the job's status or cool a provider down; they only qualify a failing verdict or review decision.
     const negativeOutcome = result && parsed?.accessDenials?.length ? negativeStructuredOutcome(result.structured) : undefined;
     if (negativeOutcome) warnings.push(verdictAccessBlockWarning(negativeOutcome));
+    if (result && sharedArtifact) {
+      result.touched_paths = sharedArtifact.touched;
+      if (sharedArtifact.diff) result.diff_excerpt = sharedArtifact.diff;
+      if (sharedArtifact.diffUnavailable !== undefined) (result as LineageJobResult).diff_unavailable = sharedArtifact.diffUnavailable;
+      if (sharedArtifact.touchedIncomplete) (result as LineageJobResult).touched_paths_incomplete = true;
+    }
+    // M21: the recorded surface scheme travels on the durable record, so a lost sidecar is whole_tree after a restart too.
+    if (result && state.fingerprintSurface) (result as LineageJobResult).fingerprint_surface = state.fingerprintSurface.scheme;
     const scope = execution.plan?.scope;
     if (state.record.mode === "write" && scope?.length && !state.stop) {
-      const changed = worktree ? worktree.changed_files ?? [] : await this.sharedWriteChanges(state, effectiveCwd);
+      const known = sharedArtifact !== undefined && sharedArtifact.surfaceUnknown !== true ? sharedArtifact.touched : undefined;
+      const changed = worktree ? worktree.changed_files ?? [] : known ?? await this.sharedWriteChanges(state, effectiveCwd);
       const violations = findScopeViolations(changed, scope);
       if (violations.length > 0) {
         if (result) result.scope_violations = violations.slice(0, MAX_CHECKPOINT_FILES).map((path) => redactSecrets(path, extraSecrets));
@@ -5903,8 +9855,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         stderr_tail: stderrTail || (error.stderr_tail ? redactSecrets(error.stderr_tail, extraSecrets) : undefined),
       };
     }
+    // A sibling stopped by another job's PROVIDER_OVERLOADED failed (retryable), it was not cancelled by anyone.
     const status = error?.code === "ARTIFACT_COLLECTION_FAILED" ? "failed" : state.stop?.code === "TIMEOUT" ? "timed_out"
-      : state.stop ? "cancelled" : error ? "failed" : "completed";
+      : state.stop?.details?.[OVERLOAD_SIBLING_ABORT] === true ? "failed" : state.stop ? "cancelled" : error ? "failed" : "completed";
     const progress = await this.saveProgress(state, {
       status, streamParser, worktree, worktreeDiff, effectiveCwd, extraSecrets, warnings,
     });
@@ -6132,6 +10085,249 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     return { worktree: captured, diff };
   }
 
+  /**
+   * P11 capture of a finished shared write: the paths it touched (the workspace delta since `beforeSnapshot`) and a bounded,
+   * redacted before -> after diff of them (tree to tree when both working-state trees exist, else against HEAD), saved as the
+   * job's diff artifact. Undefined when the checkout could not be snapshotted; never throws.
+   */
+  private async captureSharedWriteArtifact(
+    state: JobState, effectiveCwd: string, extraSecrets: string[], warnings: string[],
+  ): Promise<{ touched: string[]; diff: string; diffUnavailable?: string; touchedIncomplete?: boolean; surfaceUnknown?: boolean } | undefined> {
+    const root = state.execution?.cwd.gitTopLevel;
+    if (!root) return undefined;
+    const jobId = state.record.job_id;
+    const scopeDir = (state.execution?.cwd.relativeCwd ?? "").split(sep).join("/");
+    try {
+      // M19: the exact before -> after tree comparison is attempted on its own, whether or not the preliminary metadata snapshot
+      // (size + mtime) exists; that snapshot is only a lossy fallback.
+      const [after, afterTree] = await Promise.all([
+        state.beforeSnapshot ? snapshotWorkspace(effectiveCwd, root, state.execution?.cwd.relativeCwd ?? "", jobId) : Promise.resolve(undefined),
+        state.beforeTree !== undefined ? this.sharedCheckoutTree(effectiveCwd) : Promise.resolve(undefined),
+      ]);
+      const exactTrees = state.beforeTree !== undefined && afterTree !== undefined;
+      // M19/M20: what the job touched is what changed in CONTENT between the working state before and after it (tree to tree, so
+      // a same-size same-mtime edit, an edit of an already untracked file and a deletion all count). A commit made during the job
+      // is NOT a separate source: committing the user's pre-existing dirty edits leaves the working state unchanged, so it never
+      // counts as the job's own change.
+      let exact: string[] | undefined;
+      if (exactTrees) {
+        const treeChanges = await changedPathsBetween(root, state.beforeTree!, afterTree!, jobId);
+        if (treeChanges !== undefined) exact = treeChanges.filter((path) => isInsideScope(path, scopeDir)).sort(compareCodeUnits);
+      }
+      const approximate = exact === undefined && state.beforeSnapshot && after ? workspaceDelta(state.beforeSnapshot, after).changed : undefined;
+      // Neither an exact nor an approximate list: the surface of this write is unknown (whole tree, see below).
+      const surfaceUnknown = exact === undefined && approximate === undefined;
+      const changed = exact ?? approximate ?? [];
+      // M19/M21: a size+mtime delta (or none at all) is never an exact surface: the fingerprint surface is the whole tree, so a
+      // same-size, same-mtime edit can never escape approval invalidation, and the touched paths are reported as incomplete.
+      const touchedIncomplete = exact === undefined;
+      // M20: the diff is the real before -> after working-state change (pre-existing dirty edits never leak in, a new untracked file
+      // shows its content, a deleted one its removal), cut with a marker when oversized, never discarded. M19: whenever both
+      // working-state trees exist it is ALWAYS computed from them (an empty lossy fallback list proves nothing); without them the
+      // exact diff is ALWAYS reported unavailable, never replaced by a HEAD-relative one nor passed off as "no change".
+      let captured: { text: string; truncated: boolean } | undefined;
+      let diffUnavailable: string | undefined;
+      if (exactTrees && (exact === undefined || exact.length > 0)) {
+        const pathspec = scopeDir === "" || scopeDir === "." ? [] : ["--", scopeDir];
+        const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", IGNORE_SUBMODULES, "--no-color", "--unified=2"];
+        captured = await boundedGitDiff(root, [...diffArgs, state.beforeTree!, afterTree!, ...pathspec], GIT_DIFF_BUFFER_BYTES, extraSecrets, jobId);
+        if (captured === undefined) diffUnavailable = "git_diff_failed";
+      } else if (!exactTrees) {
+        diffUnavailable = "working_state_snapshot_unavailable";
+      }
+      // M19: the fingerprint surface is chosen only AFTER the exact diff was attempted: an inexact change list, and ANY unavailable
+      // exact diff (`git_diff_failed` included, even beside an exact list), bind the write's approvals to the whole tree.
+      await this.recordFingerprintSurface(state, touchedIncomplete ? { scheme: "whole_tree", reason: "content_comparison_unavailable" }
+        : diffUnavailable !== undefined ? { scheme: "whole_tree", reason: diffUnavailable }
+          : exact!.length > MAX_SCOPED_FINGERPRINT_PATHS ? { scheme: "whole_tree", reason: "too_many_paths" }
+            : { scheme: "paths", paths: exact! }, warnings);
+      if (surfaceUnknown) {
+        warnings.push("The shared write's touched paths could not be determined (the working state could not be compared); " +
+          "its approvals are bound to the whole tree.");
+      } else if (touchedIncomplete) {
+        warnings.push("The shared write's touched paths are approximate (size and mtime only, the working state could not be " +
+          "compared by content); its approvals are bound to the whole tree.");
+      }
+      if (diffUnavailable !== undefined) {
+        warnings.push(`The shared write diff is unavailable (${diffUnavailable}); review the touched paths directly.`);
+      }
+      // F4: `boundedGitDiff` already redacted the capture (lookahead window, multi-line secrets) before clipping it.
+      const redacted = captured?.text ?? "";
+      const saved = captured?.truncated ? redacted + DIFF_TRUNCATED_MARKER : redacted;
+      if (saved) {
+        try {
+          await this.store.saveDiff(jobId, saved);
+        } catch (cause) {
+          // The excerpt below still travels on the result, so a delta reviewer gets the diff even without the file.
+          warnings.push(`Could not save the shared write diff: ${failureMessage(cause)}`);
+        }
+      }
+      const excerpt = redacted ? boundedDiffExcerpt(redacted, MAX_DIFF_EXCERPT_BYTES, captured?.truncated === true) : "";
+      return {
+        touched: normalizePathSet(changed).slice(0, MAX_TOUCHED_PATHS).map((path) => redactSecrets(path, extraSecrets)),
+        diff: excerpt, ...(diffUnavailable !== undefined ? { diffUnavailable } : {}), ...(touchedIncomplete ? { touchedIncomplete } : {}),
+        ...(surfaceUnknown ? { surfaceUnknown } : {}),
+      };
+    } catch (cause) {
+      warnings.push(`Could not capture the shared write changes: ${failureMessage(cause)}`);
+      // Nothing about this write's surface is verified: its fingerprint falls back to the whole tree (memory and disk alike), and
+      // (M19) the structured flags still say the exact diff is unavailable and the touched paths incomplete.
+      await this.recordFingerprintSurface(state, { scheme: "whole_tree", reason: "capture_failed" }, warnings).catch(() => undefined);
+      return { touched: [], diff: "", diffUnavailable: "capture_failed", touchedIncomplete: true, surfaceUnknown: true };
+    }
+  }
+
+  /**
+   * M21: records a shared write's internal fingerprint surface in memory EXACTLY as it is persisted: a surface past the sidecar
+   * cap is stored (and kept in memory) as `whole_tree`, and one that could not be persisted at all is `whole_tree` in memory
+   * too, so a fingerprint never changes scheme when the job is evicted or the server restarts.
+   */
+  private async recordFingerprintSurface(state: JobState, surface: FingerprintSurface, warnings: string[]): Promise<void> {
+    const fits = Buffer.byteLength(JSON.stringify(surface)) + 1 <= MAX_FINGERPRINT_SURFACE_BYTES;
+    const durable: FingerprintSurface = fits ? surface : { scheme: "whole_tree", reason: "surface_too_large" };
+    try {
+      await this.saveFingerprintSurface(state.record.job_id, durable);
+      state.fingerprintSurface = durable;
+    } catch (cause) {
+      state.fingerprintSurface = { scheme: "whole_tree", reason: "surface_not_persisted" };
+      warnings.push(`Could not save the shared write fingerprint surface (its approvals are bound to the whole tree): ${failureMessage(cause)}`);
+    }
+  }
+
+  /** Persists a shared write's internal fingerprint surface privately (never on the job record shown to callers). */
+  private async saveFingerprintSurface(jobId: string, surface: FingerprintSurface): Promise<void> {
+    const directory = await this.privatePlanDirectory(FINGERPRINT_SURFACES_DIR);
+    await writePrivateJson(directory, jobId, surface, MAX_FINGERPRINT_SURFACE_BYTES);
+  }
+
+  /** The internal fingerprint surface of a shared write job (live, else persisted); undefined when none was recorded. */
+  private async fingerprintSurfaceOf(jobId: string): Promise<FingerprintSurface | undefined> {
+    const live = this.lookupJob(jobId)?.fingerprintSurface;
+    if (live) return live;
+    if (!SAFE_JOB_ID.test(jobId)) return undefined;
+    const stored = await readPrivateJson(await this.privatePlanDirectory(FINGERPRINT_SURFACES_DIR), jobId, MAX_FINGERPRINT_SURFACE_BYTES)
+      .catch(() => undefined) as FingerprintSurface | undefined;
+    if (stored?.scheme === "whole_tree" && typeof stored.reason === "string") return stored;
+    if (stored?.scheme === "paths" && Array.isArray(stored.paths) && stored.paths.every((path) => typeof path === "string")) return stored;
+    // M21: a shared write whose durable record declares a recorded surface, but whose sidecar is missing or unreadable, is the
+    // whole tree (never its scope, never its display paths), in this process and after any restart alike.
+    const record = this.lookupJob(jobId)?.record ?? await this.storedJob(jobId);
+    if ((record?.result as LineageJobResult | undefined)?.fingerprint_surface !== undefined) {
+      return { scheme: "whole_tree", reason: "surface_not_persisted" };
+    }
+    return undefined;
+  }
+
+  /**
+   * Host-known facts for contract validation: a judge's blind labels, and for a verdict its access denials plus the lineage
+   * round's delta context (round number, repair scope, blockers still open from the previous round).
+   */
+  private contractOptions(
+    state: JobState, kind: ContractKind, parsed: ParsedAdapterResult, expectedLabels: string[] | undefined,
+  ): ContractValidationOptions | undefined {
+    if (kind !== "verdict") return expectedLabels ? { expectedLabels } : undefined;
+    // M18: a verdict over several lineages is validated against all of them: every prior open ID, every repair path, and (F14)
+    // the EARLIEST round, so a lineage still on round 1 keeps its exhaustive rules (a medium `preexisting` blocker stays must_fix).
+    const holds = state.lineageReservations ?? [];
+    const lineage = holds.length > 0 ? {
+      round: Math.min(...holds.map((hold) => hold.round)),
+      repairScope: [...new Set(holds.flatMap((hold) => hold.repairScope))],
+      priorOpenIds: new Set(holds.flatMap((hold) => hold.priorOpenIds)),
+    } : undefined;
+    return {
+      ...(expectedLabels ? { expectedLabels } : {}),
+      hasAccessDenials: (parsed.accessDenials?.length ?? 0) > 0,
+      ...(lineage ?? {}),
+    };
+  }
+
+  /**
+   * W1: on a round >= 2 review, prepends one `<delta_review_packet>` per lineage with prior open blockers (true inter-round diff,
+   * full checklist, attestation rules; its own budget, outside the upstream artifact cap). Attested closure is fail-closed (F2): it
+   * holds for every such lineage even when its packet cannot be built, which then gets the compact attestation notice instead.
+   * Round-one guidance is stripped only from a pure delta review (F10): a lineage still on round 1 keeps its exhaustive audit.
+   */
+  private async withDeltaReviewPackets(state: JobState, prompt: string, cwd: string, extraSecrets: string[]): Promise<string> {
+    const holds = state.lineageReservations ?? [];
+    const open = holds.filter((hold) => hold.round >= 2 && hold.priorOpenIds.length > 0);
+    if (open.length === 0) return prompt;
+    const budget = Math.floor(DEFAULT_DELTA_PACKET_BYTES / open.length);
+    // F10b: while another held lineage is still on its exhaustive round 1, each packet's rules are scoped to its own lineage.
+    const mixedRoundOne = !isDeltaOnlyReview(holds);
+    const extraAmbiguousIds = crossLineageAmbiguousIds(holds);
+    const relativeCwd = (state.execution?.cwd.relativeCwd ?? "").split(sep).join("/");
+    const sections: string[] = [];
+    for (const hold of open) {
+      // F16: a cancelled job stops here instead of running Git for every remaining lineage.
+      if (state.stop || state.abort.signal.aborted) throw state.stop ?? state.abort.signal.reason;
+      hold.deltaPacketInjected = true;
+      sections.push(await this.deltaReviewPacketOf(state, hold, cwd, extraSecrets, budget, mixedRoundOne, {
+        extraAmbiguousIds, scope: deltaDiffPathspecs(hold.surface, relativeCwd),
+      }));
+    }
+    if (state.stop || state.abort.signal.aborted) throw state.stop ?? state.abort.signal.reason;
+    const body = mixedRoundOne ? prompt : stripStaleRoundOneGuidance(prompt);
+    return `${sections.join("\n\n")}\n\n${body}`;
+  }
+
+  /**
+   * F2: one lineage's delta packet; any failure to read or render it yields the fail-closed attestation notice, which keeps the
+   * status of an already computed diff (F8a). Never throws.
+   */
+  private async deltaReviewPacketOf(
+    state: JobState, hold: LineageReservationHold, cwd: string, extraSecrets: string[], maxBytes: number, mixedRoundOne: boolean,
+    scoping: { extraAmbiguousIds: readonly string[]; scope: DeltaDiffScope },
+  ): Promise<string> {
+    let diff: InterRoundDiffResult | undefined;
+    try {
+      const entry = await this.lineageLedger.getLineage(hold.repoKey, hold.lineageId);
+      const prior = entry?.rounds[hold.round - 2];
+      if (!entry || !prior?.open_blockers.length) throw new Error("the previous round's open blockers could not be read");
+      // F1: only the lineage's own surface (within the reviewer's cwd) is diffed, never anything wider: a surface outside the cwd
+      // is an empty scope and one past the pathspec limit fails closed. F16: cancelling the job kills a running Git.
+      const { scope } = scoping;
+      const scopeOptions: Pick<InterRoundDiffOptions, "pathspecs" | "emptyScope"> = scope.kind === "scoped" ? { pathspecs: scope.pathspecs }
+        : scope.kind === "empty" ? { emptyScope: true } : {};
+      diff = scope.kind === "unavailable"
+        ? { status: "unavailable", changed_files: [], diff_text: "", total_diff_bytes: 0, reason: scope.reason }
+        : await computeInterRoundDiff(cwd, previousCompletedReviewTree(entry, hold.round), hold.reviewTree, {
+          maxBytes, extraSecrets, env: isolatedGitEnvironment(state.record.job_id), signal: state.abort.signal, ...scopeOptions,
+        });
+      return renderDeltaReviewPacket({
+        lineageId: hold.lineageId, round: hold.round, baseRounds: entry.base_rounds, ceiling: entry.ceiling, isConfirmation: hold.isConfirmation,
+        openBlockers: prior.open_blockers, closedIds: prior.closed_ids, diff, repairScope: hold.repairScope, maxBytes, extraSecrets,
+        ledgerPath: this.lineageLedger.storePath(hold.repoKey), mixedRoundOne,
+        ...(scoping.extraAmbiguousIds.length > 0 ? { extraAmbiguousIds: scoping.extraAmbiguousIds } : {}),
+      });
+    } catch (cause) {
+      logger.warn("Could not build the delta review packet; injected the fail-closed attestation notice.", {
+        lineageId: hold.lineageId, error: failureMessage(cause),
+      });
+      // GLM F3: an ordinal alias shared with another lineage of this review is never offered (its canonical ID is listed instead).
+      const ambiguous = new Set(scoping.extraAmbiguousIds);
+      const priorOpenIds = hold.priorOpenIds.filter((id) => !ambiguous.has(id) || hold.priorFindingIds.includes(id));
+      return renderAttestationNotice({
+        lineageId: hold.lineageId, round: hold.round, priorOpenIds, maxBytes, extraSecrets, mixedRoundOne,
+        ...(diff !== undefined ? { diff } : {}),
+      });
+    }
+  }
+
+  /**
+   * F6: a review in a worktree records the tree it actually inspects (a fresh readonly worktree may check out a `base_ref`). A
+   * failed snapshot clears the admission-time tree instead of keeping it: the delta packet then reports the diff UNAVAILABLE
+   * (`missing_review_tree`) and the round never records a tree the reviewer did not see.
+   */
+  private async refreshReviewTrees(state: JobState, cwd: string): Promise<void> {
+    const holds = state.lineageReservations ?? [];
+    if (holds.length === 0) return;
+    const tree = await this.sharedCheckoutTree(cwd);
+    for (const hold of holds) {
+      hold.reviewTree = tree;
+      hold.reviewTreeUnavailable = tree === undefined;
+    }
+  }
+
   /** Paths a shared write job changed, from the workspace snapshots taken before and after it ran; best effort. */
   private async sharedWriteChanges(state: JobState, effectiveCwd: string): Promise<string[]> {
     const root = state.execution?.cwd.gitTopLevel;
@@ -6165,6 +10361,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           }
         } catch {
           body = undefined;
+        }
+        // A shared write whose diff file could not be saved still carries its persisted, bounded excerpt.
+        if (edge.part === "diff" && !body?.trim() && record.result?.diff_excerpt?.trim()) body = record.result.diff_excerpt;
+        const unavailable = (record.result as LineageJobResult | undefined)?.diff_unavailable;
+        if (edge.part === "diff" && !body?.trim() && unavailable !== undefined) {
+          body = `[The diff of ${edge.from} is unavailable (${unavailable}); inspect its touched paths directly.]`;
         }
       }
       const text = body?.trim() ? body : `[No ${edge.part} artifact is available from ${edge.from}.]`;
@@ -6250,11 +10452,24 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       stderr = await this.store.openLog(jobId, "stderr", budget);
       if (state.sharedWrite && state.execution?.cwd.gitTopLevel && !state.stop) {
         const root = state.execution.cwd.gitTopLevel;
-        [state.beforeSpawn, state.beforeSnapshot] = await Promise.all([
+        // The tree of the working state is the P11 diff's starting point (a real before -> after diff for delta reviewers).
+        [state.beforeSpawn, state.beforeSnapshot, state.beforeTree, state.beforeHead] = await Promise.all([
           treeFingerprint(cwd, root, jobId), snapshotWorkspace(cwd, root, state.execution.cwd.relativeCwd ?? "", jobId),
+          this.sharedCheckoutTree(cwd), gitHeadOf(root, jobId),
         ]);
       }
       if (state.stop) throw state.stop;
+      // The write-progress baseline is taken before the CLI can change anything, so its first shell edit is a change against it. It
+      // runs only while a probe could still earn an extension, and never joins the coalesced probes: one that does not finish in
+      // time is discarded (its probe generation is retired) instead of landing after the CLI already edited files.
+      if (state.baselineProbe && state.deadline?.canProbeForExtension() === true) {
+        this.seedObservedPaths(state);
+        const epoch = state.probeEpoch ?? 0;
+        const finished = await withinMs(state.baselineProbe().catch(() => undefined), BASELINE_PROBE_WAIT_MS);
+        if (!finished && (state.probeEpoch ?? 0) === epoch) state.probeEpoch = epoch + 1;
+        if (state.stop) throw state.stop;
+      }
+      // The final check of the working directory runs after every await of the setup, immediately before the spawn.
       await this.revalidateBeforeSpawn(state, cwd, worktree);
       if (state.stop) throw state.stop;
       state.spawnedAt = Date.now();
@@ -6262,8 +10477,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       state.commandTimings = new CommandTimingCollector(state.execStartedMs);
       const child = spawnDetached(invocation.command, invocation.args, { cwd, env });
       state.child = child;
+      state.parserIncomplete = false;
       if (!state.stop) state.livePhase = "executing";
       const outputMode = invocation.outputMode ?? "buffered";
+      state.outputMode = outputMode === "streaming" ? "streaming" : "buffered";
       state.deadline?.markSpawned({ pgid: child.pid, outputMode, progressCounterAvailable: typeof parser.progressEvents === "function" });
       const visibility = outputMode === "streaming" && typeof parser.drainActionEvents === "function" ? "streaming" : "unavailable";
       const stallMode = defaults.stuck_detection;
@@ -6296,13 +10513,17 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       const pushLine = (line: Buffer, oversized: boolean) => {
         if (oversized) {
           oversizedLinesDropped++;
+          state.parserIncomplete = true;
         } else if (!parseError) {
           try {
             parser.pushLine(line.toString("utf8").replace(/\r$/, ""));
             state.deadline?.noteProgressCounter(parser.progressEvents?.() ?? 0);
+            // Every streaming parser with live counters feeds the tool lifecycle, whether or not it reports finished actions.
+            if (outputMode === "streaming") this.observeToolLifecycle(state, parser);
             feedDetector();
           } catch (cause) {
             parseError = cause;
+            state.parserIncomplete = true;
           }
         }
       };
@@ -6364,7 +10585,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         this.noteOutput(state, chunk);
         state.deadline?.noteStdout();
         parserLines.push(chunk, pushLine);
-      }, parser.sanitizeLogLine?.bind(parser), () => forcedDrain).then((dropped) => {
+      }, parser.sanitizeLogLine?.bind(parser), () => forcedDrain, parser).then((dropped) => {
         const parseErrorBefore = parseError;
         parserLines.finish(pushLine);
         // A line cut by the forced drain is not a parser failure of a job that already finished.
@@ -6393,6 +10614,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         closed, stdoutDone.catch(handleFailure), stderrDone.catch(handleFailure),
         this.store.persistJobMeta(state.record).catch(handleFailure),
       ]);
+      // Only a complete parse of ALL output (no cut stream, no dropped line, no parser failure) tells how many tools ran.
+      const parsedEverything = !forcedDrain && oversizedLinesDropped === 0 && !parseError &&
+        stdoutResult.status === "fulfilled" && !stdoutResult.value;
+      state.drainedToolCalls = parsedEverything ? liveToolCalls(parser) : undefined;
       if (exit.status === "rejected") throw exit.reason;
       if (spawnError) {
         if (isMissing(spawnError)) throw failure("CLI_NOT_FOUND", `CLI executable ${JSON.stringify(invocation.command)} was not found.`);
@@ -6425,6 +10650,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       }
     } finally {
       this.stopChild(state);
+      this.clearJobTimers(state);
       try {
         await stderr?.close();
       } finally {
@@ -6433,55 +10659,380 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
   }
 
-  /** Records one streamed tool event: its (redacted) command timing, and productive progress for a write job's extension gate. */
   /**
-   * Buffered write jobs only: compares the content state of every changed path of the checkout (listed by name from `git status`,
-   * never through a patch-producing `git diff`) with the previous probe; a verified content change is edit progress. A checkout
-   * that cannot be listed is no evidence either way, so it never counts as progress.
+   * Write jobs: compares the content state of every changed path of the checkout (listed by name from `git status`, never through a
+   * patch-producing `git diff`) with the previous probe; a verified content change is edit progress. Outside Git, the bounded manifest
+   * of owned paths rooted at the cwd pinned at admission (see `ownedManifestStates`) is compared instead. A path only counts when its
+   * previous state was ESTABLISHED: it was in the previous probe (as content, or as absent), or, in Git, the previous listing was
+   * complete, so its absence meant "clean". A path seen for the first time is never credited from its mtime alone: it only becomes
+   * the baseline of the next comparison. A probe of a retired generation (a pre-spawn baseline that overlapped the CLI) commits
+   * nothing. A checkout that cannot be listed is no evidence either way, so it never counts as progress.
    */
   private async probeWriteProgress(
-    state: JobState, worktree: () => WorktreeInfo | undefined, cwd: () => string, gitTopLevel: string | undefined,
+    state: JobState, worktree: () => WorktreeInfo | undefined, cwd: () => string, gitTopLevel: string | undefined, epoch: number,
   ): Promise<void> {
     const current = worktree();
     const root = current ? current.path : gitTopLevel;
-    if (!root) return;
     const scope = state.record.scope;
-    const files = await changedFileStates(cwd(), root, state.record.job_id, scope);
-    if (!files) return;
+    const probedAt = Date.now();
+    let files: ReadonlyMap<string, ChangedPathState> | undefined;
+    if (root) {
+      files = await changedFileStates(cwd(), root, state.record.job_id, scope);
+    } else if (state.pinnedRealCwd !== undefined) {
+      files = await ownedManifestStates(state.pinnedRealCwd, state.observedPaths ?? [], scope, state.pinnedCwdIdentity);
+    }
+    if (!files || (state.probeEpoch ?? 0) !== epoch) return;
     const previous = state.progressFiles;
-    if (previous !== undefined) {
+    const previousAt = state.progressProbedAt;
+    if (previous !== undefined && previousAt !== undefined) {
       // The comparison is path by path and never gated on the aggregate digest: a write that lands between the digest's Git
       // calls and the file reads would otherwise leave an unchanged digest next to a changed path, and be lost from the snapshot.
       // Only a path whose content CHANGED since the previous probe, and that lies inside the subtask's declared scope, can date
-      // progress, and it is dated by its own mtime, never by when the probe noticed it. A path that was already dirty (however
-      // fresh its mtime), an edit outside the scope, a deletion or a revert is no progress.
+      // progress. A path that was already dirty (however fresh its mtime), an edit outside the scope, a deletion or a revert is no
+      // progress.
+      const absenceEstablished = root !== undefined && state.progressComplete === true;
       let newestEditMs: number | undefined;
       for (const [path, file] of files) {
-        if (file.mtimeMs === undefined || !contentChanged(previous.get(path), file)) continue;
+        if (file.mtimeMs === undefined || (!previous.has(path) && !absenceEstablished)) continue;
+        if (!contentChanged(previous.get(path), file)) continue;
         if (scope?.length && findScopeViolations([path], scope).length > 0) continue;
-        if (newestEditMs === undefined || file.mtimeMs > newestEditMs) newestEditMs = file.mtimeMs;
+        // A path is dated by its own mtime, never by when the probe noticed it, so an old edit found late is not fresh progress. An
+        // mtime in the future (`touch -d`, clock skew) is capped at the probe time instead of keeping the job productive forever.
+        const editedMs = Math.min(probedAt, file.mtimeMs);
+        if (newestEditMs === undefined || editedMs > newestEditMs) newestEditMs = editedMs;
       }
       if (newestEditMs !== undefined) {
         const editedAt = performance.now() - Math.max(0, Date.now() - newestEditMs);
         if (state.lastProductiveAt === undefined || editedAt > state.lastProductiveAt) state.lastProductiveAt = editedAt;
       }
     }
-    state.progressFiles = files;
+    // Outside Git the manifest only grows: a path missing from this probe keeps its previous state for the next comparison.
+    state.progressFiles = root || previous === undefined ? files : new Map([...previous, ...files]);
+    state.progressProbedAt = probedAt;
+    state.progressComplete = root !== undefined && isCompleteListing(files);
   }
 
+  /** Whether a job keeps an owned-file manifest: a write job outside Git and outside any worktree, rooted at its pinned cwd. */
+  private tracksOwnedPaths(state: JobState): boolean {
+    return state.record.mode === "write" && state.pinnedRealCwd !== undefined && state.execution?.cwd.gitTopLevel === undefined &&
+      state.workingTree === undefined;
+  }
+
+  /** The declared scope's literal paths (no glob) seed a non-git write job's manifest before the CLI starts. */
+  private seedObservedPaths(state: JobState): void {
+    if (!this.tracksOwnedPaths(state)) return;
+    for (const entry of state.record.scope ?? []) {
+      if (!/[*?[\]{}]/.test(entry)) this.notePathCandidates(state, "Read", entry);
+    }
+  }
+
+  /**
+   * Adds the path candidates of a tool target to the bounded manifest of a non-git write job, as keys relative to the pinned cwd.
+   * Candidates outside it or outside the declared scope are dropped here, so they never take one of the `MAX_OWNED_PATHS` slots.
+   */
+  private notePathCandidates(state: JobState, tool: string, target: string | undefined): void {
+    if (!this.tracksOwnedPaths(state)) return;
+    const root = state.pinnedRealCwd!;
+    const paths = state.observedPaths ??= new Set<string>();
+    for (const candidate of pathCandidatesOf(tool, target)) {
+      if (paths.size >= MAX_OWNED_PATHS) return;
+      const key = ownedPathKey(root, candidate, state.record.scope);
+      if (key !== undefined) paths.add(key);
+    }
+  }
+
+  /**
+   * Follows tool calls through the parser's live counters and bounded tool trail, for ANY streaming adapter, whether or not it reports
+   * finished actions. The n-th tool start of the attempt is the call's correlation id: every start of a parser line is seen (not only
+   * the latest), and each end is paired with its own start, never with another call of the same command. A start opens the call's
+   * timing and, for a polling command, the polling watchdog; an end closes both, and a successful shell command of a write job
+   * schedules a write probe. A parser without live counters, or one that throws, is ignored.
+   */
+  private observeToolLifecycle(state: JobState, parser: AdapterStreamParser): void {
+    let stats: LiveProgressStats | undefined;
+    try {
+      stats = parser.liveProgress?.();
+    } catch {
+      return;
+    }
+    if (!stats) return;
+    const lifecycle = state.toolLifecycle ??= { seen: 0, open: new Map(), events: -1 };
+    const total = stats.tool_calls;
+    let events: number | undefined;
+    try {
+      events = parser.progressEvents?.();
+    } catch {
+      events = undefined;
+    }
+    // Nothing started, and nothing could have ended since the previous look.
+    if (total <= lifecycle.seen && (lifecycle.open.size === 0 || (events !== undefined && events === lifecycle.events))) return;
+    lifecycle.events = events ?? -1;
+    let trail: readonly ProgressToolStep[] | undefined;
+    try {
+      trail = parser.checkpoint?.().tool_trail;
+    } catch {
+      trail = undefined;
+    }
+    const latest = stats.last_tool;
+    const stepOf = (ordinal: number): ProgressToolStep | undefined => {
+      if (trail) {
+        const index = trail.length - 1 - (total - ordinal);
+        return index >= 0 ? trail[index] : undefined;
+      }
+      return ordinal === total ? latest : undefined;
+    };
+    const now = performance.now();
+    const firstNew = Math.max(lifecycle.seen + 1, total - MAX_TRACKED_TOOL_CALLS + 1);
+    lifecycle.seen = Math.max(lifecycle.seen, total);
+    for (let ordinal = firstNew; ordinal <= total; ordinal++) {
+      const step = stepOf(ordinal);
+      if (!step) continue;
+      // A call first seen already finished (the CLI reported only its completion) never had a start of its own: it is timed by the
+      // inter-event fallback, never as a 0 ms call opened and closed at the same instant.
+      if (step.status === "started") this.noteToolStart(state, ordinal, step, now);
+      else this.noteToolCompletion(state, step, now, parser);
+    }
+    for (const ordinal of [...lifecycle.open.keys()]) {
+      const step = stepOf(ordinal);
+      // A call that left the bounded trail can no longer be followed: its end is unknown, so it is forgotten, never guessed.
+      if (step === undefined) this.forgetToolCall(state, ordinal);
+      else if (step.status !== "started") this.noteToolEnd(state, ordinal, step, now, parser);
+    }
+  }
+
+  private noteToolStart(state: JobState, ordinal: number, step: ProgressToolStep, now: number): void {
+    const lifecycle = state.toolLifecycle!;
+    lifecycle.open.set(ordinal, { tool: step.tool, ...(step.target !== undefined ? { target: step.target } : {}) });
+    if (lifecycle.open.size > MAX_TRACKED_TOOL_CALLS) this.forgetToolCall(state, lifecycle.open.keys().next().value!);
+    state.commandTimings?.noteStart(String(ordinal), now);
+    this.notePathCandidates(state, step.tool, step.target);
+    if (state.stuckDetection === "off") return;
+    if (isPollingCommand(step.tool, step.target)) {
+      this.openPollingCall(state, ordinal, now);
+    } else {
+      // Real work started: no polling call is the job's current activity any more.
+      this.resetPolling(state);
+    }
+  }
+
+  private noteToolEnd(state: JobState, ordinal: number, step: ProgressToolStep, now: number, parser: AdapterStreamParser): void {
+    const call = state.toolLifecycle!.open.get(ordinal)!;
+    state.toolLifecycle!.open.delete(ordinal);
+    state.commandTimings?.record(call.tool, call.target, now, String(ordinal));
+    // A completed polling call ends its own share of the polling diagnostic: a finished `sleep 1` never reports a stall later, while
+    // a longer polling call still open beside it keeps the diagnostic running.
+    this.closePollingCall(state, ordinal);
+    this.noteFinishedToolOutcome(state, step, now, parser);
+  }
+
+  /**
+   * A call seen only once it had finished: its duration falls back to the time since the previous recorded end, its targets join a
+   * non-git write job's manifest, a non-polling call is real work that ends the polling diagnostic, and a successful edit or shell
+   * command counts as for an ordinary end.
+   */
+  private noteToolCompletion(state: JobState, step: ProgressToolStep, now: number, parser: AdapterStreamParser): void {
+    state.commandTimings?.record(step.tool, step.target, now);
+    this.notePathCandidates(state, step.tool, step.target);
+    if (state.stuckDetection !== "off" && !isPollingCommand(step.tool, step.target)) this.resetPolling(state);
+    this.noteFinishedToolOutcome(state, step, now, parser);
+  }
+
+  /** Write progress of a finished call: edit-tool evidence for an adapter without finished actions, and a deferred shell probe. */
+  private noteFinishedToolOutcome(state: JobState, step: ProgressToolStep, now: number, parser: AdapterStreamParser): void {
+    if (state.record.mode !== "write" || step.status !== "ok") return;
+    // An adapter that reports no finished actions still proves edits through its own edit tools.
+    if (typeof parser.drainActionEvents !== "function") {
+      const tool = step.tool.toLowerCase();
+      if (MUTATING_TOOLS.test(tool) || FILE_CHANGE_TOOL.test(tool)) {
+        state.lastProductiveAt = now;
+        this.clearResolvedDiagnostics(state);
+      }
+    }
+    // A finished shell command may have edited files that no edit tool reported: check the checkout (throttled, coalesced).
+    if (isShellTool(step.tool)) this.scheduleShellProbe(state);
+  }
+
+  private forgetToolCall(state: JobState, ordinal: number): void {
+    state.toolLifecycle?.open.delete(ordinal);
+    this.closePollingCall(state, ordinal);
+  }
+
+  /** Opens one polling call; the diagnostic follows the EARLIEST still-open polling call, however the calls overlap. */
+  private openPollingCall(state: JobState, ordinal: number, now: number): void {
+    const calls = state.polling?.openCalls ?? new Map<number, number>();
+    calls.set(ordinal, now);
+    this.followPollingCalls(state, calls);
+  }
+
+  /** Closes one polling call: the diagnostic moves to the earliest remaining open call, and only ends once none is left. */
+  private closePollingCall(state: JobState, ordinal: number): void {
+    const calls = state.polling?.openCalls;
+    if (!calls) {
+      if (state.polling?.openCall === ordinal) this.resetPolling(state);
+      return;
+    }
+    if (!calls.delete(ordinal)) return;
+    if (calls.size === 0) this.resetPolling(state);
+    else this.followPollingCalls(state, calls);
+  }
+
+  private followPollingCalls(state: JobState, calls: Map<number, number>): void {
+    let earliest: [number, number] | undefined;
+    for (const entry of calls) if (earliest === undefined || entry[1] < earliest[1]) earliest = entry;
+    if (earliest === undefined) {
+      this.resetPolling(state);
+      return;
+    }
+    state.polling = { openCalls: calls, openCall: earliest[0], openSince: earliest[1], reported: state.polling?.reported ?? false };
+    this.armPollingWatchdog(state);
+  }
+
+  /**
+   * Records one finished action reported by the adapter: productive progress for a write job's extension gate, and the end of an
+   * active stall. Where the tool lifecycle is followed (see `observeToolLifecycle`), it owns the command timings and the shell
+   * probes; otherwise the time since the previous action is the call's upper-bound duration.
+   */
   private noteAction(state: JobState, event: NormalizedActionEvent): void {
     const now = performance.now();
-    state.commandTimings?.record(event.tool, event.target, now);
-    if (state.record.mode === "write" && isProductiveAction(event)) state.lastProductiveAt = now;
+    const lifecycle = state.toolLifecycle !== undefined;
+    if (!lifecycle) state.commandTimings?.record(event.tool, event.target, now);
+    this.notePathCandidates(state, event.tool, event.target);
+    const productive = state.record.mode === "write" && isProductiveAction(event);
+    if (productive) state.lastProductiveAt = now;
+    if (state.activeStall) {
+      // A loop is left once real edits land, or after a few clean actions that raised no new stall signal.
+      if (productive) state.activeStall = undefined;
+      else if (event.outcomeStatus === "ok" && ++state.activeStall.okActionsSince >= STALL_CLEAR_OK_ACTIONS) state.activeStall = undefined;
+    }
+    if (productive) this.clearResolvedDiagnostics(state);
+    if (!lifecycle && state.writeProbe && isSuccessfulShellAction(event)) this.scheduleShellProbe(state);
+  }
+
+  /**
+   * At most one shell-triggered probe per `WRITE_PROBE_MIN_INTERVAL_MS`; a burst of commands collapses into one deferred probe. None
+   * runs while no probe could earn an extension any more (strict, no auto-extension, every allowed extension spent).
+   */
+  private scheduleShellProbe(state: JobState): void {
+    if (!state.writeProbe || state.shellProbeTimer !== undefined || state.stop || state.finishing) return;
+    if (state.deadline?.canProbeForExtension() !== true) return;
+    const now = performance.now();
+    const waitMs = state.lastShellProbeAt === undefined ? 0 : Math.max(0, state.lastShellProbeAt + WRITE_PROBE_MIN_INTERVAL_MS - now);
+    const run = () => {
+      state.shellProbeTimer = undefined;
+      if (state.stop || state.finishing || !state.writeProbe || state.deadline?.canProbeForExtension() !== true) return;
+      state.lastShellProbeAt = performance.now();
+      void state.writeProbe().then(() => this.clearResolvedDiagnostics(state), () => undefined);
+    };
+    if (waitMs === 0) {
+      run();
+      return;
+    }
+    state.shellProbeTimer = setTimeout(run, waitMs);
+    state.shellProbeTimer.unref?.();
+  }
+
+  /** Verified file progress after a stall began, or after the open polling call started, resolves it. */
+  private clearResolvedDiagnostics(state: JobState): void {
+    const productiveAt = state.lastProductiveAt;
+    if (productiveAt === undefined) return;
+    if (state.activeStall && productiveAt > state.activeStall.at) state.activeStall = undefined;
+    const since = state.polling?.openSince;
+    if (since === undefined || productiveAt <= since) return;
+    const calls = state.polling?.openCalls;
+    if (!calls) {
+      this.resetPolling(state);
+      return;
+    }
+    // Progress resolves every polling call that started before it; a call opened after it still runs its own course.
+    for (const [ordinal, startedAt] of [...calls]) if (startedAt < productiveAt) calls.delete(ordinal);
+    if (calls.size === 0) this.resetPolling(state);
+    else this.followPollingCalls(state, calls);
+  }
+
+  private resetPolling(state: JobState): void {
+    clearTimeout(state.pollingTimer);
+    state.pollingTimer = undefined;
+    if (state.polling) state.polling = { reported: state.polling.reported };
+  }
+
+  /** Since when the open polling call has run without an owned file change, once that reached the threshold; else undefined. */
+  private pollingStalledSince(state: JobState, now: number): number | undefined {
+    if (state.stuckDetection === "off") return undefined;
+    const since = state.polling?.openSince;
+    if (since === undefined) return undefined;
+    if (state.lastProductiveAt !== undefined && state.lastProductiveAt > since) return undefined;
+    return now - since >= POLLING_STALL_THRESHOLD_MS ? since : undefined;
+  }
+
+  /** One cancellable watchdog per open polling call: re-armed by a new polling start, cleared by its end, real work or progress. */
+  private armPollingWatchdog(state: JobState): void {
+    clearTimeout(state.pollingTimer);
+    state.pollingTimer = undefined;
+    const call = state.polling?.openCall;
+    const since = state.polling?.openSince;
+    if (call === undefined || since === undefined || state.stuckDetection === "off") return;
+    state.pollingTimer = setTimeout(() => {
+      state.pollingTimer = undefined;
+      if (state.stop || state.finishing || isTerminal(state.record) || state.polling?.openCall !== call) return;
+      const now = performance.now();
+      const stalledSince = this.pollingStalledSince(state, now);
+      if (stalledSince !== undefined) this.reportPollingStall(state, now - stalledSince);
+    }, timerDuration(since + POLLING_STALL_THRESHOLD_MS - performance.now() + 1));
+    state.pollingTimer.unref?.();
+  }
+
+  /** Records the polling diagnostic once per job, as a warn-only stall signal; it never stops the job. */
+  private reportPollingStall(state: JobState, stalledMs: number, warnings?: string[]): void {
+    const polling = state.polling;
+    if (!polling || polling.reported || state.stop || state.finishing || isTerminal(state.record)) return;
+    polling.reported = true;
+    const seconds = Math.round(stalledMs / 1_000);
+    const summary = `A polling shell command (sleep, pgrep, watch or a while loop) ran for ${seconds}s without any owned file change.`;
+    const stall: StallSignal = {
+      pattern: "polling_wait", count: 1, action: "warn", detected_at: new Date().toISOString(), summary, high_confidence: false,
+    };
+    const list = warnings ?? state.record.warnings;
+    const message = `Stall detected (polling_wait): ${summary} Soft-timeout extensions are withheld while it lasts.`;
+    if (!list.includes(message)) list.push(message);
+    this.update(state, { stall_signal: stall, warnings: [...list] });
+    state.metaWrite = (state.metaWrite ?? Promise.resolve())
+      .then(() => this.store.persistJobMeta(state.record))
+      .catch((cause: unknown) => logger.warn("Could not persist job metadata after a stall.", { error: asStructuredError(cause, []) }));
+  }
+
+  /**
+   * Whether a soft-timeout extension is vetoed at monotonic `now`: an unresolved high-confidence stall (not followed by verified
+   * file progress), or an open polling call past `POLLING_STALL_THRESHOLD_MS` without an owned file change. Never kills by itself,
+   * and never vetoes anything with `stuck_detection = "off"`.
+   */
+  private extensionVetoed(state: JobState, now: number, warnings: string[]): boolean {
+    if (state.stuckDetection === "off") return false;
+    this.clearResolvedDiagnostics(state);
+    if (state.activeStall) return true;
+    const stalledSince = this.pollingStalledSince(state, now);
+    if (stalledSince === undefined) return false;
+    this.reportPollingStall(state, now - stalledSince, warnings);
+    return true;
+  }
+
+  /** Cancels every per-job timer (deferred probe, polling watchdog); safe to call repeatedly. */
+  private clearJobTimers(state: JobState): void {
+    clearTimeout(state.shellProbeTimer);
+    state.shellProbeTimer = undefined;
+    clearTimeout(state.pollingTimer);
+    state.pollingTimer = undefined;
   }
 
   /**
    * Reports a detected stall once per pattern and count. In `terminate` mode a high-confidence loop stops the job through
-   * the timeout path, so it keeps its checkpoint and gets a same-model `error.resume`.
+   * the timeout path, so it keeps its checkpoint and gets a same-model `error.resume`. In `warn` mode (the default) a
+   * high-confidence stall withholds soft-timeout extensions until the job verifiably leaves the loop.
    */
   private handleStall(
     state: JobState, signal: StuckSignalResult, mode: DefaultsConfig["stuck_detection"], reported: Set<string>, warnings: string[],
   ): void {
+    // A repeat of the loop re-opens the veto even when this exact signal was reported before (never with stall detection off).
+    if (signal.highConfidence && mode !== "off" && !state.stop && !state.finishing) state.activeStall = { at: performance.now(), okActionsSince: 0 };
     const key = `${signal.pattern}:${signal.count}`;
     if (reported.has(key) || state.stop || isTerminal(state.record) || state.finishing) return;
     reported.add(key);
@@ -6569,7 +11120,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private async describeFailure(state: JobState, job: JobRecord, error: StructuredError): Promise<StructuredError> {
     const scope = error.failure_scope ?? defaultFailureScope(error.code);
     // A result that could not be collected may still be sitting in the checkout: another model must not redo it blindly.
-    const safe = error.safe_to_reroute !== false && error.code !== "ARTIFACT_COLLECTION_FAILED" && await this.isSafeToReroute(state, job, error);
+    const siblingAbort = error.details?.[OVERLOAD_SIBLING_ABORT] === true;
+    const safe = error.safe_to_reroute !== false && error.code !== "ARTIFACT_COLLECTION_FAILED" &&
+      (siblingAbort ? await this.overloadSiblingSafeToReroute(state, job, error) : await this.isSafeToReroute(state, job, error));
     const described: StructuredError = { ...error, raw_error: error.raw_error || error.stderr_tail?.trim() || error.message,
       failure_scope: scope, safe_to_reroute: safe };
     return error.code === "CONTENT_REFUSAL" ? this.applyRefusalPolicy(job, described) : described;
@@ -6581,8 +11134,18 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const terminal: JobRecord = {
       ...state.record, ...patch, finished_at: new Date().toISOString(), version: state.record.version + 1,
     };
+    const recordedOutcomes: Array<Pick<LineageReservationHold, "repoKey" | "lineageId" | "token">> = [];
     try {
       await state.metaWrite;
+      // Review lineages first: a completed verdict counts in its round, any other outcome gives the round back; a completed
+      // write joins the lineage of the artifact it produced, so its reviews (in any plan, or none) count against one budget.
+      await this.settleLineageReservations(state, terminal, recordedOutcomes);
+      // F1a: the contract output reaches disk only in its settled form (an attestation veto already applied), and a failed write
+      // fails the job in the catch below, so no stale `approve` is ever left in `structured.json`.
+      if (terminal.result?.contract === "valid" && terminal.result.structured !== undefined && terminal.lineage_settlement !== "incomplete") {
+        await this.store.saveStructured(terminal.job_id, terminal.result.structured);
+      }
+      await this.linkWriteLineage(state, terminal);
       if (terminal.error && ["failed", "timed_out"].includes(terminal.status)) {
         terminal.error = await this.describeFailure(state, terminal, terminal.error);
         const error = terminal.error;
@@ -6600,6 +11163,13 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     } catch (cause) {
       const error = asStructuredError(cause, []);
       logger.error("Could not finalize job metadata.", { jobId: terminal.job_id, error });
+      // F10: a job that fails here never counts as a review: the outcomes it recorded are taken back, so no ghost verdict (an
+      // approve above all) stays in its round and a retry by the same reviewer is admitted instead of refused as final.
+      for (const { repoKey, lineageId, token } of recordedOutcomes) {
+        await this.lineageLedger.unrecordReviewOutcome(repoKey, lineageId, token).catch((rollback: unknown) => {
+          logger.warn("Could not take back the review outcome of a job whose finalize failed.", { jobId: terminal.job_id, lineageId, error: failureMessage(rollback) });
+        });
+      }
       if (terminal.status === "completed") {
         terminal.status = "failed";
         terminal.error = { ...error, failure_scope: "job", safe_to_reroute: false };

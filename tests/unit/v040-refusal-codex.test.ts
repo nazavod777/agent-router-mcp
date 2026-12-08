@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import ts from "typescript";
 import {
-  CodexAdapter, codexSupportsAgentsEnabled, codexVersionBelow, isCodexConfigNotice, nativeSubagentArgs, parseCodexVersion, parseCodexVersionFull,
+  CODEX_MULTI_AGENT_NOTICE_ID, CodexAdapter, codexConfigNoticeHealth, codexSupportsAgentsEnabled, codexVersionBelow, isCodexConfigNotice,
+  nativeSubagentArgs, parseCodexVersion, parseCodexVersionFull, resetCodexConfigNotices,
 } from "../../src/adapters/codex.js";
 import { classifiedFailure, contentRefusalKind, looksLikeContentRefusal, looksLikeModelUnsupported } from "../../src/adapters/probe-utils.js";
 import type { BuildInvocationInput, FinishParseInput, NativeSubagentsControl } from "../../src/adapters/types.js";
@@ -190,6 +191,9 @@ function parse(lines: unknown[], input: Partial<FinishParseInput> = {}) {
 }
 
 describe("Codex deprecation notices", () => {
+  // The known notice is never a job warning, only a health count; every test here starts as a fresh process would.
+  beforeEach(() => resetCodexConfigNotices());
+
   it("recognizes the exact notice and nothing broader", () => {
     expect(isCodexConfigNotice(DEPRECATION_NOTICE)).toBe(true);
     expect(isCodexConfigNotice(SHORT_DEPRECATION_NOTICE)).toBe(true);
@@ -205,7 +209,7 @@ describe("Codex deprecation notices", () => {
     expect(isCodexConfigNotice("x".repeat(2000) + DEPRECATION_NOTICE)).toBe(false);
   });
 
-  it("reports the notice once as a warning on a healthy run, without a transient-recovery warning", () => {
+  it("keeps the notice out of a healthy run's warnings (even the first job's) and adds no transient-recovery warning", () => {
     const result = parse([
       { type: "thread.started", thread_id: "t1" },
       { type: "error", message: DEPRECATION_NOTICE },
@@ -214,9 +218,8 @@ describe("Codex deprecation notices", () => {
       { type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } },
     ]);
     expect(result.ok).toBe(true);
-    expect(result.warnings).toHaveLength(1);
-    expect(result.warnings?.[0]).toContain("Codex config notice");
-    expect(result.warnings?.join("\n")).not.toContain("recovered after transient");
+    expect(result.warnings).toBeUndefined();
+    expect(codexConfigNoticeHealth()).toMatchObject([{ id: CODEX_MULTI_AGENT_NOTICE_ID, occurrences: 1 }]);
   });
 
   it("still recovers-with-warning for a real transient error next to the notice", () => {
@@ -228,7 +231,7 @@ describe("Codex deprecation notices", () => {
     ]);
     expect(result.ok).toBe(true);
     const joined = result.warnings?.join("\n") ?? "";
-    expect(joined).toContain("Codex config notice");
+    expect(joined).not.toContain("Codex config notice");
     expect(joined).toContain("recovered after transient error(s): stream disconnected");
     expect(joined).not.toMatch(/recovered after transient error\(s\):[^\n]*deprecated/);
   });
@@ -240,7 +243,7 @@ describe("Codex deprecation notices", () => {
     ], { exitCode: 1 });
     expect(result.ok).toBe(false);
     expect(result.error).toMatchObject({ code: "RATE_LIMITED", retryable: true });
-    expect(result.warnings?.join("\n")).toContain("Codex config notice");
+    expect(result.warnings?.join("\n") ?? "").not.toContain("Codex config notice");
     expect(result.error?.raw_error).not.toContain("deprecated");
   });
 
@@ -290,12 +293,11 @@ describe("Codex deprecation notices", () => {
       { type: "turn.completed" },
     ]);
     expect(result.ok).toBe(true);
-    expect(result.warnings).toHaveLength(1);
-    expect(result.warnings?.[0]).toContain("Codex config notice");
-    expect(result.warnings?.join("\n")).not.toContain("transient");
+    expect(result.warnings).toBeUndefined();
+    expect(codexConfigNoticeHealth()).toMatchObject([{ id: CODEX_MULTI_AGENT_NOTICE_ID, occurrences: 1 }]);
   });
 
-  it("deduplicates the exact captured notice: two copies give one warning and no transient errors", () => {
+  it("deduplicates the exact captured notice: two copies give no warning, no transient errors, and one health count", () => {
     const result = parse([
       { type: "item.completed", item: { id: "item_0", type: "error", message: DEPRECATION_NOTICE } },
       { type: "error", message: DEPRECATION_NOTICE },
@@ -303,8 +305,8 @@ describe("Codex deprecation notices", () => {
       { type: "turn.completed" },
     ]);
     expect(result.ok).toBe(true);
-    expect(result.warnings).toHaveLength(1);
-    expect(result.warnings?.join("\n")).not.toContain("transient");
+    expect(result.warnings).toBeUndefined();
+    expect(codexConfigNoticeHealth()).toMatchObject([{ occurrences: 1 }]);
   });
 
   it("keeps a completed error item that mixes the notice with a 429 or an auth error as a real error", () => {
@@ -378,8 +380,9 @@ describe("Codex native subagent off-switch", () => {
     expect(nativeSubagentArgs(OFF, "codex-cli 0.160.0")).toEqual(["-c", "agents.enabled=false"]);
   });
 
-  it("uses agents.enabled=false for modern and unknown versions", () => {
-    expect(nativeSubagentArgs(OFF)).toEqual(["-c", "agents.enabled=false"]);
+  it("uses agents.enabled=false for modern versions and both off-switches for an unknown version", () => {
+    // An unprobed version may be an old CLI that predates agents.enabled, so it gets both keys.
+    expect(nativeSubagentArgs(OFF)).toEqual(["-c", "agents.enabled=false", "-c", "features.multi_agent=false"]);
     expect(nativeSubagentArgs(OFF, "codex-cli 0.172.0")).toEqual(["-c", "agents.enabled=false"]);
     expect(nativeSubagentArgs({ policy: "cli_limit", maxDepth: 0 }, "0.160.0")).toEqual(["-c", "agents.enabled=false"]);
   });
@@ -390,7 +393,7 @@ describe("Codex native subagent off-switch", () => {
 
   it("still switches multi_agent_v2 off when the user's config carries it, and adds nothing for a plain depth", () => {
     expect(nativeSubagentArgs({ ...OFF, discoveredKeys: ["features.multi_agent_v2.enabled"] }))
-      .toEqual(["-c", "agents.enabled=false", "-c", "features.multi_agent_v2.enabled=false"]);
+      .toEqual(["-c", "agents.enabled=false", "-c", "features.multi_agent=false", "-c", "features.multi_agent_v2.enabled=false"]);
     expect(nativeSubagentArgs({ policy: "cli_limit", maxDepth: 1 })).toEqual([]);
     expect(nativeSubagentArgs(undefined)).toEqual([]);
   });
@@ -569,10 +572,10 @@ describe("Codex probed version cache", () => {
     await chmod(binary, 0o755);
     const health = await adapter.probe("broken-id", harnessFor(binary));
     expect(health.note).toContain("--version");
-    // The stale 0.150.2 is gone: an unknown version falls back to the modern flag.
+    // The stale 0.150.2 is gone: an unknown version gets both off-switches, not the old-only one.
     const args = await offArgs("broken-id", binary, "job-after-failure");
-    expect(args).toEqual(expect.arrayContaining(["-c", "agents.enabled=false"]));
-    expect(args).not.toContain("features.multi_agent=false");
+    expect(args).toEqual(expect.arrayContaining(["-c", "agents.enabled=false", "-c", "features.multi_agent=false"]));
+    expect(args.filter((arg) => arg === "agents.enabled=false")).toHaveLength(1);
   });
 
   it("builds the launch and the version-gated flags from one resolved binary even when PATH changes", async () => {

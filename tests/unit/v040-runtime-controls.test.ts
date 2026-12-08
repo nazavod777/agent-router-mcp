@@ -15,7 +15,8 @@ import { createOrchestratorMcpServer } from "../../src/mcp/server.js";
 import type { ToolDependencies } from "../../src/mcp/tools.js";
 import { inferVendorFamily } from "../../src/roles/registry.js";
 import { buildPlanPreview } from "../../src/planner/preview.js";
-import { buildNativeSubagentsControl, nativeSubagentsOverrideWarnings, type HarnessConcurrencyInfo } from "../../src/runtime/concurrency.js";
+import { buildNativeSubagentsControl, nativeSubagentsOverrideWarnings } from "../../src/runtime/concurrency.js";
+import type { HarnessConcurrencyInfo } from "../../src/types.js";
 import { extractAndValidateContract, isBlockingMustFix, openBlockingCount } from "../../src/runtime/contracts.js";
 import {
   evaluateDeadline, extensionsUsed, effectiveMaxExtensions, type DeadlinePolicy, type DeadlineState,
@@ -27,6 +28,9 @@ import { budgetPressureOf, changedFileStates, OrchestratorRunner, treeFingerprin
 import type { NormalizedActionEvent } from "../../src/runtime/stuck-detector.js";
 import { CommandTimingCollector, MAX_COMMAND_TIMING_KEYS, sanitizePhaseTimings } from "../../src/runtime/telemetry.js";
 import type { JobRecord, JobStatus } from "../../src/types.js";
+import { ClaudeAdapter } from "../../src/adapters/claude.js";
+/** The stock Claude adapter's declared envelopes; the fake adapter below only replaces how the CLI is spawned. */
+const STOCK_CLAUDE = new ClaudeAdapter();
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -80,9 +84,20 @@ describe("verdict must_fix severity and blocking", () => {
   it("accepts an approval whose open items are low, advisory or explicitly non-blocking", () => {
     expect(extract("approve", [
       { description: "Nit.", severity: "low" }, { description: "Idea.", severity: "advisory" },
-      { description: "Known.", severity: "high", blocking: false },
+      { description: "Known.", severity: "medium", blocking: false },
     ]).status).toBe("valid");
     expect(extract("approve", [{ description: "Bad.", severity: "low", blocking: true }]).status).toBe("invalid");
+  });
+
+  it("refuses an approval carrying a critical or high item even when it is marked blocking:false", () => {
+    for (const severity of ["critical", "high"] as const) {
+      expect(isBlockingMustFix({ severity, blocking: false })).toBe(true);
+      const result = extract("approve", [{ description: "Known.", severity, blocking: false }]);
+      expect(result.status, severity).toBe("invalid");
+      const message = result.errors?.join(" ") ?? "";
+      expect(message).toContain("blocking must_fix");
+      expect(message).not.toContain("blocking:false");
+    }
   });
 
   it("keeps request_changes valid with typed items and a requirement id", () => {
@@ -138,7 +153,7 @@ describe("progress-gated extensions", () => {
 });
 
 describe("per-subtask native_subagents override", () => {
-  const info = { native_subagents: "enforced_clamp", native_max_depth: 2 } as HarnessConcurrencyInfo;
+  const info = { native_subagents: "enabled", native_max_depth: 2 } as HarnessConcurrencyInfo;
   const limits = { discovered_keys: [] as string[] } as Parameters<typeof buildNativeSubagentsControl>[1];
 
   it("can only tighten: off forces depth 0, cli_limit never re-enables a disabled policy", () => {
@@ -433,6 +448,7 @@ describe("OrchestratorRunner v0.4.0 runtime controls", { timeout: 20_000 }, () =
     return {
       driver: "claude",
       securityGuarantees: { readonly: "tool_allowlist", write: "unsandboxed" },
+      executionEnvelopes: STOCK_CLAUDE.executionEnvelopes,
       mapEffort: (effort) => effort,
       // Declared like the stock Codex adapter: a stock binary keeps it, a wrapper binary downgrades it to unverified.
       ecosystemEnvelopes: {
@@ -1236,7 +1252,7 @@ describe("OrchestratorRunner v0.4.0 runtime controls", { timeout: 20_000 }, () =
     const TIMED_OUT = Symbol("timed out");
     /** Resolves with the call's record, or TIMED_OUT when it is still waiting after a window far shorter than the job. */
     const settlesQuickly = (call: Promise<JobRecord>): Promise<JobRecord | typeof TIMED_OUT> =>
-      Promise.race([call, delay(900).then(() => TIMED_OUT)]);
+      Promise.race([call, delay(900).then((): typeof TIMED_OUT => TIMED_OUT)]);
 
     it("returns the job_id of a concurrent async duplicate at once, while a sync duplicate is still waiting", async () => {
       const request = { cwd: repo, ...BASE, mode: "readonly", prompt: LONG_JOB, client_request_id: "mixed-dup" } as const;
@@ -1458,8 +1474,8 @@ describe("OrchestratorRunner v0.4.0 runtime controls", { timeout: 20_000 }, () =
       progressFiles: undefined as unknown, lastProductiveAt: undefined as number | undefined,
     };
     const probe = () => (runner as unknown as {
-      probeWriteProgress: (state: unknown, worktree: () => undefined, cwd: () => string, top: string) => Promise<void>;
-    }).probeWriteProgress(state, () => undefined, () => repo, repo);
+      probeWriteProgress: (state: unknown, worktree: () => undefined, cwd: () => string, top: string, epoch: number) => Promise<void>;
+    }).probeWriteProgress(state, () => undefined, () => repo, repo, 0);
     const decide = () => {
       const clock = performance.now();
       return evaluateDeadline(
@@ -1677,11 +1693,11 @@ describe("OrchestratorRunner v0.4.0 runtime controls", { timeout: 20_000 }, () =
     // while the recorded signature of the path is the older content. Only the per-path comparison can still date that write.
     const state = {
       record: { job_id: "race-job" }, progressDigest: fingerprint!.digest, lastProductiveAt: undefined as number | undefined,
-      progressFiles: new Map([["raced.txt", { signature: "content-before-the-write", mtimeMs: 0 }]]),
+      progressFiles: new Map([["raced.txt", { signature: "content-before-the-write", mtimeMs: 0 }]]), progressProbedAt: Date.now() - SECOND,
     };
     await (runner as unknown as {
-      probeWriteProgress: (state: unknown, worktree: () => undefined, cwd: () => string, top: string) => Promise<void>;
-    }).probeWriteProgress(state, () => undefined, () => repo, repo);
+      probeWriteProgress: (state: unknown, worktree: () => undefined, cwd: () => string, top: string, epoch: number) => Promise<void>;
+    }).probeWriteProgress(state, () => undefined, () => repo, repo, 0);
     expect(state.lastProductiveAt).toBeDefined();
     expect(performance.now() - state.lastProductiveAt!).toBeLessThan(2 * SECOND);
   });

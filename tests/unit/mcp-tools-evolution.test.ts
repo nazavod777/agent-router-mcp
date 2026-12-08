@@ -12,8 +12,9 @@ import { clearRegisteredSecretValues, registerSecretValues } from "../../src/log
 import { createOrchestratorMcpServer } from "../../src/mcp/server.js";
 import type { ToolDependencies } from "../../src/mcp/tools.js";
 import type { PlanPreviewResult } from "../../src/planner/preview.js";
+import { JobStore } from "../../src/runtime/job-store.js";
 import type { PlanProgressSummary } from "../../src/runtime/plan-ledger.js";
-import type { JobRecord } from "../../src/types.js";
+import type { JobRecord, ReviewExhaustedDetails } from "../../src/types.js";
 
 type Runner = ToolDependencies["runner"];
 type PreviewItem = PlanPreviewResult["items"][number] & { role: string };
@@ -642,6 +643,304 @@ describe("Wave 3B MCP tools", () => {
     runner.integrate.mockRejectedValueOnce(error);
     expect(await call("orch_integrate", { action: "apply", integration_id: "integration-fixture" }))
       .toMatchObject({ isError: true, data: { error } });
+  });
+
+  describe("M32: the smallest REVIEW_EXHAUSTED keeps an exact retrieval reference", () => {
+    const LINEAGE_ID = "lin_0123456789abcdef01234567";
+    const LEDGER_FILE = "git_0123456789abcdef01234567.json";
+    const POINTER = "<plans_dir>/lineage/<ledger_file>";
+    const FULL_PACKET = "/home/user/.local/state/orchestrator-mcp/jobs/job_1/review-exhausted.json";
+    /** The typed stub is reserved by the response budget; no tight reply may exceed it by more than this. */
+    const MAX_TYPED_FLOOR_BYTES = 512;
+
+    function exhausted(ledgerPath: string) {
+      return {
+        code: "REVIEW_EXHAUSTED", retryable: false, failure_scope: "job", safe_to_reroute: false,
+        message: `Review lineage ${LINEAGE_ID} is exhausted; ask the user.`,
+        details: {
+          lineage_id: LINEAGE_ID, reason: "budget_exhausted", rounds_used: 4, base_rounds: 3, ceiling: 4,
+          earned_round: { status: "ineligible", ineligible_because: ["blockers_not_shrinking"] },
+          blockers_per_round: [9, 7, 5, 30], closed_per_round: [0, 2, 2, 0],
+          open_blockers: Array.from({ length: 30 }, (_, index) => ({
+            finding_id: `F-${index}`, severity: "high", file: `src/file-${index}.ts`, grounded: true,
+            description: `Blocker ${index}: ${"the repair does not close the finding ".repeat(40)}`,
+          })),
+          reviewers: [], next_step: "ask_user", ledger_path: ledgerPath,
+        },
+      };
+    }
+
+    const DEEP = `/${Array.from({ length: 12 }, (_, index) => `plans-directory-segment-${index}`).join("/")}/lineage/${LEDGER_FILE}`;
+    const VERY_DEEP = `/${Array.from({ length: 30 }, (_, index) => `plans-directory-segment-${index}`).join("/")}/lineage/${LEDGER_FILE}`;
+    const CALLS: Array<[tool: "orch_run" | "orch_integrate", args: Record<string, unknown>]> = [
+      ["orch_run", { plan_id: PLAN_ID, subtask_id: "reviewer", prompt: "go" }],
+      ["orch_integrate", { action: "check", job_id: "job_1" }],
+    ];
+
+    for (const [tool, args] of CALLS) {
+      for (const [label, ledgerPath] of [["a 300+ character", DEEP], ["an over-512 character", VERY_DEEP]] as const) {
+        it.each([1, 200, 400, 700, 1_200, 2_500])(`${tool} keeps lineage_id and the whole ledger_file with ${label} ledger_path at %i bytes`, async (bytes) => {
+          expect(ledgerPath.length).toBeGreaterThan(label.startsWith("a 300") ? 300 : 512);
+          limitOutput(bytes);
+          runner.run.mockRejectedValue(exhausted(ledgerPath));
+          runner.integrate.mockRejectedValue(exhausted(ledgerPath));
+          const reply = await call<{ error: { code: string; details: Record<string, unknown> } }>(tool, args);
+          expect(reply.isError).toBe(true);
+          expect(reply.data.error.code).toBe("REVIEW_EXHAUSTED");
+          const details = reply.data.error.details;
+          expect(details).toMatchObject({ lineage_id: LINEAGE_ID, reason: "budget_exhausted", next_step: "ask_user" });
+          // A path is either whole or absent: never clipped into an unusable fragment.
+          if (details.ledger_path !== undefined) expect(details.ledger_path).toBe(ledgerPath);
+          // Whenever the path is not whole, the exact store file name and its fixed location are.
+          if (details.ledger_path === undefined) expect(details).toMatchObject({ ledger_file: LEDGER_FILE, retrieval: POINTER });
+          expect(JSON.stringify(details)).not.toContain("…/");
+          expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(Math.max(bytes, MAX_TYPED_FLOOR_BYTES));
+        });
+      }
+
+      it(`${tool} keeps the exact ledger_file even in the floor stub`, async () => {
+        limitOutput(1);
+        runner.run.mockRejectedValue(exhausted(VERY_DEEP));
+        runner.integrate.mockRejectedValue(exhausted(VERY_DEEP));
+        const reply = await call<{ error: { code: string; details: Record<string, unknown> } }>(tool, args);
+        expect(reply.data.error).toMatchObject({
+          code: "REVIEW_EXHAUSTED", details: { lineage_id: LINEAGE_ID, ledger_file: LEDGER_FILE, retrieval: POINTER, truncated: true },
+        });
+        expect(reply.data.error.details).not.toHaveProperty("ledger_path");
+      });
+
+      it(`${tool} never invents a ledger_file from a path whose basename is not a store file`, async () => {
+        limitOutput(1);
+        const notAStore = `/plans/lineage/${"x".repeat(80)}.json`;
+        runner.run.mockRejectedValue(exhausted(notAStore));
+        runner.integrate.mockRejectedValue(exhausted(notAStore));
+        const reply = await call<{ error: { code: string; details: Record<string, unknown> } }>(tool, args);
+        expect(reply.data.error.code).toBe("REVIEW_EXHAUSTED");
+        expect(reply.data.error.details).not.toHaveProperty("ledger_file");
+        expect(reply.data.error.details).toMatchObject({ lineage_id: LINEAGE_ID });
+      });
+
+      // M32: the floor reserves room for the whole full_packet_path, so even a 1-byte budget keeps it.
+      it.each([1, 200, 400, 500, 700, 2_500])(`${tool} keeps the whole full_packet_path of a thrown packet at %i bytes`, async (bytes) => {
+        limitOutput(bytes);
+        const error = exhausted(DEEP);
+        const thrown = { ...error, details: { ...error.details, full_packet_path: FULL_PACKET } };
+        runner.run.mockRejectedValue(thrown);
+        runner.integrate.mockRejectedValue(thrown);
+        const reply = await call<{ error: { code: string; details: Record<string, unknown> } }>(tool, args);
+        expect(reply.data.error).toMatchObject({
+          code: "REVIEW_EXHAUSTED", details: { lineage_id: LINEAGE_ID, full_packet_path: FULL_PACKET, next_step: "ask_user" },
+        });
+        expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(Math.max(bytes, MAX_TYPED_FLOOR_BYTES));
+      });
+    }
+
+    describe("a job result that exhausted its lineage keeps the canonical pointer (orch_status and orch_run)", () => {
+      /** A packet the runner cut to its byte bound: the complete one is offloaded to the job directory (`null`: not offloaded). */
+      function resultPacket(blockers: number, fullPacketPath: string | null = FULL_PACKET) {
+        const { details } = exhausted(DEEP);
+        return {
+          ...details, open_blockers: details.open_blockers.slice(0, blockers), details_truncated: true, open_blockers_total: 30,
+          ...(fullPacketPath !== null ? { full_packet_path: fullPacketPath } : {}),
+        } as unknown as ReviewExhaustedDetails;
+      }
+      const exhaustedJob = (blockers: number, fullPacketPath: string | null = FULL_PACKET) => job({
+        result: result(`Verdict prose ${"x".repeat(3_000)}`, { structured: VERDICT, contract: "valid", review_exhausted: resultPacket(blockers, fullPacketPath) }),
+      });
+
+      function expectPointer(pointer: Record<string, unknown> | undefined, fullPath: "required" | "absent") {
+        expect(pointer).toMatchObject({
+          code: "REVIEW_EXHAUSTED", lineage_id: LINEAGE_ID, reason: "budget_exhausted", next_step: "ask_user",
+          ledger_file: LEDGER_FILE, retrieval: POINTER,
+        });
+        // M32: a whole full_packet_path is never dropped, whatever the budget; one that was never offloaded is never invented.
+        if (fullPath === "required") expect(pointer!.full_packet_path).toBe(FULL_PACKET);
+        if (fullPath === "absent") expect(pointer).not.toHaveProperty("full_packet_path");
+        if (pointer!.ledger_path !== undefined) expect(pointer!.ledger_path).toBe(DEEP);
+        expect(JSON.stringify(pointer)).not.toContain("…/");
+      }
+
+      it("orch_status returns the whole packet under a normal budget", async () => {
+        runner.listJobs.mockReturnValue([exhaustedJob(3)]);
+        const reply = await call<{ jobs: Array<{ result: { review_exhausted: Record<string, unknown> } }> }>("orch_status", { plan_id: PLAN_ID });
+        expect(reply.isError).toBe(false);
+        expect(reply.data.jobs[0].result.review_exhausted).toMatchObject({
+          lineage_id: LINEAGE_ID, reason: "budget_exhausted", ledger_path: DEEP, full_packet_path: FULL_PACKET, open_blockers_total: 30,
+          open_blockers: [expect.objectContaining({ finding_id: "F-0" }), expect.anything(), expect.anything()],
+        });
+      });
+
+      it("orch_status compacts an oversized packet to its compact form with the pointer under the default budget", async () => {
+        runner.listJobs.mockReturnValue([exhaustedJob(30)]);
+        const reply = await call<{ jobs: Array<{ result: { review_exhausted: Record<string, unknown> } }> }>("orch_status", { plan_id: PLAN_ID });
+        expect(reply.isError).toBe(false);
+        const packet = reply.data.jobs[0].result.review_exhausted;
+        expectPointer(packet, "required");
+        expect(packet).toMatchObject({ open_blocker_count: 30, rounds_used: 4, ceiling: 4 });
+      });
+
+      it.each([1, 200, 400, 700, 1_200, 2_500])("orch_status never answers OVERSIZED and keeps the pointer at %i bytes", async (bytes) => {
+        limitOutput(bytes);
+        runner.listJobs.mockReturnValue([exhaustedJob(30), job({ job_id: "job_2", result: result("y".repeat(5_000)) })]);
+        const reply = await call<{ jobs: Array<{ job_id?: string; result: { review_exhausted: Record<string, unknown> } }> }>("orch_status", { plan_id: PLAN_ID });
+        expect(reply.isError).toBe(false);
+        const row = reply.data.jobs.find((candidate) => candidate.result?.review_exhausted !== undefined);
+        expectPointer(row?.result.review_exhausted, "required");
+        expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(Math.max(bytes, MAX_TYPED_FLOOR_BYTES));
+      });
+
+      it.each([1, 200, 400, 700, 1_200, 2_500, 24_000])("orch_run keeps result.review_exhausted with the pointer at %i bytes", async (bytes) => {
+        limitOutput(bytes);
+        runner.run.mockResolvedValue(exhaustedJob(30));
+        const reply = await call<{ job_id?: string; result: { review_exhausted: Record<string, unknown> } }>("orch_run", {
+          plan_id: PLAN_ID, subtask_id: "reviewer", prompt: "go",
+        });
+        expect(reply.isError).toBe(false);
+        expectPointer(reply.data.result.review_exhausted, "required");
+        expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(Math.max(bytes, MAX_TYPED_FLOOR_BYTES));
+      });
+
+      it("never invents a full_packet_path when the complete packet was not offloaded", async () => {
+        limitOutput(400);
+        runner.run.mockResolvedValue(exhaustedJob(30, null));
+        const reply = await call<{ result: { review_exhausted: Record<string, unknown> } }>("orch_run", { plan_id: PLAN_ID, subtask_id: "reviewer", prompt: "go" });
+        expectPointer(reply.data.result.review_exhausted, "absent");
+      });
+    });
+
+    describe("M32: a 448-character full_packet_path survives every tool, every budget and a JobStore round trip", () => {
+      const SUFFIX = "/jobs/job_1/review-exhausted.json";
+      const PREFIX = "/home/user/.local/state/orchestrator-mcp";
+      const LONG_PACKET = `${PREFIX}${"/nested-dir".repeat(Math.ceil((448 - PREFIX.length - SUFFIX.length) / 11))}`
+        .slice(0, 448 - SUFFIX.length) + SUFFIX;
+      const TINY_BUDGETS = [1, 200, 385, 400, 700];
+      const RUN_ARGS = { plan_id: PLAN_ID, subtask_id: "reviewer", prompt: "go" };
+
+      function longPacket(blockers = 30): ReviewExhaustedDetails {
+        const { details } = exhausted(DEEP);
+        return {
+          ...details, open_blockers: details.open_blockers.slice(0, blockers), details_truncated: true, open_blockers_total: 30,
+          full_packet_path: LONG_PACKET,
+        } as unknown as ReviewExhaustedDetails;
+      }
+
+      function expectLongPointer(pointer: Record<string, unknown> | undefined) {
+        expect(pointer).toMatchObject({
+          lineage_id: LINEAGE_ID, reason: "budget_exhausted", next_step: "ask_user", ledger_file: LEDGER_FILE, retrieval: POINTER,
+        });
+        expect(pointer!.full_packet_path).toBe(LONG_PACKET);
+      }
+
+      const withinFloor = (text: string, bytes: number) =>
+        expect(Buffer.byteLength(text)).toBeLessThanOrEqual(Math.max(bytes, MAX_TYPED_FLOOR_BYTES + LONG_PACKET.length));
+
+      it("uses a full_packet_path of exactly 448 characters", () => {
+        expect(LONG_PACKET).toHaveLength(448);
+        expect(LONG_PACKET.endsWith(SUFFIX)).toBe(true);
+      });
+
+      for (const [tool, args] of CALLS) {
+        it.each(TINY_BUDGETS)(`${tool} keeps the whole pointer of a thrown packet at %i bytes`, async (bytes) => {
+          limitOutput(bytes);
+          const thrown = { ...exhausted(DEEP), details: longPacket() };
+          runner.run.mockRejectedValue(thrown);
+          runner.integrate.mockRejectedValue(thrown);
+          const reply = await call<{ error: { code: string; details: Record<string, unknown> } }>(tool, args);
+          expect(reply.isError).toBe(true);
+          expect(reply.data.error.code).toBe("REVIEW_EXHAUSTED");
+          expectLongPointer(reply.data.error.details);
+          withinFloor(reply.text, bytes);
+        });
+      }
+
+      it.each(TINY_BUDGETS)("orch_run keeps the whole pointer of a completed job's result at %i bytes", async (bytes) => {
+        limitOutput(bytes);
+        runner.run.mockResolvedValue(job({ result: result("x".repeat(3_000), { structured: VERDICT, contract: "valid", review_exhausted: longPacket() }) }));
+        const reply = await call<{ result: { review_exhausted: Record<string, unknown> } }>("orch_run", RUN_ARGS);
+        expect(reply.isError).toBe(false);
+        expect(reply.data.result.review_exhausted.code).toBe("REVIEW_EXHAUSTED");
+        expectLongPointer(reply.data.result.review_exhausted);
+        withinFloor(reply.text, bytes);
+      });
+
+      it.each(TINY_BUDGETS)("orch_status keeps the whole pointer of a completed job's result at %i bytes", async (bytes) => {
+        limitOutput(bytes);
+        runner.listJobs.mockReturnValue([
+          job({ result: result("x".repeat(3_000), { structured: VERDICT, contract: "valid", review_exhausted: longPacket() }) }),
+          job({ job_id: "job_2", result: result("y".repeat(5_000)) }),
+        ]);
+        const reply = await call<{ jobs: Array<{ result?: { review_exhausted?: Record<string, unknown> } }> }>("orch_status", { plan_id: PLAN_ID });
+        expect(reply.isError).toBe(false);
+        const row = reply.data.jobs.find((candidate) => candidate.result?.review_exhausted !== undefined);
+        expect(row?.result?.review_exhausted?.code).toBe("REVIEW_EXHAUSTED");
+        expectLongPointer(row?.result?.review_exhausted);
+        withinFloor(reply.text, bytes);
+      });
+
+      it("re-compacts a JobStore-persisted pointer (ledger_file + retrieval, no ledger_path) losslessly in orch_run and orch_status", async () => {
+        const store = new JobStore(join(root, "runs"));
+        const record = job({
+          job_id: "job_persisted",
+          result: result("x".repeat(300_000), { structured: { ...VERDICT, decision: "request_changes" }, contract: "valid", review_exhausted: longPacket() }),
+        });
+        await store.initialize(record.job_id);
+        await store.persistJobMeta(record);
+        const stored = await store.readStoredJobMeta(record.job_id) as JobRecord;
+        // What JobStore persisted is its own pointer: the whole store path as ledger_file, its retrieval text, the exact packet path.
+        const persisted = stored.result!.review_exhausted as unknown as Record<string, unknown>;
+        expect(persisted).toMatchObject({ ledger_file: DEEP, retrieval: expect.any(String), full_packet_path: LONG_PACKET });
+        expect(persisted).not.toHaveProperty("ledger_path");
+        for (const bytes of [1, 400, 2_500, 24_000]) {
+          limitOutput(bytes);
+          runner.run.mockResolvedValue(stored);
+          runner.listJobs.mockReturnValue([stored, job({ job_id: "job_2", result: result("y".repeat(5_000)) })]);
+          const run = await call<{ result: { review_exhausted: Record<string, unknown> } }>("orch_run", RUN_ARGS);
+          if (run.data.result.review_exhausted.ledger_file === DEEP) {
+            // The record fit whole: JobStore's own pointer is returned unchanged.
+            expect(run.data.result.review_exhausted).toMatchObject({ ledger_file: DEEP, full_packet_path: LONG_PACKET });
+          } else {
+            expectLongPointer(run.data.result.review_exhausted);
+          }
+          const status = await call<{ jobs: Array<{ result?: { review_exhausted?: Record<string, unknown> } }> }>("orch_status", { plan_id: PLAN_ID });
+          const row = status.data.jobs.find((candidate) => candidate.result?.review_exhausted !== undefined)?.result?.review_exhausted;
+          if (row?.ledger_file === DEEP) expect(row).toMatchObject({ full_packet_path: LONG_PACKET });
+          else expectLongPointer(row);
+        }
+        // Compacting an already compacted pointer again changes nothing.
+        limitOutput(1);
+        runner.run.mockResolvedValue(stored);
+        const first = (await call<{ result: { review_exhausted: Record<string, unknown> } }>("orch_run", RUN_ARGS)).data.result.review_exhausted;
+        expectLongPointer(first);
+        runner.run.mockRejectedValue({ ...exhausted(DEEP), details: first });
+        const again = (await call<{ error: { details: Record<string, unknown> } }>("orch_run", RUN_ARGS)).data.error.details;
+        expect(again).toMatchObject({ ledger_file: first.ledger_file, retrieval: first.retrieval, full_packet_path: first.full_packet_path });
+      });
+
+      it("preserves a JSON-escaped valid POSIX full_packet_path up to 512 chars across orch_run, orch_status and orch_integrate at a 1-byte budget", async () => {
+        // Control chars are legal POSIX path bytes and expand to 6 JSON bytes each (\u0001): 502 chars -> 2,884 JSON bytes.
+        const escapedPath = `/${"\u0001".repeat(502 - 2 - SUFFIX.length)}/${SUFFIX}`;
+        expect(escapedPath).toHaveLength(502);
+        expect(Buffer.byteLength(JSON.stringify(escapedPath))).toBeGreaterThan(2_800);
+        limitOutput(1);
+        const packet = { ...exhausted(DEEP).details, full_packet_path: escapedPath };
+        runner.run.mockRejectedValue({ ...exhausted(DEEP), details: packet });
+        const runErr = await call<{ error: { details: Record<string, unknown> } }>("orch_run", RUN_ARGS);
+        expect(runErr.data.error.details).toMatchObject({ ledger_file: LEDGER_FILE, full_packet_path: escapedPath });
+
+        runner.integrate.mockRejectedValue({ ...exhausted(DEEP), details: packet });
+        const intErr = await call<{ error: { details: Record<string, unknown> } }>("orch_integrate", { action: "check", job_ids: ["job_1"] });
+        expect(intErr.data.error.details).toMatchObject({ ledger_file: LEDGER_FILE, full_packet_path: escapedPath });
+
+        const exhaustedJob = job({ job_id: "job_esc", result: { ...result("x".repeat(4_000)), review_exhausted: packet as unknown as JobRecord["result"] extends { review_exhausted?: infer P } ? P : never } });
+        runner.run.mockResolvedValue(exhaustedJob);
+        const runRes = await call<{ result: { review_exhausted: Record<string, unknown> } }>("orch_run", RUN_ARGS);
+        expect(runRes.data.result.review_exhausted).toMatchObject({ ledger_file: LEDGER_FILE, full_packet_path: escapedPath });
+
+        runner.listJobs.mockReturnValue([exhaustedJob]);
+        const statusRes = await call<{ jobs: Array<{ result?: { review_exhausted?: Record<string, unknown> } }> }>("orch_status", { plan_id: PLAN_ID });
+        expect(statusRes.data.jobs[0]?.result?.review_exhausted).toMatchObject({ ledger_file: LEDGER_FILE, full_packet_path: escapedPath });
+      });
+    });
   });
 
   it.each([1_000, 550])("retains the stage ID within a %i-byte output budget", async (bytes) => {

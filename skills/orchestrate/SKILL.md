@@ -237,9 +237,47 @@ by hand it is:
 - Consolidate all blocking `must_fix` findings of a round into ONE repair.
 - Later rounds are a delta re-review scoped to the repair diff and the open `must_fix` ledger, while
   every stale required review still runs against the current artifact.
-- Hard budget: 3 review rounds per artifact (`defaults.max_review_rounds = 3`). The server then refuses
-  further rounds with `REVIEW_EXHAUSTED`: escalate to the user with the open blockers and never
-  auto-approve.
+- Wave 1 R >= 2 delta convergence: on an R >= 2 review of a tracked lineage the server injects a
+  compact `<delta_review_packet>` into the reviewer's prompt: the true inter-round diff
+  (`prev_round_tree -> curr_tree`), the full open-blocker checklist, closed IDs, and R >= 2 rules that
+  supersede the Round-1 exhaustive guidance.
+- Attestation-based closure: a prior open blocker closes ONLY when listed in `closed[]`; an omitted
+  prior blocker stays open and vetoes `approve` (no silent closure by omission).
+- Right-sized R >= 2 delta review: R1 stays deep and exhaustive; R >= 2 uses ONE unified cross-vendor
+  delta reviewer (`buildUnifiedDeltaReviewSubtask`, `delta_review: true`), right-sized to
+  `effort: "medium"` on the same deep cross-vendor model unless an explicit effort overrides it.
+- Between waves the repair is a class-wide repair sweep with typecheck and targeted tests run before
+  the next review wave (§7).
+- Ceiling-4 convergence: base 3 review rounds per artifact lineage (`defaults.max_review_rounds = 3`;
+  fast tier hard 2 with no bonus), plus at most +1 earned confirmation round (absolute ceiling 4) by one
+  unified cross-vendor delta reviewer, granted only when round K shrinks strictly to 1-2 grounded
+  non-high blockers with at least 1 closed, at most 1 new, no block decision, valid verdicts and a
+  changed repair digest; any non-approve confirmation ends in `REVIEW_EXHAUSTED` (`confirmation_failed`).
+- Early stops: S1 `no_op_repair` (the repair left the reviewed artifact unchanged) and S2 `stalled`
+  (round n >= 3 with zero blockers closed in 2 consecutive rounds) return `REVIEW_EXHAUSTED` at once.
+- `REVIEW_EXHAUSTED` carries a structured escalation packet (`details`: `lineage_id`, `reason`,
+  `rounds_used`, `base_rounds`, `ceiling`, `earned_round`, `blockers_per_round`, `closed_per_round`,
+  `open_blockers`, `last_fingerprint`, `reviewers`, `next_step: "ask_user"`): escalate to the user
+  with the open blockers and never auto-approve. Under a tight byte budget `orch_run`,
+  `orch_integrate` and `orch_status` still return a typed `REVIEW_EXHAUSTED` (a compact packet with
+  `details_truncated: true`, `ledger_path` only when whole; at minimum the canonical pointer:
+  `lineage_id`, `reason`, `ledger_file`, `retrieval: "<plans_dir>/lineage/<ledger_file>"`,
+  `full_packet_path` when the complete packet was offloaded, and `next_step: "ask_user"`, never
+  `ledger_path` on the minimal reply; every pointer path is whole or absent, never clipped). The
+  review whose outcome exhausted its lineage carries the packet, or under a tight budget that
+  pointer, in `result.review_exhausted`, so the exhaustion packet is retrievable from `orch_status`
+  as well as `orch_run` and `orch_integrate`.
+- Critical/high always block (nits go in advisories); durable repo-scoped lineage tracking spans fresh
+  plans, standalone reviews and continuations (`continue_from_job_id` never resets rounds), and
+  `orch_integrate` check, stage and apply refuse candidates of exhausted lineages (discard keeps them
+  exhausted; a successful apply closes the applied lineage).
+- P11 shared writes and fingerprints: a shared-checkout write records `result.touched_paths` and a
+  bounded, redacted before→after `result.diff_excerpt` (also its `part: "diff"` artifact, so a delta
+  reviewer reading `inputs: [{ from: <writer>, part: "diff" }]` sees the real change). Its approval
+  binds to the versioned scoped fingerprint `s1:<sha256>` over the sorted (path, blob OID or absent)
+  pairs of its touched paths and `scope`: an unrelated edit elsewhere in the checkout keeps the
+  approval, an in-scope edit makes it stale. An empty or unreadable set falls back to the whole-tree
+  fingerprint, and legacy unprefixed fingerprints compare exactly as before.
 
 **Prospective slicing.** For a large readonly review (`>=3` scope paths across `>=2` subsystems, or
 `>8` paths) the preview may return a content-agnostic `suggested_slicing` advisory: up to 3 disjoint
@@ -422,12 +460,19 @@ is refused with `INVALID_INPUT`: peers share one role routing. Choose ONE layout
   sandboxed `testing` job) owns full integrated verification at `stage.path` and after `apply` (§7).
 - Timeouts: **omit `timeout_sec`.** The server then picks a soft timeout by effort: 900 s
   (`default_timeout_sec`), or 1800 s (`high_effort_timeout_sec`) at effort `high`, `xhigh`, or
-  `max`. With `auto_extend_timeout` (default on) a streaming job that keeps producing real
-  output or CPU activity gets its soft deadline extended (by `timeout_extension_sec`, judged
-  over `activity_window_sec`) up to the hard cap of 3600 s (`max_timeout_sec`). A streaming job
-  with no activity for `idle_timeout_sec` (default 900 s; 0 disables) is stopped early as idle.
-  Pass `strict_timeout: true` only when a hard, exact wall-clock limit is truly required: it
-  disables extension. `agrmcp wait` defaults to 1800 s with a 7200 s maximum.
+  `max`. With `auto_extend_timeout` (default on) the soft deadline moves by
+  `timeout_extension_sec` up to the hard cap of 3600 s (`max_timeout_sec`): a `readonly` streaming
+  job extends while it keeps making semantic progress (text, tool calls, reasoning) within
+  `activity_window_sec`, a buffered one on stderr or CPU activity. A `write` job extends only after
+  a verified file edit or new artifact in its checkout within
+  `max(activity_window_sec, timeout_extension_sec)` (write progress the server checks in the
+  checkout while the job streams), at most `max_extensions` (default 2) times; bare stdout, CPU, or
+  reasoning never extends it, and an unresolved high-confidence repeated-tool stall or an open
+  polling-call wait exceeding 120 s without file progress vetoes the extension, also under the
+  default `stuck_detection = "warn"`. A streaming job with no activity for `idle_timeout_sec`
+  (default 900 s; 0 disables) is stopped early as idle. Pass `strict_timeout: true` only when a
+  hard, exact wall-clock limit is truly required: it disables extension. `agrmcp wait` defaults to
+  1800 s with a 7200 s maximum.
 - **Shard big tasks:** a subtask that touches more than 8 files or several subsystems should be
   split into smaller subtasks (disjoint slices, see sharding in §2) instead of given a long
   timeout.
@@ -699,7 +744,11 @@ Antigravity, generic MCP clients): the user must always see what is running and 
   the same artifact via `orch_run({ plan_id, subtask_id, continue_from_job_id: <author_job_id>, prompt })`
   (`plan_id` and `subtask_id` keep the repair attached to the plan and satisfy `require_plan_id`), where the prompt
   holds the concrete, redacted diagnostics (failing command, first relevant error lines, files),
-  the acceptance criteria that failed, and the instruction to fix only that. Stop immediately, with no
+  the acceptance criteria that failed, and a class-wide repair sweep (`buildRepairBrief`): group the
+  open blockers by bug class / invariant and fix EVERY sibling call-site and entry point enforcing that
+  invariant (prefer one shared helper over N branch patches), never only the single cited line. Run
+  `typecheck` and the targeted tests BEFORE every review wave (not only before integration), and
+  verify every new regression test fails without the fix (negative control). Stop immediately, with no
   further iteration, when the new `worktree.artifact_digest` equals the previous one (no change) or the
   same normalized error returns. Then report the unresolved failure instead of looping, or escalate
   once to a tournament (§2c) if the stakes justify the cost.

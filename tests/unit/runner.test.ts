@@ -16,6 +16,16 @@ import * as processTree from "../../src/runtime/process-tree.js";
 import { MAX_LINE_BYTES, OrchestratorRunner, type RunJobRequest } from "../../src/runtime/runner.js";
 import { withRepoLock } from "../../src/runtime/worktree.js";
 import type { JobPhase, JobRecord } from "../../src/types.js";
+import { ClaudeAdapter } from "../../src/adapters/claude.js";
+/** The stock Claude adapter's declared envelopes; the fake adapter below only replaces how the CLI is spawned. */
+const STOCK_CLAUDE = new ClaudeAdapter();
+
+/** A promise with its resolver, standing in for `Promise.withResolvers` (ES2024) under the ES2022 lib. */
+function deferredVoid(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 const IDLE_SCRIPT = "setInterval(() => {}, 1_000)";
 const OK_SCRIPT = 'console.log(JSON.stringify("done"))';
@@ -114,12 +124,14 @@ describe("JobStore.pruneOldRuns", () => {
   it.each([
     ["age", { retentionDays: 7, maxTotalBytes: 0 }],
     ["size", { retentionDays: 0, maxTotalBytes: 1 }],
-  ] as const)("protects recent cross-process runs and prunes stale orphans by %s", async (_policy, limits) => {
+  ] as const)("keeps every queued or running record until reconciliation settles it, and prunes stale status-less runs by %s", async (_policy, limits) => {
     await seedRun(store.getJobDir("running"), { ageDays: 10, mtimeDays: 23 / 24, status: "running" });
     await seedRun(store.getJobDir("queued"), { ageDays: 10, mtimeDays: 23 / 24, status: "queued" });
-    const stale = await seedRun(store.getJobDir("orphan"), { ageDays: 10, mtimeDays: 25 / 24, status: "running" });
+    // An old active record is no proof of an orphan: only `reconcileOrphanedJobs` may settle it, so pruning never deletes it.
+    await seedRun(store.getJobDir("orphan"), { ageDays: 10, mtimeDays: 25 / 24, status: "running" });
+    const stale = await seedRaw("unknown", 25, { meta: JSON.stringify({ created_at: new Date(PRUNE_NOW - 10 * DAY_MS).toISOString() }) });
     await expect(store.pruneOldRuns({ ...limits, now: PRUNE_NOW })).resolves.toEqual({ removed: 1, freedBytes: stale });
-    expect(await remainingRuns()).toEqual(["queued", "running"]);
+    expect(await remainingRuns()).toEqual(["orphan", "queued", "running"]);
   });
 
   it("keeps runs with an existing worktree until that directory is gone", async () => {
@@ -211,8 +223,8 @@ describe("JobStore.pruneOldRuns", () => {
     expect(await remainingRuns()).toEqual(["linked-meta", "oversized-meta"]);
   });
 
-  it("keeps a long-running cross-process job alive while its log files are still being written", async () => {
-    const running = JSON.stringify({ status: "running", created_at: new Date(PRUNE_NOW - 3 * DAY_MS).toISOString() });
+  it("keeps a run of unknown status alive while its log files are still being written", async () => {
+    const running = JSON.stringify({ created_at: new Date(PRUNE_NOW - 3 * DAY_MS).toISOString() });
     const seedRunning = async (name: string, nested: Record<string, number>) => seedRaw(name, 3 * 24, { meta: running, nested });
     await seedRunning("log-stale", {});
     await seedRunning("log-recent", { "stdout.log": 10 });
@@ -225,8 +237,8 @@ describe("JobStore.pruneOldRuns", () => {
     expect(await remainingRuns()).toEqual(["log-recent", "nested-recent"]);
   });
 
-  it("lets nested log timestamps govern retention: a running run with only stale nested logs is pruned, a fresh one is kept", async () => {
-    const running = JSON.stringify({ status: "running", created_at: new Date(PRUNE_NOW - 3 * DAY_MS).toISOString() });
+  it("lets nested log timestamps govern retention: a status-less run with only stale nested logs is pruned, a fresh one is kept", async () => {
+    const running = JSON.stringify({ created_at: new Date(PRUNE_NOW - 3 * DAY_MS).toISOString() });
     const nested = { "deep/er/output.log": 10 };
     await seedRaw("nested-stale", 3 * 24, { meta: running, nested });
     await seedRaw("nested-fresh", 3 * 24, { meta: running, nested });
@@ -348,6 +360,8 @@ describe("OrchestratorRunner", () => {
     const adapter: CliAdapter = {
       driver: "claude",
       securityGuarantees: { readonly: options.readonlyGuarantee ?? "tool_allowlist", write: "unsandboxed" },
+      executionEnvelopes: STOCK_CLAUDE.executionEnvelopes,
+      ecosystemEnvelopes: STOCK_CLAUDE.ecosystemEnvelopes,
       mapEffort: (effort) => effort,
       async probe() { throw new Error("No live probe expected"); },
       async buildInvocation(input) {
@@ -886,7 +900,7 @@ describe("OrchestratorRunner", () => {
       let reads = 0;
       const liveParser: Partial<AdapterStreamParser> = {
         progressEvents: () => 1,
-        get liveProgress() {
+        get liveProgress(): AdapterStreamParser["liveProgress"] {
           reads += 1;
           throw new Error("getter exploded");
         },
@@ -2650,7 +2664,7 @@ describe("OrchestratorRunner", () => {
     it("ends a job that waits for the worktree lock as soon as it is cancelled, and frees its slot", async () => {
       await configure({ defaults: "max_concurrency = 1\nmax_queue_size = 2" });
       const cwd = await createRepo();
-      const gate = Promise.withResolvers<void>();
+      const gate = deferredVoid();
       const holding = withRepoLock(await realpath(join(cwd, ".git")), join(root, "locks"), () => gate.promise);
       try {
         const job = await runner.run({ ...runRequest, cwd, mode: "write", isolation: "worktree", async: true });
@@ -2668,7 +2682,7 @@ describe("OrchestratorRunner", () => {
     it("ends worktree setup at the timeout instead of waiting for the lock", async () => {
       await configure({ defaults: "max_concurrency = 1" });
       const cwd = await createRepo();
-      const gate = Promise.withResolvers<void>();
+      const gate = deferredVoid();
       const holding = withRepoLock(await realpath(join(cwd, ".git")), join(root, "locks"), () => gate.promise);
       try {
         const started = performance.now();

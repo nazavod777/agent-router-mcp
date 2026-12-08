@@ -36,7 +36,8 @@ import {
   type RunJobRequest, type WaitForStatusOptions, type WaitForStatusResult,
 } from "../runtime/runner.js";
 import type {
-  EcosystemEnvelope, ErrorCode, HarnessConcurrencyInfo, HarnessHealth, JobRecord, RunMode, StructuredError, SubtaskRequirements,
+  EcosystemEnvelope, ErrorCode, HarnessConcurrencyInfo, HarnessHealth, JobRecord, ReviewExhaustedDetails, RunMode, StructuredError,
+  SubtaskRequirements,
 } from "../types.js";
 import { RunIdempotencyLedger, canonicalMcpRequest, runFingerprint, type IdempotentRun } from "./idempotency.js";
 import {
@@ -283,6 +284,10 @@ const SUBTASK_SHAPE = {
   requires: REQUIRES_FIELD,
   complexity: looseEnum(COMPLEXITY_LEVELS)
     .describe('How hard the subtask is (default "standard"). "fast"/"deep" pick the preset\'s lighter/heavier route; review, security and judge roles ignore it.'),
+  // F9: strict, never coerced ("true", 1 or null would silently switch effort right-sizing): the raw value reaches
+  // `toPlanSubtasks`, which refuses anything but a JSON boolean with INVALID_INPUT; tools/list still advertises a boolean.
+  delta_review: z.unknown().optional().meta({ type: "boolean" })
+    .describe('Round >= 2 delta re-review (JSON true or false only): a readonly subtask without override.effort runs high/xhigh at "medium" on the same model.'),
   native_subagents: looseEnum(NATIVE_SUBAGENT_OVERRIDES)
     .describe('Per-subtask override of defaults.native_subagents. It can only tighten: "off" keeps the CLI from spawning native subagents for this subtask; "cli_limit" keeps the configured policy.'),
   ...TOURNAMENT_SHAPE,
@@ -505,6 +510,8 @@ class ResponseBudget {
       Buffer.byteLength(json(exhaustedPlanCore(false, EXHAUSTED_SHORT_MESSAGE))),
       // Longest error code, non-retryable: the last step of an exhausted job or run reply.
       Buffer.byteLength(json(exhaustionStub("SANDBOX_POLICY_VIOLATION", false))),
+      // The minimal typed REVIEW_EXHAUSTED always fits, so an exhausted review never becomes a generic error.
+      Buffer.byteLength(json(LONGEST_REVIEW_EXHAUSTED_STUB)),
       Math.min(Math.floor(configuredBytes), MAX_OUTPUT_BYTES),
     );
   }
@@ -515,6 +522,20 @@ class ResponseBudget {
       const text = json(payload);
       if (this.fits(text)) return textResult(text, isError);
     }
+    return textResult(json({ error: OVERSIZED_ERROR }), true);
+  }
+
+  /**
+   * M32: the first REVIEW_EXHAUSTED payload that fits the caller's budget; when none does, `floor` (the canonical pointer with its
+   * whole `full_packet_path`) within the reserved `REVIEW_EXHAUSTED_FLOOR_BYTES`, so a tiny budget never drops the pointer.
+   */
+  firstFittingOrFloor(payloads: unknown[], floor: unknown, isError = false): CallToolResult {
+    for (const payload of payloads) {
+      const text = json(payload);
+      if (this.fits(text)) return textResult(text, isError);
+    }
+    const text = json(floor);
+    if (Buffer.byteLength(text) <= Math.max(this.maxBytes, REVIEW_EXHAUSTED_FLOOR_BYTES)) return textResult(text, isError);
     return textResult(json({ error: OVERSIZED_ERROR }), true);
   }
 
@@ -554,26 +575,53 @@ class ResponseBudget {
     const full = json({ ...job, ...extra });
     if (this.fits(full)) return textResult(full, isError);
 
-    const compact: JobRecord & object = {
+    const exhaustedPacket = job.result?.review_exhausted;
+    // A compacted packet or pointer stands in for the full packet in this reply only (never stored), hence the cast.
+    const compactResult = (review_exhausted?: object): JobRecord["result"] => job.result && {
+      ...job.result, summary: "", truncated: true, ...(review_exhausted !== undefined ? { review_exhausted: review_exhausted as ReviewExhaustedDetails } : {}),
+    };
+    let compact: JobRecord & object = {
       ...job,
       worktree: worktreeSummary(job.worktree),
       warnings: [],
       error: errorSummary(job.error),
-      result: job.result && { ...job.result, summary: "", truncated: true },
+      result: compactResult(),
     };
+    // M32: a result that exhausted its lineage keeps its packet, then its compact form, then the canonical pointer.
+    if (exhaustedPacket !== undefined && !this.fits(json({ ...compact, ...extra }))) {
+      for (const packet of [compactResultPacket(exhaustedPacket), reviewExhaustedPointer(exhaustedPacket)]) {
+        compact = { ...compact, result: compactResult(packet) };
+        if (this.fits(json({ ...compact, ...extra }))) break;
+      }
+    }
     if (!this.fits(json({ ...compact, ...extra }))) {
       // Keep the identifiers needed to retrieve the full result even with a very small budget.
       const base = { job_id: job.job_id, version: job.version, status: job.status, log_path: job.log_path, truncated: true };
       const error = compact.error;
       const core = errorCore(job.error);
       const stub = exhaustionStubFor(extra, job.error);
-      return this.firstFitting([
-        { ...extra, ...base, worktree: compact.worktree, error },
-        { ...extra, ...base, worktree: compact.worktree, error: core },
-        { ...slimExtra(extra), ...base, error: core },
-        { ...base, error: core },
-        ...(stub ? [stub] : []),
-      ], isError);
+      const exhaustedReview = job.error?.code === "REVIEW_EXHAUSTED" ? job.error : undefined;
+      // M32: the pointer always carries its whole full_packet_path; it is never traded for a smaller budget.
+      const pointer = exhaustedPacket === undefined ? {} : { result: { review_exhausted: reviewExhaustedPointer(exhaustedPacket) } };
+      const payloads = [
+        { ...extra, ...base, worktree: compact.worktree, error, ...pointer },
+        { ...extra, ...base, worktree: compact.worktree, error: core, ...pointer },
+        { ...slimExtra(extra), ...base, error: core, ...pointer },
+        { ...base, error: core, ...pointer },
+        // A result's REVIEW_EXHAUSTED pointer always survives: with the job's identifiers, then alone (within the floor).
+        ...(exhaustedPacket !== undefined ? [
+          { ...(stub ?? {}), job_id: job.job_id, status: job.status, truncated: true, ...pointer },
+          { ...(stub ?? {}), ...pointer },
+        ] : []),
+        ...(stub && exhaustedPacket === undefined ? [stub] : []),
+        // A typed REVIEW_EXHAUSTED always survives: the job's identifiers with the stub, then the stub alone (within the floor).
+        ...(exhaustedReview && exhaustedPacket === undefined ? [
+          { job_id: job.job_id, status: job.status, truncated: true, ...reviewExhaustedStub(exhaustedReview, true) },
+        ] : []),
+      ];
+      if (exhaustedPacket !== undefined) return this.firstFittingOrFloor(payloads, { ...(stub ?? {}), ...pointer }, isError);
+      if (exhaustedReview) return this.firstFittingOrFloor(payloads, reviewExhaustedStub(exhaustedReview, true), isError);
+      return this.firstFitting(payloads, isError);
     }
     if (compact.result && job.result) {
       const points = [...redactSecrets(job.result.summary)];
@@ -796,8 +844,216 @@ function errorCore(error?: StructuredError): StructuredError | undefined {
     ...(remediation === undefined ? {} : { remediation }),
     ...(has_partial_progress === undefined ? {} : { has_partial_progress }),
     ...resumeHint(error),
-    details: invalidInputDetails(error, TIGHT_INVALID_INPUT_EXAMPLE_CHARS)?.details ?? checkpointDetails(error),
+    details: reviewExhaustedCore(error) ?? invalidInputDetails(error, TIGHT_INVALID_INPUT_EXAMPLE_CHARS)?.details ?? checkpointDetails(error),
   };
+}
+
+/** The decisive part of a REVIEW_EXHAUSTED escalation packet, kept even under the tightest budget. */
+function reviewExhaustedCore(error: StructuredError): Record<string, unknown> | undefined {
+  if (error.code !== "REVIEW_EXHAUSTED" || !error.details) return undefined;
+  const {
+    lineage_id, reason, rounds_used, base_rounds, ceiling, artifact, open_blockers, open_blockers_total, ledger_path, full_packet_path,
+  } = error.details as Record<string, unknown>;
+  return {
+    ...(typeof lineage_id === "string" ? { lineage_id: clipText(lineage_id, MAX_TIGHT_LINEAGE_ID_CHARS) } : {}),
+    ...(typeof reason === "string" ? { reason: clipText(reason, MAX_TIGHT_REASON_CHARS) } : {}),
+    ...(typeof rounds_used === "number" ? { rounds_used } : {}),
+    ...(typeof base_rounds === "number" ? { base_rounds } : {}),
+    ...(typeof ceiling === "number" ? { ceiling } : {}),
+    ...(typeof artifact === "string" ? { artifact: clipText(artifact, MAX_TIGHT_TEXT_CHARS) } : {}),
+    // A packet cut to its byte bound counts every open blocker it had, not only the ones it kept.
+    ...(typeof open_blockers_total === "number" ? { open_blocker_count: open_blockers_total }
+      : Array.isArray(open_blockers) ? { open_blocker_count: open_blockers.length } : {}),
+    // A path is a pointer only when whole: a long one is dropped, never clipped, and the exact store file name stays.
+    ...(typeof ledger_path === "string" && ledger_path.length <= MAX_TIGHT_PATH_CHARS ? { ledger_path } : {}),
+    ...ledgerReference(error.details),
+    ...fullPacketReference(full_packet_path),
+    next_step: "ask_user",
+    details_truncated: true,
+  };
+}
+
+/** A pointer field is whole or absent, never clipped: a clipped ID or path points nowhere. */
+function wholeText(value: unknown, maxChars: number): string | undefined {
+  return typeof value === "string" && value.length > 0 && value.length <= maxChars ? value : undefined;
+}
+
+/**
+ * The job-directory copy of a complete packet (`review-exhausted.json`), only when its path is whole and within the tight bound
+ * (`MAX_TIGHT_PATH_CHARS` characters, `MAX_TIGHT_PATH_JSON_BYTES` serialized): the REVIEW_EXHAUSTED floor reserves room for it.
+ */
+function fullPacketReference(path: unknown): { full_packet_path: string } | Record<string, never> {
+  const whole = wholeText(path, MAX_TIGHT_PATH_CHARS);
+  return whole === undefined || Buffer.byteLength(JSON.stringify(whole)) > MAX_TIGHT_PATH_JSON_BYTES ? {} : { full_packet_path: whole };
+}
+
+/**
+ * M32: the canonical REVIEW_EXHAUSTED pointer every compaction keeps, for a thrown error's `details` and for a job result's
+ * `review_exhausted` alike: `code`, `lineage_id`, `reason`, the exact store file name (`ledger_file`) with its fixed location
+ * (`retrieval`), `full_packet_path` when the complete packet was offloaded to the job directory, and `next_step`. Every pointer
+ * path is whole or absent, never clipped; a real lineage ID (28 chars) and reason (at most 19) are always whole too, and only a
+ * malformed over-long one is shortened so it still identifies the lineage. Without `full_packet_path` it is bounded by
+ * `LONGEST_REVIEW_EXHAUSTED_STUB`, the budget floor.
+ */
+function reviewExhaustedPointer(packet: unknown, withFullPacketPath = true) {
+  const details = (packet !== null && typeof packet === "object" ? packet : {}) as Record<string, unknown>;
+  return {
+    code: "REVIEW_EXHAUSTED" as const,
+    ...(typeof details.lineage_id === "string" ? { lineage_id: clipText(details.lineage_id, MAX_TIGHT_LINEAGE_ID_CHARS) } : {}),
+    ...(typeof details.reason === "string" ? { reason: clipText(details.reason, MAX_TIGHT_REASON_CHARS) } : {}),
+    ...ledgerReference(details),
+    ...(withFullPacketPath ? fullPacketReference(details.full_packet_path) : {}),
+    next_step: "ask_user" as const, truncated: true,
+  };
+}
+
+/** A job result's packet viewed as the error it escalates, so the error tiers' helpers apply to it unchanged. */
+function packetAsError(packet: object): StructuredError {
+  return { code: "REVIEW_EXHAUSTED", message: REVIEW_EXHAUSTED_TIGHT_MESSAGE, retryable: false, details: packet as Record<string, unknown> };
+}
+
+/** The compact form of a job result's packet: budget, earned-round status, up to three open blockers and the whole pointer. */
+function compactResultPacket(packet: object) {
+  return { code: "REVIEW_EXHAUSTED" as const, ...reviewExhaustedCompact(packetAsError(packet), 3, false).details };
+}
+
+/**
+ * The exact, always-short pointer to the persisted packet: the store file name `<repo_key>.json` under `<plans dir>/lineage/`.
+ * Derived from `ledger_path` only when its basename is a whole, valid store name (never a clipped fragment); otherwise nothing.
+ */
+function retrievalReference(ledgerPath: unknown): { ledger_file: string; retrieval: string } | Record<string, never> {
+  if (typeof ledgerPath !== "string") return {};
+  const name = ledgerPath.slice(Math.max(ledgerPath.lastIndexOf("/"), ledgerPath.lastIndexOf("\\")) + 1);
+  return LEDGER_FILE_NAME.test(name) && name !== JOB_PACKET_FILE_NAME ? { ledger_file: name, retrieval: REVIEW_EXHAUSTED_LEDGER_POINTER } : {};
+}
+
+/**
+ * M32: the store reference of a packet in any shape it reaches a tool in: a lineage packet's `ledger_path`, or a pointer that
+ * already carries `ledger_file` (with `retrieval`): one this module compacted (the bare store name) or one `JobStore` persisted in
+ * `meta.json` (the whole store path). Compacting a pointer again therefore yields the same `ledger_file` and `retrieval`.
+ */
+function ledgerReference(details: unknown): { ledger_file: string; retrieval: string } | Record<string, never> {
+  if (details === null || typeof details !== "object") return {};
+  const { ledger_path: ledgerPath, ledger_file: ledgerFile } = details as Record<string, unknown>;
+  const fromPath = retrievalReference(ledgerPath);
+  return "ledger_file" in fromPath ? fromPath : retrievalReference(ledgerFile);
+}
+
+const REVIEW_EXHAUSTED_TIGHT_MESSAGE = "Review budget exhausted; ask the user.";
+const MAX_TIGHT_LINEAGE_ID_CHARS = 64;
+const MAX_TIGHT_REASON_CHARS = 32;
+const MAX_TIGHT_TEXT_CHARS = 160;
+const MAX_TIGHT_PATH_CHARS = 512;
+/** Mathematical JSON serialization bound of any 512-code-unit string (quotes included: up to 6 bytes per code unit, e.g. `\u0001`). */
+const MAX_TIGHT_PATH_JSON_BYTES = MAX_TIGHT_PATH_CHARS * 6 + 2;
+/** `JobStore`'s job-directory copy of a packet: never a lineage store name, so never a `ledger_file`. */
+const JOB_PACKET_FILE_NAME = "review-exhausted.json";
+const MAX_TIGHT_INELIGIBLE_REASONS = 16;
+/** Open blockers kept by the compact REVIEW_EXHAUSTED tiers, richest first; the full list stays in the durable lineage store. */
+const REVIEW_EXHAUSTED_BLOCKER_TIERS = [3, 1, 0] as const;
+const REVIEW_EXHAUSTED_RETRIEVAL_HINT = "Full packet: the lineage store lineage/<repo_key>.json in the plans directory (ledger_path when given).";
+/** Where `ledger_file` lives; short and constant, so even the smallest payload carries a complete, unclipped pointer. */
+const REVIEW_EXHAUSTED_LEDGER_POINTER = "<plans_dir>/lineage/<ledger_file>";
+/** A lineage store file name: a repository key (`git_`/`dir_` + 24 hex chars, 28 chars) plus `.json`; at most 34 chars in all. */
+const LEDGER_FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,28}\.json$/;
+/** The longest `ledger_file` `LEDGER_FILE_NAME` accepts, for the budget floor. */
+const LONGEST_LEDGER_FILE = `${"k".repeat(29)}.json`;
+
+function clipText(text: string, maxChars: number): string {
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
+}
+
+/**
+ * Tier 3: the smallest typed REVIEW_EXHAUSTED. Every field is bounded, and `ResponseBudget` reserves room for its longest form,
+ * so this payload ALWAYS fits: an exhausted review can never degrade into a generic OVERSIZED error. It always keeps an exact
+ * retrieval reference: the lineage ID plus the whole store file name (`ledger_file`, at most 34 chars), never a clipped path.
+ * Its details are the canonical pointer (`reviewExhaustedPointer`); `full_packet_path` is added only by the richer variant.
+ */
+function reviewExhaustedStub(error: Pick<StructuredError, "details">, withFullPacketPath = false) {
+  const { code, ...details } = reviewExhaustedPointer(error.details, withFullPacketPath);
+  return { error: { code, message: REVIEW_EXHAUSTED_TIGHT_MESSAGE, retryable: false, details } };
+}
+
+/** The longest `reviewExhaustedStub` without `full_packet_path` any packet can produce: the budget floor of every reply. */
+const LONGEST_REVIEW_EXHAUSTED_STUB = reviewExhaustedStub({
+  details: {
+    // Over-long values are shortened to the bound plus an ellipsis: the longest form the stub can carry.
+    lineage_id: "l".repeat(MAX_TIGHT_LINEAGE_ID_CHARS + 1), reason: "r".repeat(MAX_TIGHT_REASON_CHARS + 1),
+    ledger_path: `/${LONGEST_LEDGER_FILE}`,
+  },
+});
+
+/**
+ * M32: the floor of a REVIEW_EXHAUSTED reply: room for the canonical pointer WITH a whole `full_packet_path` of up to
+ * `MAX_TIGHT_PATH_JSON_BYTES`, in each of its last-resort shapes (a thrown error's stub, a job result with the delegation hard stop,
+ * an `orch_status` row). A reply that fits nothing in the caller's budget falls back to that pointer within this floor, so the path
+ * to the complete packet is never dropped for a tiny budget.
+ */
+const REVIEW_EXHAUSTED_FLOOR_BYTES = (() => {
+  const details = {
+    lineage_id: "l".repeat(MAX_TIGHT_LINEAGE_ID_CHARS + 1), reason: "r".repeat(MAX_TIGHT_REASON_CHARS + 1),
+    ledger_path: `/${LONGEST_LEDGER_FILE}`, full_packet_path: `/${"p".repeat(MAX_TIGHT_PATH_CHARS - 1)}`,
+  };
+  const pointer = reviewExhaustedPointer(details);
+  const shapes = [
+    reviewExhaustedStub({ details }, true),
+    { ...exhaustionStub("SANDBOX_POLICY_VIOLATION", false), result: { review_exhausted: pointer } },
+    { jobs: [{ result: { review_exhausted: pointer } }] },
+  ];
+  // The sample path is ASCII; a real one may serialize to up to `MAX_TIGHT_PATH_JSON_BYTES`.
+  return Math.max(...shapes.map((shape) => Buffer.byteLength(json(shape)))) + MAX_TIGHT_PATH_JSON_BYTES - (MAX_TIGHT_PATH_CHARS + 2);
+})();
+
+/** Tier 2: the compact packet: counts, budget, earned-round verdict and up to `blockerLimit` open blockers, plus a durable pointer. */
+function reviewExhaustedCompact(error: StructuredError, blockerLimit: number, withEarnedReasons: boolean): StructuredError {
+  const details = (error.details ?? {}) as Record<string, unknown>;
+  const core = reviewExhaustedCore(error) ?? { next_step: "ask_user", details_truncated: true };
+  const earned = details.earned_round as { status?: unknown; ineligible_because?: unknown } | undefined;
+  const blockers = Array.isArray(details.open_blockers) ? details.open_blockers as Array<Record<string, unknown>> : [];
+  const fingerprint = details.last_fingerprint;
+  return {
+    code: "REVIEW_EXHAUSTED", message: truncateUtf8(redactSecrets(error.message), 200).text, retryable: false,
+    failure_scope: error.failure_scope, safe_to_reroute: false,
+    details: {
+      ...core,
+      ...(earned && typeof earned.status === "string" ? {
+        earned_round: {
+          status: earned.status,
+          ...(withEarnedReasons && Array.isArray(earned.ineligible_because)
+            ? { ineligible_because: earned.ineligible_because.slice(0, MAX_TIGHT_INELIGIBLE_REASONS) } : {}),
+        },
+      } : {}),
+      ...(blockerLimit > 0 && blockers.length > 0 ? {
+        open_blockers: blockers.slice(0, blockerLimit).map((blocker) => ({
+          ...(typeof blocker.finding_id === "string" ? { finding_id: clipText(blocker.finding_id, MAX_TIGHT_LINEAGE_ID_CHARS) } : {}),
+          ...(typeof blocker.severity === "string" ? { severity: blocker.severity } : {}),
+          ...(typeof blocker.file === "string" ? { file: clipText(blocker.file, MAX_TIGHT_TEXT_CHARS) } : {}),
+          ...(typeof blocker.line === "number" ? { line: blocker.line } : {}),
+          ...(typeof blocker.description === "string" ? { description: clipText(blocker.description, MAX_TIGHT_TEXT_CHARS) } : {}),
+        })),
+      } : {}),
+      ...(typeof fingerprint === "string" ? { last_fingerprint: clipText(fingerprint, 80) } : {}),
+      // Without a whole path or an exact store file name, at least say where the packet lives.
+      ...(core.ledger_path !== undefined || core.ledger_file !== undefined ? {} : { retrieval: REVIEW_EXHAUSTED_RETRIEVAL_HINT }),
+    },
+  };
+}
+
+/**
+ * Stepwise REVIEW_EXHAUSTED payloads, richest first: the full escalation packet (tier 1), the compact packet with fewer and
+ * fewer open blockers (tier 2), then the minimal typed stub (tier 3) with its whole `full_packet_path`.
+ */
+function reviewExhaustedPayloads(error: StructuredError, extra: object): object[] {
+  return [
+    { ...extra, error: { ...error, ...errorSummary(error) } },
+    ...REVIEW_EXHAUSTED_BLOCKER_TIERS.map((limit) => ({ ...(limit > 0 ? extra : {}), error: reviewExhaustedCompact(error, limit, limit > 0) })),
+    reviewExhaustedStub(error, true),
+  ];
+}
+
+/** A thrown REVIEW_EXHAUSTED at any budget: the stepwise payloads, then the stub with `full_packet_path` within the floor (M32). */
+function reviewExhaustedReply(budget: ResponseBudget, error: StructuredError, extra: object): CallToolResult {
+  return budget.firstFittingOrFloor(reviewExhaustedPayloads(error, extra), reviewExhaustedStub(error, true), true);
 }
 
 const TIGHT_CAPABILITY_ALTERNATIVES = 3;
@@ -867,26 +1123,36 @@ function structuredResultCore(value: unknown): Record<string, string> | undefine
 /** The fields a caller needs to act on a status row even when optional details do not fit. */
 function statusJobCore(job: JobRecord) {
   const { job_id, status, contract_kind } = job;
-  const { contract, structured } = job.result ?? {};
+  const { contract, structured, review_exhausted: exhausted } = job.result ?? {};
   const core = structuredResultCore(structured);
   const structuredTruncated = structured !== undefined && (core === undefined || Object.keys(core).length !== Object.keys(structured as object).length);
   return {
     job_id, status, contract_kind, error: errorCore(job.error),
-    result: contract === undefined && structured === undefined ? undefined
-      : { contract, structured: core, ...(structuredTruncated ? { structured_truncated: true } : {}) },
+    // M32: the review that exhausted its lineage keeps the canonical pointer in every compacted row.
+    result: contract === undefined && structured === undefined && exhausted === undefined ? undefined : {
+      contract, structured: core, ...(structuredTruncated ? { structured_truncated: true } : {}),
+      ...(exhausted !== undefined ? { review_exhausted: reviewExhaustedPointer(exhausted) } : {}),
+    },
   };
 }
 
-function statusResult(result: JobRecord["result"], summaryBytes: number, structuredBytes: number) {
+/**
+ * A status row's result. With `exhaustedBytes`, a REVIEW_EXHAUSTED packet larger than that is replaced by its compact form, which
+ * keeps the canonical pointer (M32); without it the packet is kept whole.
+ */
+function statusResult(result: JobRecord["result"], summaryBytes: number, structuredBytes: number, exhaustedBytes?: number) {
   if (!result) return undefined;
   const { contract, structured, contract_errors, contract_repair, scope_violations, ...prose } = result;
   const summary = truncateUtf8(redactSecrets(prose.summary), summaryBytes);
   const structuredTruncated = structured !== undefined && Buffer.byteLength(json(structured)) > structuredBytes;
+  const exhausted = prose.review_exhausted;
+  const exhaustedCompacted = exhausted !== undefined && exhaustedBytes !== undefined && Buffer.byteLength(json(exhausted)) > exhaustedBytes;
   return {
     contract, structured: structuredTruncated ? structuredResultCore(structured) : structured,
     ...(structuredTruncated ? { structured_truncated: true } : {}),
     contract_errors, contract_repair, scope_violations,
     ...prose, summary: summary.text, truncated: prose.truncated || summary.truncated,
+    ...(exhaustedCompacted ? { review_exhausted: compactResultPacket(exhausted) } : {}),
   };
 }
 
@@ -1562,11 +1828,15 @@ function toPlanSubtasks(subtasks: Array<z.infer<typeof SUBTASK_INPUT>> = [], wor
       }
       return { from, part };
     });
+    if (subtask.delta_review !== undefined && typeof subtask.delta_review !== "boolean") {
+      throw invalidInputError(`subtasks[${index}].delta_review must be the JSON boolean true or false.`, undefined, { delta_review: true });
+    }
     const requires = toRequires(subtask.requires);
     return {
       id: id!, title: title?.trim() ? title : id!, task_type: task_type!,
       mode, isolation, shards, depends_on, scope, acceptance, output, inputs, cwd_from, prompt,
       ...(subtask.complexity === undefined ? {} : { complexity: subtask.complexity }),
+      ...(subtask.delta_review === undefined ? {} : { delta_review: subtask.delta_review }),
       ...(requires ? { requires } : {}),
       ...tournamentOptions(subtask, `subtasks[${index}]`),
       ...(Object.values(overrideFields).some((value) => value !== undefined) ? { override: overrideFields } : {}),
@@ -1826,7 +2096,9 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       budget = new ResponseBudget(Math.min(config.defaults.max_mcp_output_bytes, byteCap));
       return await action(config, budget, ignored);
     } catch (cause) {
-      return budget.result({ ...ignored, error: asStructuredError(cause) }, true);
+      const error = asStructuredError(cause);
+      if (error.code === "REVIEW_EXHAUSTED") return reviewExhaustedReply(budget, error, ignored);
+      return budget.result({ ...ignored, error }, true);
     }
   }
 
@@ -2213,6 +2485,8 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       // A capability refusal is already typed and plan-local: its alternatives were filtered by the runner, so nothing is probed or
       // re-derived here, and no delegation-wide state is attached to it.
       if (error.code === "CAPABILITY_MISMATCH") return budget.firstFitting(capabilityMismatchPayloads(error, ignored), true);
+      // An exhausted review lineage is typed at every budget: full packet, compact packet, then the minimal stub.
+      if (error.code === "REVIEW_EXHAUSTED") return reviewExhaustedReply(budget, error, ignored);
       if (scope === "job" || error.suggested_alternatives?.length) {
         return budget.result({ ...ignored, error: { ...error, ...errorSummary(error) } }, true);
       }
@@ -2342,7 +2616,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       // Drop prose before structured results, then fall back to identifiers and decisive fields if needed.
       let compact: object[] | undefined;
       const compactItems = () => compact ??= candidates.map((job, index) => ({
-        ...rendered[index], result: statusResult(job.result, 0, STATUS_STRUCTURED_BYTES),
+        ...rendered[index], result: statusResult(job.result, 0, STATUS_STRUCTURED_BYTES, STATUS_STRUCTURED_BYTES),
       }));
       let tight: object[] | undefined;
       const tightItems = () => tight ??= candidates.map((job, index) => tightJobSummary(job, rendered[index], {
@@ -2425,7 +2699,23 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         const items = getItems();
         if (fitsStatusPage(items)) return deliver(items);
       }
-      return budget.result({ ...(delegation ? { delegation: { state: delegation.state } } : {}), error: OVERSIZED_ERROR }, true);
+      const delegationState = delegation ? { delegation: { state: delegation.state } } : {};
+      // M32: even when no row fits, a review that exhausted its lineage is reported by its canonical pointer, never as OVERSIZED.
+      const exhaustedJobs = enriched.filter((job) => job.result?.review_exhausted !== undefined);
+      if (exhaustedJobs.length > 0) {
+        const pointerRow = (job: JobRecord) => ({
+          job_id: job.job_id, status: job.status, result: { review_exhausted: reviewExhaustedPointer(job.result!.review_exhausted) },
+        });
+        const first = exhaustedJobs[0];
+        const omitted = (shown: number) => (jobs.length > shown ? { omitted_jobs: jobs.length - shown } : {});
+        return budget.firstFittingOrFloor([
+          { ...delegationState, jobs: exhaustedJobs.map(pointerRow), ...omitted(exhaustedJobs.length), truncated: true },
+          { ...delegationState, jobs: [pointerRow(first)], ...omitted(1), truncated: true },
+        ],
+        // Within the REVIEW_EXHAUSTED floor, so this last step always fits, whole full_packet_path included.
+        { jobs: [{ result: { review_exhausted: reviewExhaustedPointer(first.result!.review_exhausted) } }] });
+      }
+      return budget.result({ ...delegationState, error: OVERSIZED_ERROR }, true);
     }
     /** The event an omitted job would be reported for: its last change, or (terminal waits) the moment it finished. */
     function relevantSeq(result: WaitForStatusResult, job: JobRecord): number | undefined {
@@ -2687,6 +2977,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       });
     } catch (cause) {
       const error = asStructuredError(cause);
+      if (error.code === "REVIEW_EXHAUSTED") return reviewExhaustedReply(budget, error, ignored);
       return budget.firstFitting([{ ...ignored, error }, { error: errorCore(error) }], true);
     }
     if (result.stage?.ok && result.integration_id !== undefined && targetCwd !== undefined) {

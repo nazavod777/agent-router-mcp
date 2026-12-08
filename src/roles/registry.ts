@@ -158,8 +158,13 @@ const ROLE_ALIASES: Record<string, string> = {
   devops_terminal: "devops",
   ops_diagnosis: "devops",
   release_validation: "review",
+  // Common names hosts use for the review stage of a workflow and for a strict review pass; both are the review role.
+  code_review: "review",
+  review_strict: "review",
   coherence: "second_opinion",
   synthesis: "second_opinion",
+  bugfix: "debugging",
+  investigation: "root_cause",
 };
 
 export function resolveRoleId(taskType: string): string {

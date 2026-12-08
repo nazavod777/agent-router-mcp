@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ClaudeAdapter } from "../../src/adapters/claude.js";
-import { CodexAdapter, toStrictCodexOutputSchema } from "../../src/adapters/codex.js";
+import { CodexAdapter, nativeSubagentArgs, toStrictCodexOutputSchema } from "../../src/adapters/codex.js";
 import { DshAdapter } from "../../src/adapters/dsh.js";
 import { CopilotAdapter, KimiAdapter } from "../../src/adapters/ecosystem.js";
 import { GeminiAdapter } from "../../src/adapters/gemini.js";
@@ -17,6 +17,8 @@ import { CursorAdapter, FxAdapter, KiroAdapter, MuseAdapter } from "../../src/ad
 import type { HarnessConfig } from "../../src/config/schema.js";
 import { DRIVER_KINDS } from "../../src/drivers.js";
 import { contractJsonSchema } from "../../src/runtime/contracts.js";
+import { JobStore } from "../../src/runtime/job-store.js";
+import type { JobRecord } from "../../src/types.js";
 import { installStubClis, type StubCliEnvironment } from "./helpers/stub-clis.js";
 import type { DriverKind, RunMode } from "../../src/types.js";
 
@@ -534,8 +536,15 @@ describe("codex --output-schema", () => {
     const written = JSON.parse(readFileSync(file, "utf8"));
     expect(written).toEqual(toStrictCodexOutputSchema(contractJsonSchema("verdict")));
     expect(written).not.toHaveProperty("$schema");
-    expect(written).toMatchObject({ additionalProperties: false, required: ["decision", "reasons", "must_fix", "spec_gaps", "extra_scope"] });
-    expect(written.properties.must_fix.items.required).toEqual(["id", "requirement_id", "file", "line", "description", "severity", "blocking"]);
+    expect(written).toMatchObject({
+      additionalProperties: false,
+      required: ["decision", "reasons", "must_fix", "spec_gaps", "extra_scope", "advisories", "closed", "verification"],
+    });
+    const itemFields = ["id", "requirement_id", "file", "line", "description", "severity", "blocking", "finding_id", "provenance", "evidence"];
+    expect(written.properties.must_fix.items.required).toEqual(itemFields);
+    // v2 optional fields stay union-free apart from the strict "may be null" wrapper.
+    expect(written.properties.advisories.anyOf[0].items.required).toEqual(itemFields);
+    expect(written.properties.verification.anyOf[0]).toMatchObject({ additionalProperties: false, required: ["executed", "not_run"] });
   });
 
   it("omits the flag and writes no schema file for the judge contract, whose per_candidate map strict mode cannot express", async () => {
@@ -544,5 +553,57 @@ describe("codex --output-schema", () => {
     expect(invocation.args).not.toContain("--output-schema");
     expect(invocation.tempFiles).toEqual([invocation.outputFile]);
     expect(existsSync(join(input.jobDir, "output-schema.json"))).toBe(false);
+  });
+});
+
+describe("Claude F4: codex native subagent off-switch for an unprobed version", () => {
+  const OFF: NativeSubagentsControl = { policy: "off", maxDepth: 3 };
+
+  it("emits both the modern and the legacy off-switch while the version is unknown, so an old CLI is switched off too", () => {
+    const both = ["-c", "agents.enabled=false", "-c", "features.multi_agent=false"];
+    expect(nativeSubagentArgs(OFF)).toEqual(both);
+    expect(nativeSubagentArgs({ policy: "cli_limit", maxDepth: 0 })).toEqual(both);
+    expect(nativeSubagentArgs(OFF, "codex-cli (no version)")).toEqual(both);
+    expect(nativeSubagentArgs({ ...OFF, discoveredKeys: ["features.multi_agent_v2.enabled"] }))
+      .toEqual([...both, "-c", "features.multi_agent_v2.enabled=false"]);
+  });
+
+  it("negative control: a known version keeps exactly its own off-switch", () => {
+    expect(nativeSubagentArgs(OFF, "codex-cli 0.172.0")).toEqual(["-c", "agents.enabled=false"]);
+    expect(nativeSubagentArgs(OFF, "codex-cli 0.160.0")).toEqual(["-c", "agents.enabled=false"]);
+    expect(nativeSubagentArgs(OFF, "codex-cli 0.150.2")).toEqual(["-c", "features.multi_agent=false"]);
+    expect(nativeSubagentArgs({ policy: "cli_limit", maxDepth: 1 })).toEqual([]);
+  });
+});
+
+describe("Codex F9: an unsettled lineage never writes structured.json", () => {
+  const LARGE_VERDICT = { decision: "approve", notes: "n".repeat(20 * 1024) };
+  const record = (jobId: string, extra: Partial<JobRecord> = {}): JobRecord => ({
+    job_id: jobId, status: "completed", created_at: new Date().toISOString(), warnings: [],
+    result: { summary: "Reviewed", truncated: false, total_output_bytes: 8, exit_code: 0, duration_ms: 1, contract: "valid", structured: LARGE_VERDICT },
+    ...extra,
+  } as JobRecord);
+
+  it("keeps only the summary in meta.json for lineage_settlement incomplete, even over 16 KiB", async () => {
+    const store = new JobStore(join(root, "f9-runs"));
+    await store.initialize("job-unsettled");
+    const job = record("job-unsettled", { lineage_settlement: "incomplete" });
+    const before = structuredClone(job);
+    await store.persistJobMeta(job);
+    expect(job).toEqual(before);
+    const dir = store.getJobDir("job-unsettled");
+    expect(existsSync(join(dir, "structured.json"))).toBe(false);
+    const raw = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) as JobRecord;
+    expect(raw.result?.structured).toEqual({ decision: "approve", structured_omitted: true });
+    expect(raw.lineage_settlement).toBe("incomplete");
+    await expect(store.readStructured("job-unsettled")).resolves.toBeUndefined();
+  });
+
+  it("negative control: a settled job still offloads the same verdict to structured.json", async () => {
+    const store = new JobStore(join(root, "f9-runs"));
+    await store.initialize("job-settled");
+    await store.persistJobMeta(record("job-settled"));
+    expect(existsSync(join(store.getJobDir("job-settled"), "structured.json"))).toBe(true);
+    await expect(store.readStructured("job-settled")).resolves.toEqual(LARGE_VERDICT);
   });
 });

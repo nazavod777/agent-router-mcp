@@ -151,6 +151,11 @@ export interface AdapterStreamParser {
   pushLine(line: string): void;
   /** Optional: rewrite a raw stdout line before it is persisted to stdout.log (e.g. drop bulky tool_result bodies). */
   sanitizeLogLine?(line: string): string;
+  /**
+   * Optional: the log line still owed for lines `sanitizeLogLine` suppressed (a repeat count), or undefined when none is
+   * pending. The runner calls it once when stdout ends and appends the result as the last line of stdout.log.
+   */
+  flushLogSummary?(): string | undefined;
   /** Called after child exits and streams close. */
   finish(input: FinishParseInput): ParsedAdapterResult;
   /** Bounded, not-yet-sanitized snapshot of what the CLI did so far; callable at any time, even after a failed run. */
@@ -182,6 +187,13 @@ export interface StreamParserOptions {
   cwd?: string;
   /** The job's run mode; confinement classifications only apply to the readonly profile. */
   mode?: RunMode;
+  /**
+   * The environment the CLI process is spawned with. A parser that attributes a notice to the CLI's effective config (for
+   * example its config directory) derives that identity from this job's environment, never from the server's own.
+   */
+  env?: NodeJS.ProcessEnv;
+  /** The CLI's effective config file, when the caller already resolved it; takes precedence over `env`. */
+  configPath?: string;
 }
 
 export interface CliAdapter {

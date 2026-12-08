@@ -39,8 +39,9 @@ export interface DeadlineTimerOptions {
   /** Recent tool steps of the job; read only when a soft deadline is reached on a streaming job. */
   toolTrail?: () => DeadlineState["toolTrail"];
   /**
-   * Buffered write jobs only: verifies, from the checkout itself, whether the job edited anything since the previous call and
-   * records that as productive progress. Called once at spawn (the baseline) and before every deadline evaluation.
+   * Write jobs (buffered and streaming alike): verifies, from the checkout itself, whether the job edited anything since the
+   * previous call and records that as productive progress. Called once at spawn and before every deadline evaluation that could
+   * still extend, so a streaming job's shell edits (`sed -i`, `cat >`, a script) are seen even though no edit tool reported them.
    */
   probeProgress?: () => Promise<void>;
   onExtend: (progress: TimeoutProgress) => void;
@@ -142,6 +143,15 @@ export class DeadlineTimer {
       maxExtensions: maxExtensions(this.policy),
       ...(lastSignal === undefined ? {} : { lastActivityMsAgo: Math.max(0, Math.round(now - lastSignal)) }),
     };
+  }
+
+  /**
+   * Whether a write-progress probe could still justify an extension right now: the job has a probe and an extension gate, is not
+   * strict, auto-extends, the timer runs, and at least one allowed extension (`max_extensions`, bounded by the hard cap) is left.
+   * The runner gates its pre-spawn baseline and shell-triggered probes on this, exactly like the timer gates its own.
+   */
+  canProbeForExtension(): boolean {
+    return !this.stopped && this.needsProgressProbe() && this.canStillExtend(this.now());
   }
 
   /** Idle seconds that actually apply to this job (0 when idle detection is off or does not fit the CLI). */
@@ -248,9 +258,9 @@ export class DeadlineTimer {
     }
   }
 
+  /** A probe only feeds the write-extension gate: none runs for a job without one, or whose soft limit can never move. */
   private needsProgressProbe(): boolean {
-    return this.options.probeProgress !== undefined && this.policy.extensionGate !== undefined && this.policy.outputMode === "buffered" &&
-      !this.policy.strict && this.policy.autoExtend;
+    return this.options.probeProgress !== undefined && this.policy.extensionGate !== undefined && !this.policy.strict && this.policy.autoExtend;
   }
 
   /**

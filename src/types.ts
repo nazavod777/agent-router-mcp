@@ -114,8 +114,13 @@ export type ArtifactStatus = "complete" | "incomplete" | "failed";
 export type ContractKind = "findings" | "verdict" | "patch_report" | "plan" | "judge";
 /** Result of checking a job's output against its contract. */
 export type ContractStatus = "valid" | "invalid" | "missing";
-/** The kind of unproductive behaviour the stall detector recognised. */
-export type StallPattern = "repeated_action_outcome" | "repeated_error" | "alternating_loop" | "progressless_monologue";
+/**
+ * The kind of unproductive behaviour the stall detector recognised. `polling_wait` is the runner's own diagnostic: a polling
+ * shell command (`sleep`, `pgrep`, `watch`, a `while` loop) kept running or repeating without any owned file change.
+ */
+export type StallPattern = "repeated_action_outcome" | "repeated_error" | "alternating_loop" | "progressless_monologue" | "polling_wait";
+/** Why a job runs on another route than the one its plan item (or its parent job) named; `selection_source` is unchanged by it. */
+export type OverrideReason = "user_override" | "continuation_model_switch" | "fallback_reroute" | "plan_mismatch";
 
 export type StallSignal = {
   pattern: StallPattern;
@@ -316,6 +321,75 @@ export interface JobResult {
   access_denials?: AccessDenial[];
   /** Concise next-step advice built from `access_denials`. */
   remediation?: string;
+  /** Evidence class of a verdict result: the reviewer ran checks, could not run some, or did not say. */
+  approval_evidence?: ApprovalEvidenceClass;
+  /** Repository paths a shared-checkout write job changed (normalized, forward slashes). */
+  touched_paths?: string[];
+  /** Redacted, bounded excerpt of the diff a shared-checkout write job produced. */
+  diff_excerpt?: string;
+  /** The full REVIEW_EXHAUSTED escalation packet when THIS review's outcome exhausted its lineage (the verdict is kept too). */
+  review_exhausted?: ReviewExhaustedDetails;
+}
+
+/** Evidence class of a verdict (see `verdictApprovalEvidence`). */
+export type ApprovalEvidenceClass = "verified" | "unverified" | "unspecified";
+
+/** Why a review lineage stopped without an approval. */
+export type LineageExhaustedReason = "budget_exhausted" | "no_op_repair" | "stalled" | "confirmation_failed";
+
+/** Whether a lineage earned its single confirmation round after the base review budget. */
+export type EarnedRoundStatus = "not_evaluated" | "eligible" | "used" | "ineligible";
+
+/** One reviewer of an exhausted lineage, as reported in a REVIEW_EXHAUSTED escalation packet. */
+export type ReviewExhaustedReviewerSummary = {
+  round: number;
+  job_id: string;
+  subtask_id?: string;
+  harness: string;
+  model: string;
+  vendor?: string;
+  decision?: string;
+  contract?: string;
+};
+
+/** Structured `details` of a REVIEW_EXHAUSTED error: everything the user needs to decide the next step. */
+export interface ReviewExhaustedDetails {
+  lineage_id: string;
+  reason: LineageExhaustedReason;
+  rounds_used: number;
+  base_rounds: number;
+  ceiling: number;
+  earned_round: {
+    status: EarnedRoundStatus;
+    ineligible_because: string[];
+  };
+  blockers_per_round: number[];
+  closed_per_round: number[];
+  open_blockers: Array<{
+    finding_id: string;
+    severity: string;
+    file?: string;
+    line?: number;
+    requirement_id?: string;
+    description: string;
+    grounded: boolean;
+  }>;
+  /** Fingerprint of the last reviewed artifact version; `"unavailable"` when the lineage never recorded one. */
+  last_fingerprint: string;
+  reviewers: ReviewExhaustedReviewerSummary[];
+  /** Absolute path of the durable lineage store holding the full packet (attached on read, never persisted). */
+  ledger_path?: string;
+  /**
+   * Set on a packet carried by a job result that was cut to its byte bound (long descriptions shortened, blockers or reviewers
+   * capped); the complete packet is in `ledger_path` and, when it could be saved, in `full_packet_path`.
+   */
+  details_truncated?: boolean;
+  /** Open blockers the packet had before it was cut (present only when `details_truncated`). */
+  open_blockers_total?: number;
+  /** Job-directory copy of the complete packet (`review-exhausted.json`), when a cut packet's full copy was saved. */
+  full_packet_path?: string;
+  /** An exhausted lineage is never approved automatically: the host asks the user. */
+  next_step: "ask_user";
 }
 
 /** Live timeout state of a job; `effective_sec` grows when activity-based extensions are granted. */
@@ -348,7 +422,17 @@ export interface JobRecord {
   mode: RunMode;
   isolation: IsolationMode;
   security_guarantee: SecurityGuarantee;
+  /** Canonical role id (aliases resolved, lower case). */
   role?: string;
+  /** The role exactly as the caller passed it; present only when it differs from the canonical `role`. */
+  role_requested?: string;
+  /** Why the route differs from the planned or inherited one; absent when the job runs the route it was given. */
+  override_reason?: OverrideReason;
+  /**
+   * The orchestrator process that owns this job while it is queued or running: its PID and a non-reversible host id. Lets a
+   * later process prove a persisted `running` job orphaned (owner and CLI gone) before it marks it failed.
+   */
+  owner?: { pid: number; host_id: string };
   label?: string;
   plan_id?: string;
   subtask_id?: string;
@@ -396,6 +480,17 @@ export interface JobRecord {
   selection_source?: SelectionSource;
   /** Set while the job is close to one of its budgets. */
   budget_pressure?: BudgetPressure;
+  /** Repo-scoped review lineage (`LineageLedger`) the job was linked to as author, repair or reviewer. */
+  lineage_id?: string;
+  /** EVERY review lineage the job was bound to (a multi-artifact review holds several); `lineage_id` is the first. */
+  lineage_ids?: string[];
+  /** Generation of `lineage_id` a write job was linked in (its integration is gated against that review cycle only). */
+  lineage_generation?: number;
+  /**
+   * Set when the job's durable lineage accounting (a verdict's round outcome, a write's lineage link) could not be written: the
+   * job is failed closed, so its verdict or candidate is never consumed downstream unaccounted.
+   */
+  lineage_settlement?: "incomplete";
 }
 
 export type NativeSubagentsState = "enabled" | "disabled_by_config" | "disabled_by_invocation" | "disabled_by_policy" | "unknown";

@@ -3,7 +3,9 @@ import { basename, dirname, join, posix, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { inspectClaudeReadonlyForwardedEnv } from "../adapters/claude.js";
-import { codexSupportsAgentsEnabled, codexWindowsWarnings } from "../adapters/codex.js";
+import {
+  CODEX_MULTI_AGENT_NOTICE_ID, codexConfigNoticeHealth, codexSupportsAgentsEnabled, codexWindowsWarnings, type CodexConfigNoticeHealth,
+} from "../adapters/codex.js";
 import { AdapterRegistry } from "../adapters/registry.js";
 import { discoverAllCliLimits, type CliLimits } from "../config/cli-limits.js";
 import type { DiscoveryEnvironment, DiscoveryHints } from "../discovery/index.js";
@@ -291,15 +293,57 @@ export function codexMigrationHints(
     const subject = `Codex harness ${harness}: your Codex config still sets the deprecated \`[features].multi_agent\`${files}. `;
     if (!codexSupportsAgentsEnabled(version)) {
       return [`${subject}Codex ${version} predates \`[agents].enabled\` (added in 0.160.0), so keep the legacy key for now and migrate after upgrading Codex. ` +
-        `${CLI_NAME} does not edit your Codex config; per-job runs use \`-c features.multi_agent=false\` on this release.`];
+        `${CLI_NAME} does not edit your Codex config; on this release a job passes \`-c features.multi_agent=false\` ${PER_JOB_OFF_SWITCH_SCOPE}.`];
     }
     const hasAgentsEnabled = limits.discovered_keys.includes("agents.enabled");
     const action = hasAgentsEnabled
       ? "Remove the legacy key; your existing `[agents].enabled` value already takes precedence and stays as it is."
       : "Replace it with `[agents]` and `enabled = true` (or `false`, matching the old value) in the same file.";
     return [`${subject}${action} ` +
-      `${CLI_NAME} does not edit your Codex config; per-job runs already use \`-c agents.enabled=false\` on current Codex releases.`];
+      `${CLI_NAME} does not edit your Codex config; on current Codex releases a job passes \`-c agents.enabled=false\` ${PER_JOB_OFF_SWITCH_SCOPE}.`];
   });
+}
+
+/** When `nativeSubagentArgs` adds the per-job subagent off-switch; a plain `cli_limit` depth above 0 never adds it. */
+const PER_JOB_OFF_SWITCH_SCOPE =
+  "only when native subagents are switched off for it (`native_subagents = \"off\"` or a subagent depth of 0), " +
+  "never for a `cli_limit` run with a depth above 0";
+
+/** The config file a registry fingerprint (`config:<path>`) is about, resolved so it compares with `config_files`. */
+function noticeConfigFile(fingerprint: string): string {
+  return resolve(fingerprint.replace(/^config:/, ""));
+}
+
+/**
+ * One hint per known Codex config notice this process has seen while running jobs, except a `[features].multi_agent`
+ * notice about a config file listed in `coveredConfigFiles` (the file-based migration hint already names that file).
+ */
+export function codexConfigNoticeHints(
+  notices: readonly CodexConfigNoticeHealth[] = codexConfigNoticeHealth(),
+  coveredConfigFiles: ReadonlySet<string> = new Set(),
+): string[] {
+  return notices
+    .filter(({ id, fingerprint }) => !(id === CODEX_MULTI_AGENT_NOTICE_ID && coveredConfigFiles.has(noticeConfigFile(fingerprint))))
+    .map(({ fingerprint, notice, occurrences }) =>
+      `Codex printed a config notice in ${occurrences} job(s) for ${noticeConfigFile(fingerprint)}: ${notice}`);
+}
+
+/**
+ * Doctor's Codex config advice. `doctor` runs in its own process, so the source of truth is the Codex config file itself
+ * (`codexMigrationHints`, from the discovered CLI limits); notices recorded by jobs of this same process are merged in only
+ * when they add something, never as a second hint about a file the migration hint already covers.
+ */
+export function codexDoctorHints(
+  harnesses: ReadonlyArray<{ harness: string; driver: string; version?: string }>,
+  cliLimits: Readonly<Record<string, CliLimits | undefined>>,
+  notices: readonly CodexConfigNoticeHealth[] = codexConfigNoticeHealth(),
+): string[] {
+  const covered = new Set(harnesses.flatMap(({ harness, driver }) => {
+    const limits = cliLimits[harness];
+    if (driver !== "codex" || !limits?.deprecated_keys?.includes(DEPRECATED_CODEX_MULTI_AGENT_KEY)) return [];
+    return limits.config_files.map((file) => resolve(file));
+  }));
+  return [...codexMigrationHints(harnesses, cliLimits), ...codexConfigNoticeHints(notices, covered)];
 }
 
 export function discoveryHintLine(hints: DiscoveryHints): string | undefined {
@@ -327,7 +371,7 @@ export async function runDoctorCommand(args: string[], mcpContext: InstallContex
     enabled_model_count: Object.values(config.models).filter((model) => model.harness === id && model.enabled).length,
   })));
   const diagnostics = [...configDiagnostics(config), ...customWrapperWarnings(harnesses, config)];
-  const migrationHints = codexMigrationHints(harnesses, cliLimits);
+  const migrationHints = codexDoctorHints(harnesses, cliLimits);
   const hints = await discoveryHints(config, {
     homeDir: mcpContext.homeDir, env: mcpContext.env as NodeJS.ProcessEnv, platform: mcpContext.platform, cwd: mcpContext.cwd,
     ...options.discovery,

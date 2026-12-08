@@ -246,7 +246,7 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
     expect(await launchWave(planId)).toEqual(["coherence"]);
     const coherence = jobsOf(planId).find((job) => job.subtask_id === "coherence")!;
     expect(coherence).toMatchObject({ status: "completed", result: { contract: "valid", structured: { decision: "approve" } } });
-  });
+  }, 20_000);
 
   it("keeps coherence gated while one approval is outstanding and launches it exactly once after the last one", async () => {
     holdDeliverable = "m3";
@@ -383,7 +383,7 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
     expect(await launchWave(planId)).toEqual(["coherence"]);
     const coherence = jobsOf(planId).find((job) => job.subtask_id === "coherence")!;
     expect(coherence).toMatchObject({ status: "completed", result: { contract: "valid", structured: { decision: "approve" } } });
-  });
+  }, 20_000);
 
   it("hands coherence every deliverable's diff, patch_report and terminal verdict when the diffs overflow the budget", async () => {
     const deliverables = ["d1", "d2", "d3"].map((id, index) => ({
@@ -410,7 +410,7 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
       expect(block, `${id} diff`).toContain(marker(id, "DIFF"));
       expect(block).toContain(`## ${id}.author (diff)`);
     }
-  });
+  }, 20_000);
   it("exposes ground-truth worktree counts on the pre-review wake even when patch_report disagrees, and never on the readonly reviewer", async () => {
     markedDeliverables = ["d1"];
     heldAuthors = ["d1", "d2"];

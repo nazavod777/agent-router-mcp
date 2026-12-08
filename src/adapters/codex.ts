@@ -22,6 +22,7 @@ import {
   asString,
   classifiedFailure,
   compactUsage,
+  contentRefusalKind,
   degradedOrParseError,
   execProbe,
   harnessLookup,
@@ -30,6 +31,7 @@ import {
   isForbiddenSandboxConfigOverride,
   isObject,
   isExplicitEffort,
+  looksLikeContentRefusal,
   mapEffortWith,
   PARSER_BUFFER_LIMIT_BYTES,
   probeBinaryAndVersion,
@@ -115,7 +117,127 @@ const KNOWN_MULTI_AGENT_NOTICES: ReadonlySet<string> = new Set([
  * setting (backticks and whitespace layout ignored). Any extra sentence, HTTP 429, or login/auth error makes it a real error.
  */
 export function isCodexConfigNotice(message: string): boolean {
-  return KNOWN_MULTI_AGENT_NOTICES.has(message.replaceAll("`", "").replace(/\s+/g, " ").trim());
+  return KNOWN_MULTI_AGENT_NOTICES.has(normalizeConfigNotice(message));
+}
+
+/** Backticks dropped and whitespace collapsed: two printings of one notice compare equal. */
+function normalizeConfigNotice(message: string): string {
+  return message.replaceAll("`", "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * The one diagnostic identity of the `[features].multi_agent` deprecation: its short and long printings are the same
+ * notice, so both count under this id.
+ */
+export const CODEX_MULTI_AGENT_NOTICE_ID = "codex.features.multi_agent.deprecated";
+
+/** The stable diagnostic id of a known Codex config notice, or undefined for anything else. */
+export function codexConfigNoticeId(message: string): string | undefined {
+  return isCodexConfigNotice(message) ? CODEX_MULTI_AGENT_NOTICE_ID : undefined;
+}
+
+/** Most distinct (config fingerprint, notice id) pairs the process-wide registry keeps; the oldest pair is dropped first. */
+const MAX_CONFIG_NOTICE_ENTRIES = 16;
+
+/** One known Codex config notice as seen by this process, for `doctor` and other health views. */
+export interface CodexConfigNoticeHealth {
+  /** The notice's stable diagnostic id (`CODEX_MULTI_AGENT_NOTICE_ID`), shared by all its printings. */
+  id: string;
+  /** Which Codex config the notice is about: `config:<path of config.toml>`. */
+  fingerprint: string;
+  /** The longest printing seen, normalized, redacted and clipped. */
+  notice: string;
+  /** How many Codex jobs of this process printed it. */
+  occurrences: number;
+}
+
+/**
+ * Known config notices (the `[features].multi_agent` deprecation) per config fingerprint. Codex prints the notice on every
+ * run while the user's config keeps the legacy key; it is never a job warning, only counted here for health views
+ * (`doctor` reads the config file itself as well). Bounded; insertion order is age.
+ */
+const configNoticeRegistry = new Map<string, CodexConfigNoticeHealth>();
+
+/** Counts one job's sighting of a known notice under its id; the longest printing is kept as the example text. */
+function recordConfigNotice(fingerprint: string, id: string, notice: string): void {
+  const key = `${fingerprint}\u0000${id}`;
+  const existing = configNoticeRegistry.get(key);
+  if (existing) {
+    existing.occurrences += 1;
+    if (notice.length > existing.notice.length) existing.notice = notice;
+    return;
+  }
+  configNoticeRegistry.set(key, { id, fingerprint, notice, occurrences: 1 });
+  while (configNoticeRegistry.size > MAX_CONFIG_NOTICE_ENTRIES) {
+    const oldest = configNoticeRegistry.keys().next();
+    if (oldest.done) break;
+    configNoticeRegistry.delete(oldest.value);
+  }
+}
+
+/** Known Codex config notices seen by this process, oldest first; copies, so callers cannot change the registry. */
+export function codexConfigNoticeHealth(): CodexConfigNoticeHealth[] {
+  return [...configNoticeRegistry.values()].map((entry) => ({ ...entry }));
+}
+
+/** Forgets every recorded config notice (tests, or a health view that starts over). */
+export function resetCodexConfigNotices(): void {
+  configNoticeRegistry.clear();
+}
+
+/** The fingerprint config notices are deduplicated by: the Codex config file they are about. */
+export function codexConfigNoticeFingerprint(env: NodeJS.ProcessEnv = process.env): string {
+  return `config:${codexConfigPath(env)}`;
+}
+
+/** Punctuation and symbols at either end of a word (`risk.`, `error:`, `(attempt`); inner ones such as `1.5` stay. */
+const EDGE_PUNCTUATION = /^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu;
+
+/** A minus sign (ASCII or U+2212) directly before a digit, after any other leading punctuation: `-1`, `(-1`, `−2`. */
+const LEADING_NUMBER_SIGN = /^[\p{P}\p{S}]*?[-−](?=\d)/u;
+
+/** One refusal word without its edge punctuation; the minus sign of a negative number is part of the number and stays. */
+function refusalWord(word: string): string {
+  const bare = word.replace(EDGE_PUNCTUATION, "");
+  return bare !== "" && LEADING_NUMBER_SIGN.test(word) ? `-${bare}` : bare;
+}
+
+/**
+ * A refusal message reduced to the words that identify it: lower case, no quotes or backticks, and no punctuation at the
+ * edge of a word, so line breaks, spacing and a final period never matter but `rule 1`, `rule 10` and `rule -1` stay
+ * different words.
+ */
+function refusalTokens(message: string): string[] {
+  return message.toLowerCase().replace(/[`"']/g, "").split(/\s+/)
+    .map(refusalWord)
+    .filter((word) => word !== "");
+}
+
+/** True when `needle` is a non-empty run of whole consecutive words of `haystack`. */
+function containsWordRun(haystack: readonly string[], needle: readonly string[]): boolean {
+  if (needle.length === 0 || needle.length > haystack.length) return false;
+  for (let start = 0; start + needle.length <= haystack.length; start += 1) {
+    if (needle.every((word, offset) => haystack[start + offset] === word)) return true;
+  }
+  return false;
+}
+
+/**
+ * The earlier transient errors worth a warning next to a terminal failure. Codex reports one refusal as an `error` event
+ * and again as `turn.failed` (or only on stderr after a generic `turn.failed`), so a transient refusal is dropped as an
+ * echo only when it IS the terminal refusal: its words equal a terminal refusal's, or appear as a whole run of words inside
+ * one (the terminal message wraps the same flag text). A refusal of the same kind with a different message, and every
+ * other transient error, stays.
+ */
+function transientWithoutRefusalEcho(transient: readonly string[], terminalEvidence: readonly string[]): readonly string[] {
+  const terminalRefusals = terminalEvidence.filter(looksLikeContentRefusal).map((text) => ({ words: refusalTokens(text), kind: contentRefusalKind(text) }));
+  if (terminalRefusals.length === 0) return transient;
+  return transient.filter((message) => {
+    if (!looksLikeContentRefusal(message)) return true;
+    const words = refusalTokens(message);
+    const kind = contentRefusalKind(message);
+    return !terminalRefusals.some((terminal) => terminal.kind === kind && containsWordRun(terminal.words, words));
+  });
 }
 
 /** First Codex release whose `-c agents.enabled=false` switches subagents off; earlier ones know only `features.multi_agent`. */
@@ -229,7 +351,7 @@ class CodexStreamParser implements AdapterStreamParser {
   private lastAgentMessage = "";
   private readonly terminalErrors = new BoundedMessages();
   private readonly transientErrors = new BoundedMessages();
-  /** Deduplicated config notices (deprecations): reported as warnings, never as errors. */
+  /** Ids of the known config notices (deprecations) this job printed; never errors, never job warnings. */
   private readonly configNotices = new Set<string>();
   private readonly actionEvents = new BoundedEventQueue<NormalizedActionEvent>();
   private readonly assistantTurns = new BoundedEventQueue<AssistantTurnEvent>();
@@ -238,7 +360,7 @@ class CodexStreamParser implements AdapterStreamParser {
   /** Count of successful file edits, used as each edit's revision so distinct edits never look like one repeated action. */
   private editSeq = 0;
 
-  constructor(extraSecrets: string[] = []) {
+  constructor(extraSecrets: string[] = [], private readonly noticeFingerprint = codexConfigNoticeFingerprint()) {
     this.tracker = new ProgressTracker(extraSecrets);
   }
 
@@ -280,7 +402,8 @@ class CodexStreamParser implements AdapterStreamParser {
         break;
       case "error": {
         const message = errorMessageOf(event);
-        if (isCodexConfigNotice(message)) this.noteConfigNotice(message);
+        const noticeId = codexConfigNoticeId(message);
+        if (noticeId !== undefined) this.noteConfigNotice(noticeId, message);
         else this.transientErrors.push(message);
         break;
       }
@@ -291,7 +414,8 @@ class CodexStreamParser implements AdapterStreamParser {
         if (item && itemType === "error") {
           // Production Codex logs the config notice as a completed `error` item, not as a top-level error event.
           const message = asString(item.message) ?? text;
-          if (message !== undefined && isCodexConfigNotice(message)) this.noteConfigNotice(message);
+          const noticeId = message === undefined ? undefined : codexConfigNoticeId(message);
+          if (noticeId !== undefined) this.noteConfigNotice(noticeId, message!);
           else this.transientErrors.push(message ?? "unknown error");
         } else if (itemType && AGENT_MESSAGE_TYPES.has(itemType) && text) {
           // Kept as the answer fallback when the -o file is empty or missing; bounded like every parser buffer.
@@ -311,9 +435,12 @@ class CodexStreamParser implements AdapterStreamParser {
     }
   }
 
-  private noteConfigNotice(message: string): void {
-    if (this.configNotices.size >= MAX_CONFIG_NOTICES) return;
-    this.configNotices.add(truncateUtf8(redactSecrets(message.trim()), MAX_TRANSIENT_WARNING_BYTES).text);
+  /** Counts a known notice once per job in the process-wide health registry; it never becomes a job warning. */
+  private noteConfigNotice(id: string, message: string): void {
+    if (this.configNotices.has(id) || this.configNotices.size >= MAX_CONFIG_NOTICES) return;
+    this.configNotices.add(id);
+    const notice = truncateUtf8(redactSecrets(normalizeConfigNotice(message)), MAX_TRANSIENT_WARNING_BYTES).text;
+    recordConfigNotice(this.noticeFingerprint, id, notice);
   }
 
   checkpoint(): ProgressCheckpoint {
@@ -387,8 +514,8 @@ class CodexStreamParser implements AdapterStreamParser {
   }
 
   finish(input: FinishParseInput): ParsedAdapterResult {
+    // Known config notices are never job warnings: they are counted in the health registry and `doctor` reports them.
     const warnings = streamWarnings(input);
-    for (const notice of this.configNotices) warnings.push(`Codex config notice: ${notice}`);
     const fileText = input.outputFileContent?.trim() ? input.outputFileContent : "";
     const summary = fileText || this.lastAgentMessage;
     const transient = this.transientErrors.values();
@@ -401,15 +528,24 @@ class CodexStreamParser implements AdapterStreamParser {
         : [];
 
     if (fatalErrors.length > 0) {
-      if (this.terminalErrors.length > 0 && transient.length > 0) {
-        warnings.push(`Codex reported earlier transient error(s): ${truncateUtf8(redactSecrets(transient.join("; ")), MAX_TRANSIENT_WARNING_BYTES).text}`);
-      }
-      return classifiedFailure(LABEL, input, fatalErrors.join("\n"), "NON_ZERO_EXIT", {
+      const failure = classifiedFailure(LABEL, input, fatalErrors.join("\n"), "NON_ZERO_EXIT", {
         usage: this.usage,
-        warnings,
         summary,
         details: { turn_completed: this.turnCompleted, error_events: fatalErrors.length },
       });
+      // The classifier also reads stderr: when a generic turn.failed became CONTENT_REFUSAL through stderr, that stderr
+      // refusal is the terminal one, and an earlier transient copy of it is an echo too. A terminal event that states its own
+      // refusal is the only terminal refusal: an unrelated refusal on stderr then never hides a different transient one.
+      const stderrClassified = failure.error?.code === "CONTENT_REFUSAL" && !fatalErrors.some(looksLikeContentRefusal);
+      const stderrRefusal = stderrClassified && input.stderrTail.trim() !== "" ? [input.stderrTail] : [];
+      const earlier = this.terminalErrors.length > 0
+        ? transientWithoutRefusalEcho(transient, [...fatalErrors, ...stderrRefusal])
+        : [];
+      if (earlier.length > 0) {
+        warnings.push(`Codex reported earlier transient error(s): ${truncateUtf8(redactSecrets(earlier.join("; ")), MAX_TRANSIENT_WARNING_BYTES).text}`);
+      }
+      // Classified without warnings above, so the complete list is attached here.
+      return warnings.length > 0 ? { ...failure, warnings } : failure;
     }
     if (transient.length > 0) {
       warnings.push(`Codex recovered after transient error(s): ${transient.join("; ")}`);
@@ -434,9 +570,12 @@ class CodexStreamParser implements AdapterStreamParser {
   }
 }
 
-/** Where Codex keeps its user config: `$CODEX_HOME/config.toml`, by default `~/.codex/config.toml`. */
+/** Where Codex keeps its user config: `$CODEX_HOME/config.toml`, else `$HOME/.codex/config.toml` (or `USERPROFILE`), else `homedir()`. */
 function codexConfigPath(env: NodeJS.ProcessEnv): string {
-  return join(getEnvValue(env, "CODEX_HOME") || join(homedir(), ".codex"), "config.toml");
+  const codexHome = getEnvValue(env, "CODEX_HOME");
+  if (codexHome) return join(codexHome, "config.toml");
+  const effectiveHome = getEnvValue(env, "HOME") || getEnvValue(env, "USERPROFILE") || homedir();
+  return join(effectiveHome, ".codex", "config.toml");
 }
 
 /** A working directory longer than this risks Windows path-length failures inside the Codex sandbox setup. */
@@ -1024,9 +1163,13 @@ export function nativeSubagentArgs(control: BuildInvocationInput["nativeSubagent
   if (!control) return [];
   // A depth of 0 means no subagents at all, so it is enforced like the "off" policy even when the user's config states no depth.
   if (control.policy === "off" || control.maxDepth === 0) {
+    // `agents.enabled` replaces the deprecated `features.multi_agent`; only a CLI that predates it still needs the old key. An
+    // unprobed (unknown) version gets both, so an old CLI is switched off too; the deprecation notice this prints is filtered.
+    const offSwitch = parseCodexVersionFull(codexVersion) === undefined
+      ? ["-c", "agents.enabled=false", "-c", "features.multi_agent=false"]
+      : ["-c", codexSupportsAgentsEnabled(codexVersion) ? "agents.enabled=false" : "features.multi_agent=false"];
     return [
-      // `agents.enabled` replaces the deprecated `features.multi_agent`; only a CLI that predates it still needs the old key.
-      "-c", codexSupportsAgentsEnabled(codexVersion) ? "agents.enabled=false" : "features.multi_agent=false",
+      ...offSwitch,
       ...(hasMultiAgentV2(control.discoveredKeys) ? ["-c", "features.multi_agent_v2.enabled=false"] : []),
     ];
   }
@@ -1166,7 +1309,10 @@ export class CodexAdapter implements CliAdapter {
     };
   }
 
+  /** Config notices are attributed to THIS job's effective Codex config (its `configPath`, else its spawn environment). */
   createStreamParser(options?: StreamParserOptions): AdapterStreamParser {
-    return new CodexStreamParser(options?.extraSecrets);
+    const fingerprint = options?.configPath !== undefined
+      ? `config:${options.configPath}` : codexConfigNoticeFingerprint(options?.env ?? process.env);
+    return new CodexStreamParser(options?.extraSecrets, fingerprint);
   }
 }

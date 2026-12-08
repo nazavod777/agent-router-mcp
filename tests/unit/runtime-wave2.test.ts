@@ -16,6 +16,13 @@ import {
 } from "../../src/runtime/worktree.js";
 import type { JobRecord } from "../../src/types.js";
 
+/** A promise with its resolver, standing in for `Promise.withResolvers` (ES2024) under the ES2022 lib. */
+function deferredVoid(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 const GIT_IDENTITY = ["-c", "user.name=Orch Test", "-c", "user.email=orch@example.invalid"];
 
 function git(cwd: string, ...args: string[]): string {
@@ -128,7 +135,7 @@ describe("runtime hardening (wave 2)", () => {
     });
 
     it("stops waiting for the repository lock as soon as setup is aborted", async () => {
-      const gate = Promise.withResolvers<void>();
+      const gate = deferredVoid();
       const holding = withRepoLock(await realpath(join(repo, ".git")), locksDir, () => gate.promise);
       try {
         const controller = new AbortController();

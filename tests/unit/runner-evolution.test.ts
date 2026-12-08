@@ -8,7 +8,7 @@ import { BoundedEventQueue, type AssistantTurnEvent, type BuildInvocationInput, 
 import { ConfigManager } from "../../src/config/resolver.js";
 import { buildPlanPreview, MAX_SUBTASK_PROMPT_BYTES, PlanPreviewError } from "../../src/planner/preview.js";
 import * as integration from "../../src/runtime/integrate.js";
-import { MAX_PLAN_BYTES } from "../../src/runtime/plan-ledger.js";
+import { MAX_PLAN_BYTES, PlanLedger } from "../../src/runtime/plan-ledger.js";
 import * as processTree from "../../src/runtime/process-tree.js";
 import { OrchestratorRunner, type StoredPlan, type StoredPlanItem } from "../../src/runtime/runner.js";
 import { collectWorktrees } from "../../src/runtime/telemetry.js";
@@ -699,7 +699,22 @@ describe("OrchestratorRunner evolution (capture, contracts, plan DAG, stalls, in
       await runner.run({ plan_id: planId, subtask_id: "review" });
       const staged = await runner.integrate({ action: "stage", plan_id: planId });
       if (change === "a newer declining review") {
-        await runner.run({ plan_id: planId, subtask_id: "review", prompt: script(say(fence(VERDICT_CHANGES))) });
+        // Phase 2 forbids replaying the same reviewer after a valid verdict on an unchanged artifact;
+        // add a second independent reviewer to exercise a newer declining review on the staged artifact.
+        const persisted = (await runner.getPersistedPlan(planId))!;
+        persisted.nodes.code_review = {
+          ...persisted.nodes.review,
+          id: "code_review",
+          title: "code_review",
+          prompt: script(say(fence(VERDICT_CHANGES))),
+          state: {},
+        };
+        persisted.node_order.push("code_review");
+        persisted.waves.push(["code_review"]);
+        await new PlanLedger(join(root, "runs", "plans")).savePlan(persisted);
+        await runner.shutdown();
+        runner = await makeRunner();
+        await runner.run({ plan_id: planId, subtask_id: "code_review" });
       } else {
         await runner.run({ plan_id: planId, subtask_id: "author", prompt: script(writeFileCode("feature.txt", "second") + say("built")) });
         await runner.run({ plan_id: planId, subtask_id: "review" });

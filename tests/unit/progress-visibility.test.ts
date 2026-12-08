@@ -30,11 +30,11 @@ describe("describeProgress", () => {
   });
 
   it("shows a non-executing phase, counters, the last tool step and an active stall signal", () => {
-    const stalled = job({ stall_signal: { pattern: "repeated_tool_call", count: 4, action: "warn", detected_at: "x", summary: "s" } });
+    const stalled = job({ stall_signal: { pattern: "repeated_action_outcome", count: 4, action: "warn", detected_at: "x", summary: "s" } });
     const live = (patch: Partial<JobActivity>): Record<string, JobActivity> => ({ "job-1": { output_bytes: 1, ...patch } });
     expect(describeProgress([stalled], live({ phase: "preparing", turns: 2, tool_calls: 5,
       last_tool: { tool: "Read", target: "src/a.ts", status: "error" }, last_output_ms_ago: 1_000 }), NOW))
-      .toContain("(preparing, 2t/5 calls, last Read src/a.ts [error], stall:repeated_tool_call, output 1s ago)");
+      .toContain("(preparing, 2t/5 calls, last Read src/a.ts [error], stall:repeated_action_outcome, output 1s ago)");
     expect(describeProgress([job()], live({ phase: "executing", tool_calls: 3, last_tool: { tool: "Bash", status: "started" } }), NOW))
       .toContain("(3 calls, last Bash [started], no output yet)");
     expect(describeProgress([job()], live({ turns: 1, last_tool: { tool: "Edit", target: "b.ts", status: "ok" } }), NOW))
@@ -95,7 +95,7 @@ describe("describeProgress", () => {
   });
 
   it("keeps the tool status, stall signal and output age when a long target competes for the 180-byte segment", () => {
-    const stalled = job({ stall_signal: { pattern: "repeated_tool_call", count: 4, action: "warn", detected_at: "x", summary: "s" }, subtask_id: "impl" });
+    const stalled = job({ stall_signal: { pattern: "repeated_action_outcome", count: 4, action: "warn", detected_at: "x", summary: "s" }, subtask_id: "impl" });
     const text = describeProgress([stalled], {
       "job-1": { output_bytes: 1, phase: "preparing", turns: 2, tool_calls: 5, last_output_ms_ago: 3_000,
         last_tool: { tool: "Read", target: `src/${"d".repeat(116)}`, status: "error" } },
@@ -104,13 +104,14 @@ describe("describeProgress", () => {
     expect(bytes(segment)).toBeLessThanOrEqual(180);
     expect(segment).toContain("[impl]");
     expect(segment).toContain("[error]");
-    expect(segment).toContain("stall:repeated_tool_call");
+    expect(segment).toContain("stall:repeated_action_outcome");
     expect(segment).toContain("output 3s ago");
     expect(segment).toContain("last Read src/");
   });
 
   it("omits the target instead of cutting off high-signal fields when no budget is left", () => {
-    const stalled = job({ model: "m".repeat(60), stall_signal: { pattern: "repeated_tool_call", count: 4, action: "warn", detected_at: "x", summary: "s" } });
+    // The model name is 5 bytes shorter than the old 60-byte fixture to offset the 5-byte-longer stall pattern name.
+    const stalled = job({ model: "m".repeat(55), stall_signal: { pattern: "repeated_action_outcome", count: 4, action: "warn", detected_at: "x", summary: "s" } });
     const segment = describeProgress([stalled], {
       "job-1": { output_bytes: 1, phase: "preparing", turns: 12, tool_calls: 34, last_output_ms_ago: 3_000,
         last_tool: { tool: "NotebookEdit", target: "t".repeat(100), status: "started" } },
@@ -118,7 +119,7 @@ describe("describeProgress", () => {
     expect(bytes(segment)).toBeLessThanOrEqual(180);
     expect(segment).toContain("last NotebookEdit [started]");
     expect(segment).not.toContain("ttt");
-    expect(segment).toContain("stall:repeated_tool_call");
+    expect(segment).toContain("stall:repeated_action_outcome");
     expect(segment.endsWith("output 3s ago)")).toBe(true);
   });
 
@@ -143,7 +144,7 @@ describe("describeProgress", () => {
   it("holds the 180-byte per-job and 512-byte total caps with three multibyte running jobs", () => {
     const wide = "界".repeat(200);
     const jobs = Array.from({ length: 4 }, (_unused, index) => job({ job_id: `j${index}`, subtask_id: wide, model: `m${index}`,
-      stall_signal: { pattern: "repeated_tool_call", count: 4, action: "warn", detected_at: "x", summary: "s" } }));
+      stall_signal: { pattern: "repeated_action_outcome", count: 4, action: "warn", detected_at: "x", summary: "s" } }));
     const activity = Object.fromEntries(jobs.map(({ job_id }) => [job_id, { output_bytes: 1, last_output_ms_ago: 9_000,
       last_tool: { tool: "Read", target: wide, status: "error" as const } }]));
     const line = describeProgress(jobs, activity, NOW);
@@ -171,14 +172,14 @@ describe("describeProgress", () => {
 
   it("clips an oversized model and tool name to keep [error], the stall signal and the output age inside 180 bytes", () => {
     const stalled = job({ model: "gpt-very-long-model-name-".repeat(3), subtask_id: "impl",
-      stall_signal: { pattern: "repeated_tool_call", count: 4, action: "warn", detected_at: "x", summary: "s" } });
+      stall_signal: { pattern: "repeated_action_outcome", count: 4, action: "warn", detected_at: "x", summary: "s" } });
     const segment = describeProgress([stalled], {
       "job-1": { output_bytes: 1, phase: "preparing", turns: 12, tool_calls: 34, last_output_ms_ago: 7_000,
         last_tool: { tool: "VeryLongToolName".repeat(3), target: "t".repeat(120), status: "error" } },
     }, NOW).split(" · ")[1];
     expect(bytes(segment)).toBeLessThanOrEqual(180);
     expect(segment).toContain("[error]");
-    expect(segment).toContain("stall:repeated_tool_call");
+    expect(segment).toContain("stall:repeated_action_outcome");
     expect(segment).toContain("output 7s ago)");
     expect(segment).toContain("preparing, 12t/34 calls, last VeryLong");
     expect(segment).not.toContain("VeryLongToolName");
@@ -188,14 +189,14 @@ describe("describeProgress", () => {
     // A normal label is untouched even when the details are rich.
     const normal = describeProgress([job({ stall_signal: stalled.stall_signal })],
       { "job-1": { output_bytes: 1, last_output_ms_ago: 7_000, last_tool: { tool: "Read", target: "a.ts", status: "error" } } }, NOW).split(" · ")[1];
-    expect(normal).toBe("codex/gpt-x running 1m42s (last Read a.ts [error], stall:repeated_tool_call, output 7s ago)");
+    expect(normal).toBe("codex/gpt-x running 1m42s (last Read a.ts [error], stall:repeated_action_outcome, output 7s ago)");
   });
 
   it("keeps every required field of the third job plus the overflow and queued suffixes inside 512 bytes", () => {
     const long = "model-".repeat(12);
     const jobs = [
       ...Array.from({ length: 5 }, (_unused, index) => job({ job_id: `r${index}`, model: `${long}${index}`, subtask_id: "s".repeat(40),
-        stall_signal: { pattern: "repeated_tool_call", count: 4, action: "warn", detected_at: "x", summary: "s" } })),
+        stall_signal: { pattern: "repeated_action_outcome", count: 4, action: "warn", detected_at: "x", summary: "s" } })),
       job({ job_id: "q1", status: "queued" }), job({ job_id: "q2", status: "queued" }),
     ];
     const activity = Object.fromEntries(jobs.slice(0, 5).map(({ job_id }) => [job_id, { output_bytes: 1, phase: "preparing" as const, turns: 12,
@@ -208,7 +209,7 @@ describe("describeProgress", () => {
     for (const segment of parts.slice(1, 4)) {
       expect(segment).toMatch(/^codex\/model-/);
       expect(segment).toContain("[error]");
-      expect(segment).toContain("stall:repeated_tool_call");
+      expect(segment).toContain("stall:repeated_action_outcome");
       expect(segment).toMatch(/output 9s ago\)$/);
       expect(bytes(segment)).toBeLessThanOrEqual(180);
     }

@@ -41,7 +41,7 @@
 | 🕸️ **计划 DAG 与输出契约** | `depends_on`、`scope`、`acceptance` 将计划变成多个批次（wave），`orch_run({ plan_id, launch: "ready" })` 一次调用即可启动所有就绪节点；预览会对 `scope_overlap` 发出告警，已完成的写入者会报告 `scope_violations`；5 种内置输出契约（`findings`、`verdict`、`patch_report`、`plan`、`judge`）由服务器校验（Codex 另有原生 `--output-schema`），上游产物通过 `inputs` 作为不可信数据传递，且 `patch_report` 始终为 `self_reported` |
 | 📒 **持久化计划账本与看门狗** | 每个计划都保存在磁盘上；`orch_status({ plan_id })` 在读取时计算 `plan_progress`（`waves`、`ready`、`blocked`、`unintegrated`、`unverified`、`stalled_jobs`）与现成的 `next_actions`，因此重启后的服务器或新会话都能从真实状态继续；可选的 `auto_advance`（最多 16 个子任务）绝不会越过 `orch_integrate` |
 | 🧬 **声明式工作流与 Best-of-N 锦标赛** | 6 个模板 —— `design_consult`、`ultraplan`、`two_stage_review`（先审规格符合度，再审代码质量）、`spec_driven`、`tournament`、`research_review` —— 会展开为普通且可检查的节点；`workflow.deliverables` 让 2..6 个同类交付物各自走一条统一的流水线（`layout: "per_deliverable"`）或共用一条流水线（`"unified"`），并以跨交付物的 `coherence` 审查收尾，而不是按模型逐个分发（预览会告警 `peer_route_skew` / `peer_single_pass`）；`candidates: 2..4` 在各自独立的 worktree 中运行相互竞争的写入尝试，盲评裁判比较匿名化的 `A`/`B`/`C`/`D` 补丁（可以回答 `none`） |
-| 🎚️ **审查模式、风险等级与法定数等待** | `workflow.review_mode`（`sequential`、`parallel`、`unified`）与 `workflow.tier`（`fast`、`standard`、`high_stakes`），服务器会为关键路径计算最低等级；`subtasks[].complexity`（`fast`、`standard`、`deep`）默认只调整推理强度，配置了 `effort_tiers` 时还可能切换模型，且绝不作用于 `review`、`spec_review`、`security`、`judge` 角色；`defaults.max_review_rounds = 3` 限制每个产物的审查轮数，超出时以 `REVIEW_EXHAUSTED` 停止（上报用户，绝不自动批准）；范围较宽的审查会在规划阶段得到 `suggested_slicing`；`until: "quorum"`（`orch_status`、`agrmcp wait --until quorum`）在足够多的独立 readonly 顾问完成后唤醒，且绝不取消落后者 |
+| 🎚️ **审查模式、风险等级与法定数等待** | `workflow.review_mode`（`sequential`、`parallel`、`unified`）与 `workflow.tier`（`fast`、`standard`、`high_stakes`），服务器会为关键路径计算最低等级；`subtasks[].complexity`（`fast`、`standard`、`deep`）默认只调整推理强度，配置了 `effort_tiers` 时还可能切换模型，且绝不作用于 `review`、`spec_review`、`security`、`judge` 角色；持久化按产物谱系计轮（`defaults.max_review_rounds = 3` 基础轮 + 最多 1 轮赢取的跨厂商确认轮，绝对上限 4，并带 `no_op_repair` / `stalled` 早停），超出时以 `REVIEW_EXHAUSTED` 停止（上报用户，绝不自动批准）；第 2 轮及之后的增量审查会注入按范围过滤的轮间 `<delta_review_packet>`、fail-closed 显式关闭核验与同模型 `effort: "medium"` 降档（`subtasks[].delta_review`）；范围较宽的审查会在规划阶段得到 `suggested_slicing`；`until: "quorum"`（`orch_status`、`agrmcp wait --until quorum`）在足够多的独立 readonly 顾问完成后唤醒，且绝不取消落后者 |
 | 🏭 **Worktree Refinery（`orch_integrate`）** | `check → stage → apply \| discard` 基于覆盖二进制与未跟踪文件的 `result_commit` 合入已完成的 worktree 任务：先在暂存树中验证，仅以未提交改动的形式应用到干净的目标路径，绝不提交或 stash（`defaults.allow_integrate_apply` 可禁止 `apply`）；可选的 `defaults.dirty_worktree_snapshot` 让 worktree 从脏检出的快照启动（集成时重新校验，撤销点保存为 `refs/orch/undo/<id>`），可选的 `defaults.worktree_seed` 为 worktree 预置被 git 忽略的依赖目录（如 `node_modules`；使用 reflink 或 readonly 符号链接，绝不使用 hardlinks） |
 | 🌀 **语义级卡死循环检测** | `defaults.stuck_detection`（默认 `warn`，另有 `terminate`、`off`）可识别重复动作、重复错误、A/B 往复循环以及无进展的自言自语；`warn` 附加 `stall_signal`，`terminate` 将任务以 `TIMEOUT` 与 `timeout_kind: "loop"` 结束并附带现成的 `error.resume`；可重试的运行中失败会带有 `has_partial_progress` 与 `partial_checkpoint_job_id`，使改派保留已完成的工作 |
 | 📣 **可见进度与实时活动** | 技能（§4a）与服务器 `Progress:` 指令要求智能体在每次启动或等待之前，在可见的聊天通道（而不是仅在隐藏的思考中）说明将要启动或等待的内容，并在每次唤醒时汇报各个阶段；`orch_status` 中的每个任务带有各自的实时 `activity`（`phase`、`turns`、`tool_calls`、`last_tool`、`last_output_ms_ago`）和扁平的 `last_output_ms_ago`，响应还可能附带可选的顶层 `progress_summary`（受预算限制，最先被丢弃），长时间等待会提前发送 `notifications/progress` 心跳；任务还会报告 `phase_timings`、`selection_source` 以及仅告警的 `budget_pressure` |
@@ -52,7 +52,7 @@
 | 🧠 **反炒作默认目录** | 12 家实验室 43 款模型、25 个角色、8 套预设，写明真实短板、跨厂商评审机制、未安装 CLI 自动回退并避开 `max` 陷阱 |
 | 🎛️ **Technical Ledger 本地设置界面** | 零依赖本地 Web 编辑器（`agrmcp settings`），提供运维表格、实时 harness 健康状态与委派就绪情况、主从详情预设矩阵、完整 `[defaults]` 编辑器、模型发现审查抽屉、感知驱动的 harness 与模型字段、自定义主题下拉菜单、带状态的常驻保存栏、保存规则提示、favicon 图标、`/` 搜索、只读的 **Runs & Plans** 标签页及严格的离线 nonce CSP |
 | 🛡️ **受控安全执行** | 纯 argv 启动（无 shell）、`ORCH_DEPTH` 防递归、二进制身份校验（`fx`/`agent`）、严格 `readonly` 校验、进程组与孙进程回收、密钥脱敏以及输出上限保护 |
-| 🧪 **全离线测试套件** | 85 个测试文件共 4,652 项测试，覆盖全部 17 个驱动、Windows 进程树 / 沙箱 / 环境变量大小写 / T3 Code 配置档案、模拟 CLI 集成、计划 DAG / 工作流模板 / 输出契约 / Best-of-N / 死循环检测 / Worktree Refinery、`agrmcp setup` / `agrmcp mcp` 配置编辑器、按会话并发与基于活动的超时、Web UI 安全与运行面板、目录字节预算、文档 TOML 示例、`agrmcp wait` / `runs` / `stats` / `worktrees`、CLI 限制发现、模型发现、配置隔离、检查点、宽松的 MCP 入参校验、`CONTENT_REFUSAL` 改道、审查模式与等级、脏工作树快照、法定数等待与真实 `stdio` MCP 冒烟检查 |
+| 🧪 **全离线测试套件** | 91 个测试文件共 5,758 项测试，覆盖全部 17 个驱动、Windows 进程树 / 沙箱 / 环境变量大小写 / T3 Code 配置档案、模拟 CLI 集成、计划 DAG / 工作流模板 / 输出契约 / Best-of-N / 死循环检测 / Worktree Refinery、持久化谱系收敛账本与增量审查数据包、`agrmcp setup` / `agrmcp mcp` 配置编辑器、按会话并发与基于活动的超时、Web UI 安全与运行面板、目录字节预算、文档 TOML 示例、`agrmcp wait` / `runs` / `stats` / `worktrees`、CLI 限制发现、模型发现、配置隔离、检查点、宽松的 MCP 入参校验、`CONTENT_REFUSAL` 改道、审查模式与等级、脏工作树快照、法定数等待与真实 `stdio` MCP 冒烟检查 |
 
 ## 🎯 解决什么问题
 
@@ -301,7 +301,7 @@ orch_plan_preview({ cwd, subtasks, exclude_harnesses: ["codex"] })  // codex 出
 - **5 种输出契约：** `output` 取 `findings`、`verdict`、`patch_report`、`plan` 或 `judge`。执行者以一个带围栏的 `orch_result` JSON 代码块结束回答，服务器会对其脱敏并校验（`result.contract` 为 `valid`、`invalid` 或 `missing`；解析后的对象为 `result.structured`）；契约无效不会让任务失败，而是返回现成的 `contract_repair` 调用。Codex 通过 `--output-schema` 原生接收该 schema。`patch_report.verification_source` **始终**为 `self_reported`：执行者声称的“测试通过”只是自述，不算验证。
 - **产物输入：** `inputs: [{ from, part }]`（`structured`、`summary` 或 `diff`）把上游结果放进 `<upstream_artifacts untrusted="true">` 交给后续节点，`cwd_from` 则让 `readonly` 评审者在作者已完成的 worktree 中运行。这样全新的跨厂商评审看不到作者的自述，只看工作成果 —— 这与不适合独立评审的 `continue_from_job_id` 不同。
 - **持久化计划账本与看门狗：** 每个计划都会保存到磁盘。`orch_status({ plan_id })` 在读取时计算 `plan_progress`（`waves`、`ready`、`blocked`、`failed_blocking`、`unintegrated`、`unverified`、`stalled_jobs`）与现成的 `next_actions`，因此重启后的服务器或新会话都能从真实状态继续。可选的 `auto_advance: true`（展开后最多 16 个子任务，每个节点需存有 `prompt`）会自行启动下一批次，仅当 `verdict` 节点为 `approve` 才会继续，限制改派次数，并且**绝不会越过 `orch_integrate`**；`orch_cancel({ plan_id })` 可将其暂停。
-- **审查模式、等级与复杂度：** `workflow.review_mode` 让 `spec_review` 与 `code_review` 依次运行（`sequential`）、在同一产物上并行运行（`parallel`），或合并为一个审查者（`unified`）；`workflow.tier` 决定默认模式（`fast` → `unified`、`standard` → `parallel`、`high_stakes` → `sequential`），服务器还会为 `src/mcp/**`、`src/types.ts`、`src/config/schema.ts`、`src/runtime/runner.ts` 等关键路径把等级提升到最低要求。显式指定的 `workflow.tier` 若低于服务器计算出的该最低要求，会被以 `INVALID_INPUT` 拒绝。`subtasks[].complexity`（`fast`、`standard`、`deep`）会降低或提高推理强度；配置了 `effort_tiers` 时，还可能同时改变模型与推理强度；它绝不作用于评审类角色。每个产物最多进行 `defaults.max_review_rounds = 3` 轮审查；之后服务器返回 `REVIEW_EXHAUSTED` 并拒绝集成，而不是自动批准。对于范围较宽的审查，预览会在运行前给出 `suggested_slicing`（最多 3 个互不重叠的切片，外加一个 `<id>.invariants` 节点）。
+- **审查模式、等级与复杂度：** `workflow.review_mode` 让 `spec_review` 与 `code_review` 依次运行（`sequential`）、在同一产物上并行运行（`parallel`），或合并为一个审查者（`unified`）；`workflow.tier` 决定默认模式（`fast` → `unified`、`standard` → `parallel`、`high_stakes` → `sequential`），服务器还会为 `src/mcp/**`、`src/types.ts`、`src/config/schema.ts`、`src/runtime/runner.ts` 等关键路径把等级提升到最低要求。显式指定的 `workflow.tier` 若低于服务器计算出的该最低要求，会被以 `INVALID_INPUT` 拒绝。`subtasks[].complexity`（`fast`、`standard`、`deep`）会降低或提高推理强度；配置了 `effort_tiers` 时，还可能同时改变模型与推理强度；它绝不作用于评审类角色。每个产物谱系拥有 `defaults.max_review_rounds = 3` 轮基础审查，外加最多 1 轮赢取的跨厂商确认轮（绝对上限 4），并带 `no_op_repair` 与 `stalled` 早停；耗尽后服务器返回 `REVIEW_EXHAUSTED` 并拒绝集成，而不是自动批准。第 2 轮及之后的增量审查会自动注入按范围过滤的轮间 `<delta_review_packet>`、执行 fail-closed 显式关闭核验，并在未显式固定强度时于同一深度模型上自动降档至 `effort: "medium"`（`subtasks[].delta_review`）。对于范围较宽的审查，预览会在运行前给出 `suggested_slicing`（最多 3 个互不重叠的切片，外加一个 `<id>.invariants` 节点）。
 
 | 工作流 `kind` | 展开为 |
 |---|---|
@@ -551,7 +551,7 @@ npm run build && npm run typecheck && npm test
 | 🔒 **设置界面安全** | `Host` 防重绑定、一次性令牌换 cookie、`Origin`/CSRF/`Content-Type`/体积限制、409 冲突、动态 `supported_drivers`、重置备份、模型发现预览与导入（含 409 冲突和 410 过期的恢复） |
 | 📡 **MCP stdio 冒烟** | 真实启动 JSON-RPC `stdio` 服务器、`tools/list`、17 harness 目录在 24 KB 预算内完整分页、`orch_plan_preview`、`orch_run` → `orch_status` |
 
-离线套件包含 **85 个文件中的 4,652 项测试**，涵盖 Windows 进程树、沙箱、环境变量大小写与 T3 Code 配置档案。
+离线套件包含 **91 个文件中的 5,758 项测试**，涵盖 Windows 进程树、沙箱、环境变量大小写与 T3 Code 配置档案。
 
 ## 🗂️ 目录结构
 
@@ -564,11 +564,11 @@ npm run build && npm run typecheck && npm test
 | ⚙️ | `src/config/` | 稀疏 TOML 解析器（按对象隔离）、Zod 校验、共享的对象 ID 策略（`ids.ts`）、带锁原子写入、跨平台 CLI 限制发现 |
 | 🔍 | `src/discovery/` | 模型发现：离线本地读取器、零 token 的 CLI 列表探测、净化器、富化为可审查候选项、预览/应用服务 |
 | 🗺️ | `src/planner/` 与 `src/roles/` | 25 角色注册表、5 个声明式工作流模板、跨厂商评审保护与计划 DAG 预览生成器 |
-| 🛡️ | `src/runtime/` | 运行器、worktree 管理、任务存储、并发解析器、检查点、输出契约、计划账本、`orch_integrate` 集成流程、卡死循环检测、运行遥测、进程树回收与脱敏 |
+| 🛡️ | `src/runtime/` | 运行器、worktree 管理、任务存储、并发解析器、检查点、输出契约、计划账本、谱系收敛账本、增量审查数据包、`orch_integrate` 集成流程、卡死循环检测、运行遥测、进程树回收与脱敏 |
 | <img src="assets/c-mcp.svg" height="20" align="absmiddle" alt="MCP"> | `src/mcp/` 与 `src/cli/` | `stdio` MCP 服务器、7 个工具处理器与 统一的 `agrmcp` CLI、`agrmcp setup` / `agrmcp mcp` 安装器、`agrmcp models discover`、`agrmcp runs` / `stats` / `worktrees`、宽松入参校验 |
 | 🎛️ | `src/settings-ui/` | 加固本地 HTTP 服务器与零依赖 HTML/JS 可视化编辑器，含只读的 Runs & Plans 标签页 |
 | 🎨 | [`DESIGN.md`](DESIGN.md) | 设置界面的视觉设计规范、布局与交互约定 |
-| 🧪 | `tests/` | 85 个文件 4,652 项离线测试（单元测试、DAG/模板/契约/Refinery/死循环检测、`agrmcp wait`/`runs`/`stats`/`worktrees`、TOML 示例、多驱动适配、模型发现、UI 安全与运行面板、MCP 冒烟） |
+| 🧪 | `tests/` | 91 个文件 5,758 项离线测试（单元测试、DAG/模板/契约/谱系收敛/增量数据包/Refinery/死循环检测、`agrmcp wait`/`runs`/`stats`/`worktrees`、TOML 示例、多驱动适配、模型发现、UI 安全与运行面板、MCP 冒烟） |
 | 🎨 | `assets/` | README 用的 SVG |
 | 🤖 | `AGENTS.md` | 面向 AI 编程智能体的简明说明：任务分支、硬性约束与快速操作手册 |
 | 🤖 | `CLAUDE.md` | 引导 Claude Code 读取 `AGENTS.md` |

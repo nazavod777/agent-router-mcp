@@ -27,6 +27,12 @@ export interface ExtensionGate {
   maxExtensions: number;
   /** Monotonic ms of the last productive (mutating) event, or undefined while there was none. */
   lastProductiveAt: () => number | undefined;
+  /**
+   * How long (seconds) one verified edit keeps a write job productive; defaults to `windowSec`. The runner passes
+   * `max(activity_window_sec, timeout_extension_sec)`, so an edit followed by a long test run is not judged stale. It also
+   * widens the output window of a streaming write job, which is silent while one long shell command runs.
+   */
+  productiveWindowSec?: number;
 }
 
 export interface DeadlinePolicy {
@@ -45,6 +51,11 @@ export interface DeadlinePolicy {
   chunkSec: number;
   /** A job counts as active when it produced output within this window, seconds. */
   windowSec: number;
+  /**
+   * True while an unresolved diagnostic (a high-confidence stall signal or a long polling command without file progress) forbids
+   * any extension at `now`. Read only at a soft deadline; it never kills by itself and never moves the hard cap.
+   */
+  extensionVeto?: (now: number) => boolean;
 }
 
 export interface DeadlineState {
@@ -92,17 +103,23 @@ export function effectiveMaxExtensions(policy: Pick<DeadlinePolicy, "softSec" | 
   return policy.extensionGate ? Math.min(fits, Math.max(0, policy.extensionGate.maxExtensions)) : fits;
 }
 
+/** How long one verified edit keeps a write job productive: the gate's productive window, never below the activity window. */
+function productiveWindowMs(policy: DeadlinePolicy): number {
+  return Math.max(policy.windowSec, policy.extensionGate?.productiveWindowSec ?? 0) * 1_000;
+}
+
 /**
- * A write job counts as productive only when a mutating edit, write, new file or artifact was verified within the activity
- * window: a streaming job from its tool events, a buffered job (which emits no events) from the runner's own check of the
- * checkout it works in. CPU or stderr activity alone never extends a write job.
+ * A write job counts as productive only when a mutating edit, write, new file or artifact was verified within the productive
+ * window: a streaming job from its tool events and checkout probes, a buffered job (which emits no events) from the runner's
+ * own check of the checkout it works in. CPU or stderr activity alone never extends a write job.
  */
 function isProductive(policy: DeadlinePolicy, sample: DeadlineSample): boolean {
   const lastAt = policy.extensionGate?.lastProductiveAt();
-  return lastAt !== undefined && sample.now - lastAt <= policy.windowSec * 1_000;
+  return lastAt !== undefined && sample.now - lastAt <= productiveWindowMs(policy);
 }
 
 function extensionAllowed(policy: DeadlinePolicy, state: DeadlineState, sample: DeadlineSample): boolean {
+  if (policy.extensionVeto?.(sample.now) === true) return false;
   const gate = policy.extensionGate;
   if (!gate) return true;
   return extensionsUsed(policy, state) < Math.max(0, gate.maxExtensions) && isProductive(policy, sample);
@@ -133,8 +150,17 @@ function idleEdge(policy: DeadlinePolicy, state: DeadlineState): number | undefi
 function isActive(policy: DeadlinePolicy, state: DeadlineState, sample: DeadlineSample): boolean {
   const windowMs = policy.windowSec * 1_000;
   if (policy.outputMode === "streaming") {
-    const recentOutput = state.lastOutputAt !== undefined && sample.now - state.lastOutputAt <= windowMs;
-    const recentProgress = !state.progressCounterAvailable
+    // A streaming write job with a productive window prints nothing while one long command (a test run) executes: its output
+    // window is the productive window, and a busy process group counts too. The extension itself still needs a verified edit.
+    const widened = policy.extensionGate?.productiveWindowSec !== undefined;
+    const outputWindowMs = widened ? Math.max(windowMs, productiveWindowMs(policy)) : windowMs;
+    // A verified checkout mutation within the productive window is itself evidence that the live job is working: a parser event
+    // a little older than one extension step (a long silent shell command) must not soft-kill it. The tool-loop check, the
+    // extension veto, `max_extensions` and the hard cap still apply unchanged.
+    const verifiedEdit = isProductive(policy, sample);
+    const recentOutput = verifiedEdit || (state.lastOutputAt !== undefined && sample.now - state.lastOutputAt <= outputWindowMs) ||
+      (widened && cpuBusy(sample));
+    const recentProgress = verifiedEdit || !state.progressCounterAvailable
       || (state.lastProgressAt !== undefined && sample.now - state.lastProgressAt <= policy.chunkSec * 1_000);
     return recentOutput && recentProgress && !inToolLoop(state.toolTrail);
   }
