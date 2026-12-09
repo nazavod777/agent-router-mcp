@@ -214,7 +214,7 @@ describe("runner handling of SANDBOX_UNAVAILABLE", () => {
   it("records a 600 s harness cooldown and marks the failure safe to reroute", async () => {
     const request = await configure();
     const job = await runner!.run({ ...request, prompt: FAIL_SCRIPT });
-    expect(job, JSON.stringify(job.error)).toMatchObject({
+    expect(job, JSON.stringify({ error: job.error, warnings: job.warnings })).toMatchObject({
       status: "failed",
       error: { code: "SANDBOX_UNAVAILABLE", failure_scope: "harness", retryable: false, safe_to_reroute: true },
     });
@@ -225,21 +225,21 @@ describe("runner handling of SANDBOX_UNAVAILABLE", () => {
     expect(cooldown).toMatchObject({ harness: "claude", code: "SANDBOX_UNAVAILABLE", scope: "harness" });
     expect(cooldown.model).toBeUndefined();
     expect(Date.parse(cooldown.expires_at) - Date.parse(cooldown.failed_at)).toBe(600_000);
-  }, 20_000);
+  }, 40_000);
 
   it("allows rerouting a shared write with an unchanged git tree, but not after a tracked file changed", async () => {
     const request = await configure();
     const cwd = await createRepo();
     const clean = await runner!.run({ ...request, cwd, mode: "write", isolation: "shared", prompt: FAIL_SCRIPT });
-    expect(clean, JSON.stringify(clean.error)).toMatchObject({ status: "failed", error: { code: "SANDBOX_UNAVAILABLE", safe_to_reroute: true } });
+    expect(clean, JSON.stringify({ error: clean.error, warnings: clean.warnings })).toMatchObject({ status: "failed", error: { code: "SANDBOX_UNAVAILABLE", safe_to_reroute: true } });
     runner!.clearRuntimeDegradations();
 
     const edited = await runner!.run({
       ...request, cwd, mode: "write", isolation: "shared",
       prompt: `require("node:fs").writeFileSync("tracked", "changed"); ${FAIL_SCRIPT}`,
     });
-    expect(edited, JSON.stringify(edited.error)).toMatchObject({ status: "failed", error: { code: "SANDBOX_UNAVAILABLE", safe_to_reroute: false } });
-  }, 20_000);
+    expect(edited, JSON.stringify({ error: edited.error, warnings: edited.warnings })).toMatchObject({ status: "failed", error: { code: "SANDBOX_UNAVAILABLE", safe_to_reroute: false } });
+  }, 40_000);
 });
 
 describe("failover candidates after SANDBOX_UNAVAILABLE", () => {

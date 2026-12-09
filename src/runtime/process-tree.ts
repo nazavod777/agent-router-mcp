@@ -27,7 +27,8 @@ const PS_TIMEOUT_MS = 5_000;
 const PS_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 /** `taskkill` exit code for "the process was not found" (the root PID is already gone). */
 const TASKKILL_NOT_FOUND_EXIT_CODE = 128;
-const WINDOWS_PROCESS_LIST_TIMEOUT_MS = 5_000;
+/** PowerShell 5.1 CLR + WMI cold-start can exceed 5 s on a loaded Windows host or CI runner. */
+const WINDOWS_PROCESS_LIST_TIMEOUT_MS = 15_000;
 const WINDOWS_PROCESS_LIST_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 /**
  * Slack for the clock behind process creation times when telling a real descendant from a reused PID. The spawn time is
