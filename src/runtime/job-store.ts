@@ -557,6 +557,25 @@ export async function withOwnedLockFile<T>(
   }
 }
 
+/** Transient Windows rename errors when another handle (prune scan, antivirus) briefly holds the target file open. */
+const WINDOWS_RENAME_RETRY_CODES: ReadonlySet<string> = new Set(["EPERM", "EACCES", "EBUSY"]);
+const WINDOWS_RENAME_MAX_ATTEMPTS = 10;
+
+export async function renameReplacing(from: string, to: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (platform !== "win32" || code === undefined || !WINDOWS_RENAME_RETRY_CODES.has(code) || attempt >= WINDOWS_RENAME_MAX_ATTEMPTS) {
+        throw error;
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, Math.min(10 * 2 ** attempt, 200)));
+    }
+  }
+}
+
 /** A name a job directory may have: a safe path segment that is not the reserved `plans` directory. */
 function isJobDirName(name: string): boolean {
   return SAFE_JOB_DIR_NAME.test(name) && name !== PLANS_DIR_NAME;
@@ -1554,7 +1573,9 @@ export class JobStore {
    * streamed pass over ALL job directories (no newest-N cap). `complete` is false when the runs directory or any job's metadata
    * could not be read, or the pass was aborted: the caller must then not prune anything on the strength of this answer.
    */
-  async collectActiveContexts(opts: { now: number; windowMs: number; signal?: AbortSignal }): Promise<{ contextIds: Set<string>; complete: boolean }> {
+  async collectActiveContexts(
+    opts: { now: number; windowMs: number; skipJobIds?: ReadonlySet<string>; signal?: AbortSignal },
+  ): Promise<{ contextIds: Set<string>; complete: boolean }> {
     const contextIds = new Set<string>();
     let directory;
     let canonicalRuns: string;
@@ -1569,6 +1590,7 @@ export class JobStore {
       for await (const entry of directory) {
         if (opts.signal?.aborted) return { contextIds, complete: false };
         if (!entry.isDirectory() || !isJobDirName(entry.name)) continue;
+        if (opts.skipJobIds?.has(entry.name)) continue;
         const meta = await readMeta(join(this.runsDir, entry.name), join(canonicalRuns, entry.name));
         if (!meta) {
           complete = false;
@@ -1589,7 +1611,7 @@ export class JobStore {
     const temp = `${path}.${randomUUID()}.tmp`;
     try {
       await writeFile(temp, content, { flag: "wx", mode: 0o600 });
-      await rename(temp, path);
+      await renameReplacing(temp, path);
     } catch (error) {
       await unlink(temp).catch(() => undefined);
       throw error;

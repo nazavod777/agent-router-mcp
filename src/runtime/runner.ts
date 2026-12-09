@@ -8707,7 +8707,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
     let contextScanComplete = false;
     try {
-      const scan = await this.store.collectActiveContexts({ now, windowMs: PLAN_CONTEXT_TTL_MS, signal });
+      const scan = await this.store.collectActiveContexts({ now, windowMs: PLAN_CONTEXT_TTL_MS, skipJobIds: new Set(this.jobs.keys()), signal });
       for (const contextId of scan.contextIds) activeContextIds.add(contextId);
       contextScanComplete = scan.complete;
     } catch (cause) {

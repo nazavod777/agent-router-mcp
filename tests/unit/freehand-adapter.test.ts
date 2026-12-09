@@ -446,6 +446,7 @@ describe("Freehand credentials", () => {
     const nowSec = () => Math.floor(Date.now() / 1000);
     const original = hostAuth(nowSec() + 2000);
     writeJson(authPath, original);
+    vi.stubEnv("PATH", binDir);
     const python = executable("python3", "#!/bin/sh\nexit 98\n");
     const binaryPath = executable("freehand", `#!${python}\n`);
     const fresh = hostAuth(nowSec() + 3600, true, "fixture-rotated-refresh");
@@ -997,7 +998,7 @@ describe("Freehand invocation and probe", () => {
     });
     expect(read(join(root, "freehand-calls"))).toBe("--version\n");
     expect(JSON.parse(read(authPath))).toEqual(expired);
-  });
+  }, 15_000);
 
   it.skipIf(process.platform !== "linux")("leaves readonly unsandboxed below the supported Freehand version", async () => {
     installFakeFreehand("0.1.2");

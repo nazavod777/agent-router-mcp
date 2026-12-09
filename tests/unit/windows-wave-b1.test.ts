@@ -175,7 +175,7 @@ describe("runner env snapshot and adapter secrets", () => {
   it("hands the adapter the same environment the child gets, then applies the adapter's overrides on top", async () => {
     const request = await configure(() => ({ envOverrides: { TEST_OVERRIDE: "from-adapter", TEST_BASE: "overridden" } }));
     const job = await runner!.run(request);
-    expect(job).toMatchObject({ status: "completed" });
+    expect(job, JSON.stringify(job.error)).toMatchObject({ status: "completed" });
     const snapshot = invocations[0].env!;
     expect(snapshot).toMatchObject({ TEST_BASE: "base-value", ORCH_JOB_ID: job.job_id, ORCH_DEPTH: "1" });
     // The overrides are not part of the snapshot the adapter saw (and the snapshot was not mutated afterwards).
@@ -186,13 +186,13 @@ describe("runner env snapshot and adapter secrets", () => {
   it("passes the base value through when the adapter has no overrides", async () => {
     const request = await configure(() => ({}));
     const job = await runner!.run(request);
-    expect(job.result?.summary).toBe(`base-value||${job.job_id}|1`);
+    expect(job.result?.summary, JSON.stringify(job.error)).toBe(`base-value||${job.job_id}|1`);
   }, 20_000);
 
   it("does not let an adapter override the orchestration depth or job id of the child", async () => {
     const request = await configure(() => ({ envOverrides: { ORCH_DEPTH: "0", ORCH_JOB_ID: "forged" } }));
     const job = await runner!.run(request);
-    expect(job.result?.summary).toBe(`base-value||${job.job_id}|1`);
+    expect(job.result?.summary, JSON.stringify(job.error)).toBe(`base-value||${job.job_id}|1`);
   }, 20_000);
 
   it("redacts adapter-reported secrets from the result, errors and logs, and registers them process-wide", async () => {

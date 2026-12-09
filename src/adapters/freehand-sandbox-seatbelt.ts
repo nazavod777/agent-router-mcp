@@ -92,7 +92,7 @@ const BASE_PROFILE = `(version 1)
 (allow file-write-data (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))
 (deny file-write* (literal (param "JOB_CONFIG")) (literal (param "JOB_AUTH")))
 (deny file-write-create file-write-unlink (literal (param "JOB_FH_HOME")) (literal (param "JOB_TMP")) (literal (param "JOB_CONFIG")) (literal (param "JOB_AUTH")))
-(allow sysctl-read (sysctl-name "kern.osrelease") (sysctl-name "kern.osversion") (sysctl-name "kern.osproductversion") (sysctl-name "hw.machine") (sysctl-name "hw.ncpu") (sysctl-name "hw.memsize") (sysctl-name "hw.activecpu"))
+(allow sysctl-read (sysctl-name "kern.ostype") (sysctl-name "kern.hostname") (sysctl-name "kern.osrelease") (sysctl-name "kern.osversion") (sysctl-name "kern.osproductversion") (sysctl-name "kern.version") (sysctl-name "kern.argmax") (sysctl-name "hw.machine") (sysctl-name "hw.ncpu") (sysctl-name "hw.memsize") (sysctl-name "hw.activecpu") (sysctl-name "hw.logicalcpu") (sysctl-name "hw.physicalcpu") (sysctl-name "hw.pagesize") (sysctl-name "hw.cputype") (sysctl-name "hw.cpusubtype") (sysctl-name "sysctl.proc_cputype") (sysctl-name "sysctl.proc_translated"))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.SystemConfiguration.DNSConfiguration") (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.trustd.agent") (global-name "com.apple.TrustEvaluationAgent"))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
 (allow network-outbound (remote tcp))`;
@@ -362,9 +362,16 @@ def replace_onto(target):
         discard(source)
 
 def connect_unix():
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client = None
+    def create_socket():
+        nonlocal client
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         client.settimeout(1)
+    setup(create_socket)
+    try:
         client.connect(paths["socket"])
+    finally:
+        client.close()
 
 def set_xattr(path):
     key = b"user.agrmcp-seatbelt-probe"
@@ -470,6 +477,7 @@ function failedChecks(output: ProbeOutput, expected: readonly string[]): string 
   const failed = failedCommand(output);
   if (failed !== undefined) return failed;
   const remaining = new Set(expected);
+  const failures: string[] = [];
   for (const line of output.stdout.split("\n")) {
     if (!line.trim()) continue;
     try {
@@ -477,12 +485,13 @@ function failedChecks(output: ProbeOutput, expected: readonly string[]): string 
       if (typeof record?.check !== "string" || !remaining.delete(record.check)) return "unexpected or duplicate check verdict";
       if (record.ok !== true) {
         const got = typeof record.got === "string" && /^(?:[A-Z][A-Z0-9_]*|allowed|unknown errno)$/.test(record.got) ? record.got : "unknown result";
-        return `check ${record.check} failed (${got})`;
+        failures.push(`check ${record.check} failed (${got})`);
       }
     } catch {
       return "unparsable check verdict";
     }
   }
+  if (failures.length > 0) return failures.join("; ");
   const missing = remaining.values().next().value;
   return missing === undefined ? undefined : `check ${missing} did not run`;
 }
