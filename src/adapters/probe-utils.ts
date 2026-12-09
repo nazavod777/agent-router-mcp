@@ -493,6 +493,41 @@ export function isForbiddenSandboxConfigOverride(value: string): boolean {
 
 export const DSH_FORBIDDEN_SANDBOX_ARGS = /^(?:--permission-mode|--approval-policy|--patch)(?:=|$)/;
 
+/** Freehand flags the adapter itself sets; `extra_args` may never repeat or override them. */
+export const FREEHAND_MANAGED_ARGS = /^(?:--provider|--api-base|--api-key-env|--model|--effort|-p|--print|--json|-c|--continue|--resume|--fork|--fork-session)(?:=|$)/;
+
+/** Long options the adapter manages, without the leading `--`; Python argparse also accepts any unambiguous prefix of them. */
+const FREEHAND_MANAGED_LONG_OPTIONS: readonly string[] = [
+  "provider", "api-base", "api-key-env", "model", "effort", "print", "json", "continue", "resume", "fork", "fork-session",
+];
+/**
+ * Shortest prefix argparse could expand: a single letter already selects a managed option when it is unambiguous (`--e`,
+ * `--j`, `--m`, `--r` expand to `--effort`, `--json`, `--model`, `--resume`), so every prefix of one or more letters counts.
+ */
+const MIN_ARGPARSE_PREFIX_CHARS = 1;
+/** `-p`, `-c` and their attached forms (`-pfoo`, `-p=foo`, `-cfoo`). */
+const FREEHAND_MANAGED_SHORT_FLAG = /^-[pc]/;
+
+/**
+ * True when a Freehand `extra_args` entry sets a flag the adapter manages: the exact flag, its short form (also with an
+ * attached value), or any argparse long-option prefix abbreviation (`--mod`, `--api-k=X`, `--prov=...`) that Python's
+ * argparse would expand to a managed option.
+ */
+export function isFreehandManagedArg(arg: string): boolean {
+  if (FREEHAND_MANAGED_ARGS.test(arg)) return true;
+  if (!arg.startsWith("--") && FREEHAND_MANAGED_SHORT_FLAG.test(arg)) return true;
+  if (!arg.startsWith("--")) return false;
+  const equals = arg.indexOf("=");
+  const name = (equals < 0 ? arg : arg.slice(0, equals)).slice(2);
+  if (name.length < MIN_ARGPARSE_PREFIX_CHARS) return false;
+  return FREEHAND_MANAGED_LONG_OPTIONS.some((option) => option.startsWith(name));
+}
+
+/** Any Freehand `extra_args` entry is an unverified flag, so the published envelopes can no longer be claimed. */
+export function hasFreehandExtraArgs(extraArgs: readonly string[] | undefined): boolean {
+  return (extraArgs?.length ?? 0) > 0;
+}
+
 /**
  * True when `extra_args` on a sandboxed driver (`codex`, `dsh`) carries flags or `-c` overrides that alter its write
  * sandbox or approval policy: the published `write` envelope can no longer truthfully claim `workspace_sandboxed` /
@@ -507,6 +542,8 @@ export function hasWriteSandboxOverride(driver: DriverKind, extraArgs: readonly 
   if (driver === "dsh") {
     return extraArgs.some((arg) => DSH_FORBIDDEN_SANDBOX_ARGS.test(arg));
   }
+  // Freehand has no verified flag set at all: any extra argument is unverified.
+  if (driver === "freehand") return hasFreehandExtraArgs(extraArgs);
   return false;
 }
 
@@ -530,6 +567,12 @@ export function resolveHarnessEnvelopes(
 ): Record<RunMode, ExecutionEnvelope> {
   const copy = cloneEnvelopes(envelopes);
   if (isWrapperHarness(driver, harness)) {
+    return {
+      readonly: wrapperReadonlyEnvelope(copy.readonly),
+      write: wrapperReadonlyEnvelope(copy.write),
+    };
+  }
+  if (driver === "freehand" && hasFreehandExtraArgs(harness.extra_args)) {
     return {
       readonly: wrapperReadonlyEnvelope(copy.readonly),
       write: wrapperReadonlyEnvelope(copy.write),
@@ -568,6 +611,10 @@ export function resolveHarnessEcosystemEnvelopes(
   harness: Pick<HarnessConfig, "driver" | "binary" | "custom"> & Partial<Pick<HarnessConfig, "extra_args">>,
 ): Record<RunMode, EcosystemEnvelope> {
   if (adapter.ecosystemEnvelopes === undefined || isWrapperHarness(harness.driver, harness)) {
+    return { readonly: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE }, write: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE } };
+  }
+  // Freehand extra_args are unverified flags that may re-enable MCP servers, skills or instructions.
+  if (harness.driver === "freehand" && hasFreehandExtraArgs(harness.extra_args)) {
     return { readonly: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE }, write: { ...UNVERIFIED_ECOSYSTEM_ENVELOPE } };
   }
   const envelopes = cloneEcosystemEnvelopes(adapter.ecosystemEnvelopes);
@@ -1061,6 +1108,11 @@ const SANDBOX_SETUP_PATTERNS = [
   /os\s+error\s+(?:1314|1385)\b/i,
   /restricted\s+token[^\n]{0,60}(?:failed|error|denied)/i,
   /sandbox\s+(?:initialization|setup|startup)\s+failed/i,
+  // bubblewrap (Freehand's readonly sandbox on Linux) reports its setup failures on stderr with a `bwrap:` prefix.
+  // The bare word "bubblewrap" is not matched: provider prose and docs mention it without any failure.
+  /(?:^|\r?\n)\s*bwrap:\s/i,
+  // Anchored to the start of a line, so prose that merely mentions user namespaces is not read as a sandbox failure.
+  /(?:^|\r?\n)\s*(?:setting up uid map:|creating new namespace failed\b)/i,
 ];
 /** A bare "access denied" is a file permission error unless the text also names the sandbox machinery. */
 const ACCESS_DENIED_PATTERN = /os\s+error\s+5\b|access\s+is\s+denied/i;

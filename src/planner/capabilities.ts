@@ -1,7 +1,9 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
-import { adapterError, hasWriteSandboxOverride, isWrapperHarness, wrapperReadonlyEnvelope } from "../adapters/probe-utils.js";
+import {
+  adapterError, hasFreehandExtraArgs, hasWriteSandboxOverride, isWrapperHarness, wrapperReadonlyEnvelope,
+} from "../adapters/probe-utils.js";
 import { DRIVER_EXECUTION_ENVELOPES } from "../adapters/registry.js";
 import type { HarnessConfig } from "../config/schema.js";
 import { redactSecrets } from "../logging.js";
@@ -38,8 +40,9 @@ function tr(locale: Locale | undefined, en: string, ru: string): string {
 /**
  * The access envelope a run of `driver` in `mode` has. A probed health entry wins over the static table. A wrapper
  * harness (marked `custom`, or a binary other than the driver's own executable by bare name) is downgraded to unknown /
- * unverified in BOTH modes: the wrapper may drop or replace any flag the declared envelope relies on. A sandboxed driver
- * (`codex`/`dsh`) whose `extra_args` weaken write-mode sandboxing is downgraded in write mode too.
+ * unverified in BOTH modes: the wrapper may drop or replace any flag the declared envelope relies on, and so is a
+ * `freehand` harness with any `extra_args`. A sandboxed driver (`codex`/`dsh`) whose `extra_args` weaken write-mode
+ * sandboxing is downgraded in write mode too.
  */
 export function resolveExecutionEnvelope(
   driver: DriverKind,
@@ -51,6 +54,9 @@ export function resolveExecutionEnvelope(
   const harness = opts.harness;
   // `harness.custom` and a non-stock binary both mean a wrapper (same rule as discovery and `doctor`); fail closed on it.
   if (harness !== undefined && isWrapperHarness(driver, harness)) return wrapperReadonlyEnvelope(declared);
+  // Freehand extra_args are unverified flags in either mode (same rule as `resolveHarnessEnvelopes`), even when a probed
+  // health entry was computed before they were added.
+  if (driver === "freehand" && harness !== undefined && hasFreehandExtraArgs(harness.extra_args)) return wrapperReadonlyEnvelope(declared);
   if (mode === "write" && harness !== undefined && hasWriteSandboxOverride(driver, harness.extra_args)) {
     return {
       ...(declared.host_secrets_readable ? { host_secrets_readable: true } : {}),

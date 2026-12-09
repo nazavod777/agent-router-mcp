@@ -119,7 +119,7 @@ communicate with the user in the user's conversation language.
   widening fails closed with `SANDBOX_POLICY_VIOLATION`. `readonly` always loads no MCP server on
   every enforcing driver (`codex` and `dsh` included). The `agent-router` server itself is excluded
   unconditionally, by name or by an alias whose definition launches it. A selective
-  `mcp_allowlist` works only in `write` mode on `codex`, `claude`, `opencode`, `dsh`, and `gemini`,
+  `mcp_allowlist` works only in `write` mode on `codex`, `claude`, `opencode`, `dsh`, `gemini`, and `freehand`,
   needs `allow_unsandboxed_write = true`, and fails closed on every other driver and on wrappers.
   `mcp_allowlist: []` or `inherit_mcp: false` always switches MCP off.
 - **Depth gates:** at `ORCH_DEPTH >= orch_max_depth`, mutating `orch_integrate` actions (`stage`,
@@ -309,7 +309,10 @@ for routine edits.
   no shell (they read only inside `cwd`); `codex` and `dsh` are `host_readable` with an
   OS-sandboxed `readonly_sandboxed` shell (they can read host paths such as `/var/log` and run
   `journalctl`, `ss`, `git log`; this includes host secrets, so name only the paths the task
-  needs); other CLIs are `unknown` and are never trusted for a declared requirement. Brief
+  needs); `freehand` gets the same `host_readable` + `readonly_sandboxed` envelope once its
+  native sandbox is verified (Linux `bwrap`, falling back to Landlock + `seccomp-bpf`; macOS
+  Seatbelt `sandbox-exec`; Windows through WSL2 with a Linux sandbox inside it), and otherwise
+  its readonly mode fails closed; other CLIs are `unknown` and are never trusted for a declared requirement. Brief
   `orch_catalog` rows carry `readonly_envelope`; `detail: "full"` and every `orch_plan_preview`
   row (`execution_envelope`) carry the full envelope.
 - When the task needs host access (reading `/var/log/...`, `/etc/...`, another repository, or a
@@ -495,7 +498,7 @@ is refused with `INVALID_INPUT`: peers share one role routing. Choose ONE layout
   - NEVER chain across new user prompts or independent parallel subtasks, or into fresh
     cross-vendor reviews, `design_consult` advisors, or security-sensitive runs after
     untrusted content. For a fresh review pass the artifact with `inputs` + `cwd_from` (§2a).
-  - The compact handoff works across all 17 CLIs, including cross-vendor failover. A `write`
+  - The compact handoff works across all 18 CLIs, including cross-vendor failover. A `write`
     continuation with `isolation: "worktree"` automatically reuses the parent's worktree,
     preserving uncommitted edits, only when the parent is a `write` job in the same git
     repo whose worktree still exists on disk, was not cleaned up, and whose process tree
@@ -572,6 +575,11 @@ Antigravity, generic MCP clients): the user must always see what is running and 
   the byte budget cut off finished jobs. Event delivery wakes the call; closely spaced completions may
   be coalesced for about 1.5 seconds. Use `until: "all_terminal"` only when no work can
   proceed earlier.
+  - **Freehand hosts:** Microsoft Freehand runs `orchestrator` behind a persistent Unix-socket daemon
+    (`persistent: true`, 300 s idle timeout, 120 s default per-call timeout).
+    A Freehand session waiting on async jobs calls
+    `orch_status({ plan_id, until: "any_terminal", wait_ms: 90000 })` (inside the 120 s call timeout)
+    and repeats it, never idling over 5 minutes in a shell wait.
 - **Advisor quorum (non-blocking).** For a 3-advisor readonly wave you may proceed on soft quorum:
   `orch_status({ plan_id, until: "quorum", ... })`, or once `min_completed` advisors from the required
   independent non-host vendor families completed. Never cancel the straggler: keep it running and

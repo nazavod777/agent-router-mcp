@@ -85,6 +85,24 @@ describe("looksLikeSandboxUnavailable", () => {
     expect(looksLikeSandboxUnavailable("setup.log: Access is denied (os error 5)", "linux")).toBe(false);
     expect(looksLikeSandboxUnavailable("setup.log: Access is denied (os error 5)", "win32")).toBe(true);
   });
+
+  it.each([
+    "bwrap: setting up uid map: Permission denied",
+    "setting up uid map: Permission denied",
+    "warning: retrying\n  setting up uid map: Permission denied",
+    "creating new namespace failed: Operation not permitted",
+    "bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces",
+  ])("recognizes the line-start bubblewrap failure %j", (text) => {
+    expect(looksLikeSandboxUnavailable(text, "linux")).toBe(true);
+  });
+
+  it.each([
+    "unprivileged user namespaces are disabled for the tool I inspected",
+    "The report explains setting up uid map: it maps the caller to root.",
+    "Docs: creating new namespace failed on old kernels, see the FAQ.",
+  ])("does not flag prose that mentions namespaces mid-sentence %j", (text) => {
+    expect(looksLikeSandboxUnavailable(text, "linux")).toBe(false);
+  });
 });
 
 describe("SANDBOX_UNAVAILABLE classification", () => {

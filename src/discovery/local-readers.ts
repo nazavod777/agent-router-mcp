@@ -12,6 +12,9 @@
  * - Missing files are silent; unreadable, oversized or invalid files become `source_unreadable` diagnostics that name only the
  *   file's base name and a fixed reason, never file content or parser text.
  *
+ * The Freehand reader compares `api_base` values only to decide which routes belong to the harness; they are never output. It
+ * opens `config.json` and `models.json` and never `auth.json`.
+ *
  * Probe-only drivers (`cursor`, `kiro`, `muse`) keep no readable local model source: they return an empty observation without
  * diagnostics, and only the CLI listing probes of Layer 2 can find their models.
  */
@@ -21,6 +24,7 @@ import { posix, win32 } from "node:path";
 import { performance } from "node:perf_hooks";
 import { parse as parseToml } from "smol-toml";
 import { parseDocument as parseYamlDocument } from "yaml";
+import { FREEHAND_DEFAULT_API_BASE, FREEHAND_PROVIDERS, type FreehandProvider } from "../adapters/freehand-credentials.js";
 import { stripJsoncComments } from "../config/cli-limits.js";
 import { getEnvValue } from "../runtime/guard.js";
 import type { DriverKind } from "../drivers.js";
@@ -750,12 +754,102 @@ const readVibe: Reader = async (ctx) => {
   }
 };
 
+// ---------------------------------------------------------------------------
+// Freehand: config.json (active route + named connections) enriched by models.json. Strictly offline: `auth.json` is never read.
+// ---------------------------------------------------------------------------
+
+const DEFAULT_FREEHAND_PROVIDER: FreehandProvider = "openai-responses";
+
+interface FreehandRoute { provider: FreehandProvider; apiBase: string }
+
+function freehandProvider(value: unknown): FreehandProvider | undefined {
+  return typeof value === "string" && (FREEHAND_PROVIDERS as readonly string[]).includes(value) ? value as FreehandProvider : undefined;
+}
+
+function nonBlankString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+/** Same comparison form as the adapter's endpoint matching: trimmed, no trailing slash, case-insensitive. */
+function normalizeFreehandBase(base: string): string {
+  return base.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+/**
+ * The (provider, api_base) a config block routes to; a missing or blank provider is the Freehand default, a missing base the
+ * provider's own. An unrecognized provider has no known route (undefined), so its models are never attributed to the default.
+ */
+function freehandRouteOf(block: unknown): FreehandRoute | undefined {
+  const rawProvider = nonBlankString(own(block, "provider"));
+  const provider = rawProvider === undefined ? DEFAULT_FREEHAND_PROVIDER : freehandProvider(rawProvider);
+  if (provider === undefined) return undefined;
+  const apiBase = nonBlankString(own(block, "api_base")) ?? FREEHAND_DEFAULT_API_BASE[provider];
+  return { provider, apiBase: normalizeFreehandBase(apiBase) };
+}
+
+/** The route of this harness: its own settings win, and the user's `api_base` is inherited only for the user's own provider. */
+function harnessFreehandRoute(harness: LocalReadInput["harness"], userConfig: unknown): FreehandRoute {
+  const userProvider = freehandProvider(own(userConfig, "provider")) ?? DEFAULT_FREEHAND_PROVIDER;
+  const provider = freehandProvider(harness.default_upstream_provider) ?? userProvider;
+  const inherited = provider === userProvider ? nonBlankString(own(userConfig, "api_base")) : undefined;
+  const apiBase = nonBlankString(harness.api_base) ?? inherited ?? FREEHAND_DEFAULT_API_BASE[provider];
+  return { provider, apiBase: normalizeFreehandBase(apiBase) };
+}
+
+function sameFreehandRoute(left: FreehandRoute | undefined, right: FreehandRoute): boolean {
+  return left !== undefined && left.provider === right.provider && left.apiBase === right.apiBase;
+}
+
+/** Named connections as a list, whether config.json stores them as an array or as a record keyed by name. */
+function freehandConnections(ctx: Context, value: unknown): unknown[] {
+  return Array.isArray(value) ? listOf(ctx, value) : entriesOf(ctx, value).map(([, connection]) => connection);
+}
+
+/** A connection's model slugs: an array of strings, or an object whose keys are the slugs. */
+function freehandConnectionModels(ctx: Context, value: unknown): string[] {
+  return isObject(value) ? entriesOf(ctx, value).map(([slug]) => slug) : stringsOf(ctx, value);
+}
+
+/** Exact `cli_model` literals (slashes kept) of the active config and of the connections that route like this harness. */
+function attributableFreehandModels(ctx: Context, userConfig: unknown): string[] {
+  const route = harnessFreehandRoute(ctx.input.harness, userConfig);
+  const slugs = new Set<string>();
+  const offer = (value: unknown): void => {
+    const slug = nonBlankString(value);
+    if (slug !== undefined) slugs.add(slug);
+  };
+  if (sameFreehandRoute(freehandRouteOf(userConfig), route)) offer(own(userConfig, "model"));
+  for (const connection of freehandConnections(ctx, own(userConfig, "connections"))) {
+    const block = own(connection, "config");
+    // A connection without a config object, or with a provider Freehand does not know, has no route of its own: it must not be
+    // read as the default openai-responses route.
+    if (!isObject(block) || !sameFreehandRoute(freehandRouteOf(block), route)) continue;
+    offer(own(block, "model"));
+    for (const slug of freehandConnectionModels(ctx, own(connection, "models"))) offer(slug);
+  }
+  return [...slugs];
+}
+
+const readFreehand: Reader = async (ctx) => {
+  const home = envPath(ctx, "FREEHAND_HOME") ?? ctx.path.join(ctx.input.homeDir, ".freehand");
+  const userConfig = await loadData(ctx, ctx.path.join(home, "config.json"), "json");
+  if (!isObject(userConfig)) return;
+  const slugs = attributableFreehandModels(ctx, userConfig);
+  if (slugs.length === 0) return;
+  // models.json merges every provider by slug, so it only enriches the slugs above and never adds a model of its own.
+  const catalog = at(await loadData(ctx, ctx.path.join(home, "models.json"), "json"), "models");
+  for (const slug of slugs) {
+    const entry = own(catalog, slug);
+    addModel(ctx, { model: slug, displayName: own(entry, "display_name"), context: own(entry, "context_window") });
+  }
+};
+
 /** Probe-only drivers: no local source exists, so the observation stays empty and silent. */
 const readNothing: Reader = async () => undefined;
 
 const READERS: Record<DriverKind, Reader> = {
   claude: readClaude, codex: readCodex, dsh: readDsh, pi: readPi, antigravity: readAntigravity, opencode: readOpenCode,
-  gemini: readGemini, cursor: readNothing, grok: readGrok, kiro: readNothing, fx: readFx, muse: readNothing,
+  gemini: readGemini, freehand: readFreehand, cursor: readNothing, grok: readGrok, kiro: readNothing, fx: readFx, muse: readNothing,
   copilot: readCopilot, droid: readDroid, qwen: readQwen, kimi: readKimi, vibe: readVibe,
 };
 

@@ -6,14 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+First-class Microsoft Freehand support with native readonly OS sandboxes on Linux, macOS, and Windows WSL2, durable review lineage convergence, inter-round delta review packets, and right-sized delta reviews.
+
 ### Added
 
+- **Microsoft Freehand Driver (`driver = "freehand"`, `freehand-ai >= 0.1.3`)**: 18th built-in CLI driver (`verified` contract) with NDJSON streaming, native effort mapping, typed harness endpoint fields (`api_base`, `api_key_env`, `auth_mode`, `default_upstream_provider` across `openai-responses`, `openai-chat`, `anthropic`, `copilot`), stock-binary multi-provider harnesses without `custom = true`, host-side ChatGPT OAuth token leasing with job-budget-aligned refresh (`expectedRunSec`, `FREEHAND_AUTH_BASE = disabled://freehand-lease-refresh-disabled`, deterministic sentinel refresh token, per-home lock), strictly offline discovery (`$FREEHAND_HOME/config.json` and `models.json`, never reading `auth.json`), MCP client registration (`agrmcp setup --target freehand` with `persistent: true`, strict JSON, and Python-truthy `url` conflict handling), Settings UI endpoint controls, built-in catalog cards (`freehand-gpt-6.2-sol`, `freehand-gpt-6.1-terra` — 18 harnesses and 45 models total), and example config [`docs/examples/freehand-multi-provider.toml`](docs/examples/freehand-multi-provider.toml).
+- **Cross-OS Native Readonly Sandboxes for Freehand (Linux, macOS, Windows WSL2)**:
+  - **Linux Tier 1 (`bwrap`)**: bubblewrap mount/user/PID/IPC/UTS namespaces with read-only root, masked private/temp/config/state directories, symlinked credential target masking, git worktree `gitdir`/`commondir` pointer validation, and live functional self-test.
+  - **Linux Tier 2 (`Landlock ABI >= 3 + seccomp-bpf`)**: zero-dependency Python `ctypes` fallback for hosts without `bwrap` or unprivileged user namespaces, enforcing complement read-allowlist, writable-only job home, blocked metadata/bypass syscalls, blocked `AF_UNIX` sockets, and `pidfd_send_signal` / signal guards below ABI 6 with live kernel self-test.
+  - **macOS (`Seatbelt /usr/bin/sandbox-exec`)**: deny-default parameterized SBPL profile (`-D` parameters, no raw path interpolation), private runtime root outside `ORCH_STATE_DIR` with `lstat` + UID ownership checks, outbound loopback TCP denial unless `api_base` is loopback, and unsandboxed negative-control + sandboxed enforcement self-test.
+  - **Windows (`WSL2 Bridge`)**: seamless offline WSL2 discovery (`wsl.exe` resolved via `%SystemRoot%\System32\wsl.exe`, UTF-16LE/BE/UTF-8 & localized column decoding, WSL1 and helper-distro exclusion), stdin-framed `WSL_BOOTSTRAP_LOADER` supervisor (never putting prompts, secrets, or large scripts on `CreateProcess` argv), local-Linux-filesystem-only job homes (refusing `/mnt/*`, 9p, drvfs, FUSE, network mounts), `/run/WSL` interop masking, symlink-safe cleanup, chunk-boundary-safe in-WSL stdout/stderr secret redaction, and separated `agrmcp-wsl-sandbox:` / `auth:` / `config:` diagnostics.
 - **Durable Review Lineage Convergence (`LineageLedger`, Ceiling-4, Early Stops S1/S2)**: per-artifact durable lineage ledger (`src/runtime/lineage-ledger.ts`) surviving restarts and plan boundaries with `defaults.max_review_rounds` base rounds plus at most one earned cross-vendor confirmation round (absolute ceiling 4), `no_op_repair` (S1) and `stalled` (S2) early stops, lossless scoped `s1:` artifact fingerprinting, fail-closed `orch_integrate` gating (for both planned and standalone worktree candidates, including earned confirmation round 4 satisfaction across multi-peer review nodes), and crash-recoverable pending lineage closures.
 - **VerdictSchema v2 & Pure Convergence Contracts**: canonical finding IDs (`finding_id`), `provenance` (`regression` | `preexisting` | `repair_introduced`), `closed[]` attestation, `[A1..An]` structured acceptance tracking, and round-aware normalization (`min(round)` for mixed R1+R2 reviews).
 - **Inter-Round Delta Review Packets & Attestation-Based Closure (`src/runtime/delta-packet.ts`)**: round ≥ 2 reviews receive a scoped `<delta_review_packet>` built from real Git `tree` objects (`prev_round_tree..curr_tree`, validated with `cat-file -t` and restricted by lineage/cwd pathspecs), fail-closed attested closure (unattested prior blockers stay open and veto `approve` end-to-end across `LineageLedger`, `JobRecord`, `structured.json`, `PlanLedger`, and `orch_integrate`), multi-line unified-diff secret redaction (`redactUnifiedDiffSecrets`), abort-signal propagation, and compact budget degradation without losing `UNAVAILABLE` / `TRUNCATED` notices.
 - **Right-Sized Delta Reviews (`subtasks[].delta_review`) & Class-Wide Repair Brief (`buildRepairBrief`)**: strict JSON boolean `subtasks[].delta_review` right-sizes unpinned readonly R ≥ 2 reviews from `high`/`xhigh` to `medium` on the same deep model while persisting `effort_pinned` and `base_effort` (restoring `base_effort` at runtime whenever any held lineage is on round 1 or 0 lineages resolve); `buildUnifiedDeltaReviewSubtask` and `buildRepairBrief` (grouping blockers by raw unclipped invariant key with budget-isolated `closedIds`) exported cleanly without ESM import cycles.
 - **Runtime, Adapter & Role Hardening**: improved deadline timers, polling/stall vetoes, worktree GC, orphaned `plans/.fingerprint-surfaces` pruning, `PlanLedger` crash-recovery reservation release, dual-flag Codex unknown-version subagent clamp (`agents.enabled=false` + `features.multi_agent=false`), Claude/Codex streaming and error parsing improvements, and expanded role aliases.
-- **Expanded Offline Test Suite**: grown to **91 files and 5,758 tests** (+1,106 tests over `v0.4.1`'s 4,652 in 85 files).
+- **Expanded Offline Test Suite**: grown to **93 files and 6,111 tests** (+1,459 tests over `v0.4.1`'s 4,652 in 85 files), including live Linux `bwrap` and Landlock+seccomp kernel checks, macOS Seatbelt enforcement tests, and Windows WSL2 unit coverage in CI.
+
+### Security
+
+- Custom Freehand `api_base` endpoints without an explicit `api_key_env` never receive default provider keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`): `auth_mode = "auto"` runs strictly keyless (and `api_key` / `anthropic` fail closed with `CONFIG_INVALID`), and `api_key_env` is never inherited from `$FREEHAND_HOME/config.json` across a different `api_base`. Set `api_key_env` explicitly whenever a custom gateway requires an API key.
+- Windows WSL2 invocations resolve `wsl.exe` from `%SystemRoot%\System32\wsl.exe` instead of bare `wsl.exe` so an untrusted working directory cannot hijack process spawn, and redact all in-WSL staged API keys, leased ChatGPT access tokens, and lease sentinels inside the WSL relay before forwarding stdout/stderr to Windows.
+- Landlock seccomp filters (both native Linux and WSL2) block `pidfd_send_signal` (syscall 424) below ABI 6, closing `/proc/<pid>` directory-fd signaling alongside `pidfd_open`.
 
 ### Fixed
 
@@ -21,6 +37,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Vetoed reviewers re-run on the same artifact version now receive a non-destructive M15 `final_verdict` refusal instead of exhausting the lineage with S1 `no_op_repair`.
 - Shared ordinal aliases (`F1`) can no longer close or shadow distinct blockers within or across lineages, while canonical `finding_id`s shared across multiple lineages close cleanly in all holding lineages.
 - Readonly `base_ref` reviews bind to `base_ref^{tree}` rather than the dirty shared checkout; `markLineageClosed` preserves live `integration_claims`; `reconcilePendingClosures` promotes crashed landed `apply` stages from `staged` to `applied` across `JobRecord`, `PlanLedger`, and lineages.
+- Anchored `bwrap` / user-namespace failure matching in `probe-utils.ts` to start-of-line launcher output so mid-sentence prose mentioning user namespaces never triggers false `SANDBOX_UNAVAILABLE` harness cooldowns.
+- Fixed Settings UI driver switching to clear `default_upstream_provider` symmetrically when switching to or from `freehand`, and Freehand offline discovery to skip connections with unrecognized provider names instead of attributing them to `openai-responses`.
 
 ## [0.4.1] - 2026-12-01
 
@@ -159,7 +177,8 @@ First open-source release.
 - Settings UI: loopback-only binding, `Host` validation, one-time bootstrap token with a 5-minute TTL, `HttpOnly; SameSite=Strict` cookie, `Sec-Fetch-Site: same-origin`, and an `X-Orch-Token` required on all `/api/*` calls.
 - Zero telemetry: no outbound network requests from the router itself.
 
-[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/nazavod777/agent-router-mcp/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/nazavod777/agent-router-mcp/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/nazavod777/agent-router-mcp/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/nazavod777/agent-router-mcp/compare/v0.3.0...v0.3.1

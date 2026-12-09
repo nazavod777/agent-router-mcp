@@ -332,6 +332,8 @@ function candidatesFor(driver: DriverKind, harness: HarnessConfig, opts: Resolve
     case "droid": return [{ path: path.join(home, ".factory", "settings.json"), format: "json" }];
     case "qwen": return [{ path: path.join(envPath(opts, "QWEN_HOME") ?? path.join(home, ".qwen"), "settings.json"), format: "json" }];
     case "kimi": return kimiCandidates(opts);
+    // Freehand has no concurrency or subagent settings of its own, so no config file is scanned.
+    case "freehand": return [];
     default: return [];
   }
 }
@@ -549,11 +551,16 @@ function claudeEnvLayer(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): Reco
 // Public API
 // ---------------------------------------------------------------------------
 
+/** Drivers that are always started without native subagents (no role/subagent mechanism to configure or disable). */
+export const ROLELESS_DRIVERS: ReadonlySet<DriverKind> = new Set<DriverKind>(["pi", "freehand"]);
+
 /** Limits with nothing discovered; the runtime then falls back to `default_harness_concurrency`. */
 export function emptyCliLimits(driver: DriverKind, warnings: string[] = []): CliLimits {
+  // A roleless driver never runs native subagents, so even a failed discovery must not report them as "unknown".
+  const roleless = ROLELESS_DRIVERS.has(driver);
   return {
-    driver, max_concurrent: 0, native_subagents: "unknown", source: "fallback", fallback_used: true,
-    discovered_keys: [], config_files: [], warnings,
+    driver, max_concurrent: 0, ...(roleless ? { max_depth: 0 } : {}), native_subagents: roleless ? "disabled_by_invocation" : "unknown",
+    source: "fallback", fallback_used: true, discovered_keys: [], config_files: [], warnings,
   };
 }
 
@@ -576,7 +583,7 @@ export function clearCliLimitsCache(): void {
 function buildLimits(driver: DriverKind, findings: Findings, files: string[], warnings: string[]): CliLimits {
   const disabledByConfig = findings.enabled === false || findings.maxConcurrent === 0 || findings.maxDepth === 0;
   const maxConcurrent = (findings.maxConcurrent ?? 0) >= 1 ? findings.maxConcurrent! : 0;
-  const native = driver === "pi" ? "disabled_by_invocation"
+  const native = ROLELESS_DRIVERS.has(driver) ? "disabled_by_invocation"
     : disabledByConfig ? "disabled_by_config" : findings.keys.size > 0 || findings.toolSubagentEnabled ? "enabled" : "unknown";
   const fromConfig = maxConcurrent >= 1;
   return {
@@ -679,7 +686,8 @@ export async function discoverCliLimits(
   let cacheKey: string | undefined;
   try {
     const candidates = candidatesFor(driver, harness, opts, warnings);
-    cacheKey = JSON.stringify([driver, harness.profile ?? null, opts.cwd, opts.platform, opts.home, opts.systemRoot ?? null,
+    cacheKey = JSON.stringify([driver, harness.profile ?? null, harness.api_base ?? null, harness.api_key_env ?? null,
+      harness.auth_mode ?? null, opts.cwd, opts.platform, opts.home, opts.systemRoot ?? null,
       RELEVANT_ENV.map((name) => envValue(opts, name) ?? null)]);
     const stalled = timeoutFallbacks.get(cacheKey);
     if (!opts.refresh && stalled && stalled.expiresAt > Date.now()) return structuredClone(stalled.limits);

@@ -22,7 +22,41 @@ const ORCHESTRATOR_DEFINITION_PATTERNS: readonly RegExp[] = [
   /(?:^|[\\/\s"'])agrmcp(?:\.(?:cmd|exe|ps1|js))?(?:@[^\s"']*)?(?:$|[\s"'])/i,
   /(?:^|[\\/\s"'])orchestrator-mcp(?:\.(?:cmd|exe|ps1|js))?(?:@[^\s"']*)?(?:$|[\s"'])/i,
   /dist[\\/]+cli[\\/]+(?:main|mcp)\.js/i,
+  // The legacy `orch mcp` command line written as one string (for example `command = "orch mcp"`).
+  /(?:^|[\\/\s"'])orch(?:\.(?:cmd|exe|ps1|js))?\s+mcp(?:$|[\s"'])/i,
 ];
+
+/** The legacy `orch` launcher (with an optional Windows suffix), compared against a path's last segment. */
+const LEGACY_ORCH_COMMAND = /^orch(?:\.(?:cmd|exe|ps1|js))?$/i;
+const LEGACY_MCP_SUBCOMMAND = "mcp";
+const MAX_LEGACY_SCAN_TOKENS = 64;
+
+function lastPathSegment(text: string): string {
+  const parts = text.trim().replace(/^["']|["']$/g, "").split(/[\\/]/);
+  return parts[parts.length - 1] ?? "";
+}
+
+/**
+ * True when a structured definition (`{ command, args }`, or an array of layered definitions) runs the legacy `orch mcp`:
+ * an `orch` launcher token followed directly by `mcp`, whether `orch` is the command (`command = "/usr/bin/orch",
+ * args = ["mcp"]`) or an argument of a runner (`command = "npx", args = ["orch", "mcp"]`).
+ */
+function runsLegacyOrchMcp(definition: unknown, depth = 0): boolean {
+  if (depth > MAX_DEFINITION_DEPTH) return false;
+  if (Array.isArray(definition)) return definition.some((layer) => runsLegacyOrchMcp(layer, depth + 1));
+  if (typeof definition !== "object" || definition === null) return false;
+  const record = definition as Record<string, unknown>;
+  const command = typeof record.command === "string" ? [record.command] : [];
+  const args = Array.isArray(record.args) ? record.args.slice(0, MAX_LEGACY_SCAN_TOKENS) : [];
+  const tokens = [...command, ...args];
+  for (let index = 0; index + 1 < tokens.length; index += 1) {
+    const token = tokens[index];
+    const next = tokens[index + 1];
+    if (typeof token !== "string" || typeof next !== "string") continue;
+    if (LEGACY_ORCH_COMMAND.test(lastPathSegment(token)) && next.trim().toLowerCase() === LEGACY_MCP_SUBCOMMAND) return true;
+  }
+  return false;
+}
 
 /** Fields of a server definition that never name what runs (secrets live there); they are not inspected. */
 const SKIPPED_DEFINITION_KEYS: ReadonlySet<string> = new Set(["env", "environment", "headers", "http_headers", "env_vars"]);
@@ -66,11 +100,13 @@ export function isOrchestratorMcpServerName(name: string): boolean {
 /**
  * True when an MCP server entry is this orchestrator — or its definition is too deep or large to inspect completely
  * (fail closed): by its name, or, for an alias such as `my-router`, by its definition (`command`, `args`, `url`, ...
- * referencing `agent-router-mcp`, `agrmcp`, `dist/cli/main.js` or `dist/cli/mcp.js`). Such a server is never loaded by a
+ * referencing `agent-router-mcp`, `agrmcp`, `dist/cli/main.js` or `dist/cli/mcp.js`, or running the legacy `orch mcp`).
+ * Such a server is never loaded by a
  * worker, whatever an allowlist or `inherit_mcp` says.
  */
 export function isOrchestratorMcpServer(name: string, definition?: unknown): boolean {
   if (isOrchestratorMcpServerName(name)) return true;
+  if (runsLegacyOrchMcp(definition)) return true;
   const inspected = definitionStrings(definition);
   if (inspected.incomplete) return true;
   return inspected.strings.some((text) => ORCHESTRATOR_DEFINITION_PATTERNS.some((pattern) => pattern.test(text)));
@@ -305,6 +341,6 @@ export function assertNoSelectiveMcpAllowlist(label: string, input: { mode: RunM
   if (mcpRunPolicy(input).kind !== "allowlist") return;
   throw mcpPolicyViolation(
     `${label} cannot enforce a selective MCP allowlist (mcp_allowlist): it has no verified way to load only the named MCP servers. ` +
-    "Remove mcp_allowlist for this harness or run, set inherit_mcp = false, or use a harness that supports it (codex, claude, opencode, dsh, gemini).",
+    "Remove mcp_allowlist for this harness or run, set inherit_mcp = false, or use a harness that supports it (codex, claude, opencode, dsh, gemini, freehand).",
   );
 }

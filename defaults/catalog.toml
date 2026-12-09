@@ -112,6 +112,14 @@ enabled = true
 write_permission_mode = "auto_edit"
 extra_args = []
 
+[harnesses.freehand]
+driver = "freehand"
+display_name = "Microsoft Freehand"
+binary = "freehand"
+default_upstream_provider = "openai-responses"
+enabled = true
+extra_args = []
+
 # Experimental built-in drivers: verify flags against the local CLI version.
 
 [harnesses.cursor]
@@ -449,6 +457,75 @@ avoid_for = [
   "Ambiguous specs and contract changes",
 ]
 checked_at = "2026-11-25"
+enabled = true
+
+# ---------------------------------------------------------------------------
+# Models — Microsoft Freehand (OpenAI via ChatGPT login or API key)
+# ---------------------------------------------------------------------------
+
+[models."freehand-gpt-6.2-sol"]
+harness = "freehand"
+cli_model = "gpt-6.2-sol"
+vendor_family = "openai"
+display_name = "GPT-6.2 Sol (Freehand)"
+tier = "deep"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+cost_tier = "medium"
+cost_note = "Same model pricing as the codex GPT-6.2 Sol card; a ChatGPT login or an API key pays for it."
+speed_note = "Fast on medium, reasonable on high/xhigh."
+context_window = 1050000
+strengths = [
+  "Terminal and DevOps engineering with a 1M-token context window",
+  "Readonly runs sit in a verified OS sandbox with host reads on all 3 OSes (Linux bwrap/Landlock, macOS Seatbelt, Windows WSL2)",
+  "Works with a ChatGPT login or a custom endpoint matching the configured provider and auth_mode",
+]
+weaknesses = [
+  "Readonly isolation needs a verified sandbox (bwrap or Landlock, Seatbelt, or WSL2); without one a readonly run fails closed",
+  "Write mode has no OS sandbox: it runs unsandboxed and can read host secrets",
+]
+best_for = [
+  "Debugging and implementation in a git worktree (isolation = \"worktree\")",
+  "Readonly host-path diagnostics on Linux, macOS, or Windows with WSL2",
+  "Long-context codebase analysis",
+]
+avoid_for = [
+  "Unsandboxed write on a shared checkout: prefer isolation = \"worktree\"",
+  "Readonly runs on hosts without a verified sandbox (no bwrap or Landlock on Linux, no WSL2 on Windows)",
+]
+checked_at = "2026-12-08"
+enabled = true
+
+[models."freehand-gpt-6.1-terra"]
+harness = "freehand"
+cli_model = "gpt-6.1-terra"
+vendor_family = "openai"
+display_name = "GPT-6.1 Terra (Freehand)"
+tier = "standard"
+efforts = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+cost_tier = "low"
+cost_note = "Same model pricing as the codex GPT-6.1 Terra card; roughly half the price of Sol."
+speed_note = "Fast; good for quick subagents."
+context_window = 1050000
+strengths = [
+  "Narrow, verifiable edits and tests that follow a pattern",
+  "Large 1M-token context for a standard-tier model",
+  "Readonly runs sit in a verified OS sandbox with host reads on all 3 OSes (Linux bwrap/Landlock, macOS Seatbelt, Windows WSL2)",
+]
+weaknesses = [
+  "Trails Sol on deep system logic and architecture",
+  "Write mode has no OS sandbox: it runs unsandboxed and can read host secrets",
+]
+best_for = [
+  "Narrow, verifiable edits in a git worktree (isolation = \"worktree\")",
+  "Fast readonly repo recon and research summaries on Linux, macOS, or Windows with WSL2",
+]
+avoid_for = [
+  "Architecture and complex system logic",
+  "Unsandboxed write on a shared checkout: prefer isolation = \"worktree\"",
+]
+checked_at = "2026-12-08"
 enabled = true
 
 # ---------------------------------------------------------------------------

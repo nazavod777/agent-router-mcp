@@ -1,5 +1,5 @@
 import type { NativeSubagentsControl } from "../adapters/types.js";
-import { DEFAULT_CLI_CONCURRENCY_FALLBACK, type CliLimits } from "../config/cli-limits.js";
+import { DEFAULT_CLI_CONCURRENCY_FALLBACK, ROLELESS_DRIVERS, type CliLimits } from "../config/cli-limits.js";
 import type { DefaultsConfig, HarnessConfig, NativeSubagentPolicy } from "../config/schema.js";
 import type { DriverKind } from "../drivers.js";
 import type { HarnessConcurrencyInfo } from "../types.js";
@@ -28,11 +28,11 @@ function unenforcedPolicyWarning(driver: DriverKind, depthZero: boolean): string
 
 /**
  * A warning when a subtask asks for `native_subagents = "off"` on a driver that cannot enforce it (the request still runs; the
- * CLI just cannot be told to stay single-agent). Empty for an enforcing driver, for Pi (always started without subagents) and
- * for any other override.
+ * CLI just cannot be told to stay single-agent). Empty for an enforcing driver, for roleless drivers such as Pi and Freehand
+ * (always started without subagents) and for any other override.
  */
 export function nativeSubagentsOverrideWarnings(driver: DriverKind, override?: NativeSubagentPolicy): string[] {
-  if (override !== "off" || POLICY_OFF_ENFORCING_DRIVERS.has(driver) || driver === "pi") return [];
+  if (override !== "off" || POLICY_OFF_ENFORCING_DRIVERS.has(driver) || ROLELESS_DRIVERS.has(driver)) return [];
   return [`This subtask asks for native_subagents = "off", but ${unenforcedPolicyWarning(driver, false)}`];
 }
 
@@ -49,8 +49,8 @@ export function resolveHarnessConcurrency(input: ResolveHarnessConcurrencyInput)
   const policyOff = defaults.native_subagents === "off" || depthZero;
   const enforcesPolicyOff = POLICY_OFF_ENFORCING_DRIVERS.has(cliLimits.driver);
   const nativeSubagents: HarnessConcurrencyInfo["native_subagents"] = policyOff && enforcesPolicyOff ? "disabled_by_policy" : cliLimits.native_subagents;
-  // Pi is always started without subagents, so it needs no warning even though no policy flag exists.
-  const warnings = policyOff && !enforcesPolicyOff && cliLimits.driver !== "pi"
+  // Roleless drivers (Pi, Freehand) are always started without subagents, so they need no warning even though no policy flag exists.
+  const warnings = policyOff && !enforcesPolicyOff && !ROLELESS_DRIVERS.has(cliLimits.driver)
     ? [...cliLimits.warnings, unenforcedPolicyWarning(cliLimits.driver, depthZero && defaults.native_subagents !== "off")]
     : cliLimits.warnings;
   const nativeDisabled = nativeSubagents === "disabled_by_policy" || nativeSubagents === "disabled_by_config"

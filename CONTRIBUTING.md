@@ -31,7 +31,7 @@ CI runs the same gate on Linux and macOS (Node 22 and 24) and a Windows subset. 
 
 | Path | Role |
 |---|---|
-| `src/drivers.ts` | Single source of truth for the 17 `DRIVER_KINDS` and their metadata |
+| `src/drivers.ts` | Single source of truth for the 18 `DRIVER_KINDS` and their metadata |
 | `src/adapters/` | One adapter per CLI: argv builders, output parsers, identity probes |
 | `src/config/` | Layered sparse TOML resolver, Zod schemas (`schema.ts`), entity ID policy, atomic locked writer |
 | `defaults/catalog.toml` | Built-in catalog: harnesses, models, aliases, presets |

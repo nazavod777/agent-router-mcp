@@ -7,6 +7,7 @@ import { ClaudeAdapter } from "../../src/adapters/claude.js";
 import { CodexAdapter, nativeSubagentArgs, toStrictCodexOutputSchema } from "../../src/adapters/codex.js";
 import { DshAdapter } from "../../src/adapters/dsh.js";
 import { CopilotAdapter, KimiAdapter } from "../../src/adapters/ecosystem.js";
+import { FreehandAdapter } from "../../src/adapters/freehand.js";
 import { GeminiAdapter } from "../../src/adapters/gemini.js";
 import { OpenCodeAdapter } from "../../src/adapters/opencode.js";
 import { MAX_DIAGNOSTIC_ERROR_BYTES, BoundedMessages } from "../../src/adapters/parsers.js";
@@ -451,7 +452,7 @@ describe("inconclusive probes", () => {
     const harness = mock("codex-config", `
       const a = process.argv.slice(2);
       if (a[0] === "--version") { console.log("codex-cli 0.172.0"); process.exit(0); }
-      console.error("Error loading config.toml: invalid TOML at line 3");
+      require("node:fs").writeSync(2, "Error loading config.toml: invalid TOML at line 3");
       process.exit(1);`);
     const health = await new CodexAdapter().probe("codex", harness, { timeoutMs: TIMEOUT_MS });
     expect(health).toMatchObject({ installed: true, auth_status: "unknown", probe_inconclusive: true });
@@ -521,6 +522,15 @@ describe("invocation outputMode", () => {
     const invocation = await build(adapter, request(driver, "write", extraArgs));
     // Omitted means buffered; never let a buffered CLI be mistaken for a stalled stream.
     expect(invocation.outputMode ?? "buffered").toBe(expected);
+  });
+
+  it.skipIf(process.platform === "win32")("freehand (--json) uses streaming output", async () => {
+    const input = request("freehand", "write");
+    input.harness.auth_mode = "none";
+    input.env = { FREEHAND_HOME: stubClis.emptyHome };
+    const invocation = await build(new FreehandAdapter(), input);
+    expect(invocation.args).toContain("--json");
+    expect(invocation.outputMode).toBe("streaming");
   });
 });
 

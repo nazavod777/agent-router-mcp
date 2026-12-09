@@ -8,7 +8,7 @@ import { atomicWriteFile, readTextIfExists } from "./atomic-file.js";
 import { getNodeAt, isPlainObject, nodeToValue, parseJsonc, removeValueAt, setValueAt, type JsonValue } from "./jsonc-edit.js";
 import {
   CLIENTS, CLIENT_IDS, DSH_ENTRY_ID, DSH_MCP_PLUGIN, PRIMARY_INSTANCE, SERVER_NAME, assertInstanceConfigWritable, assertInstanceSkillWritable,
-  canonicalArgv, classifyEntry, detectClient, expandClientTargets, isClientId,
+  canonicalArgv, classifyEntry, detectClient, expandClientTargets, isClientId, isCurrent,
   toTarget,
   type ClassifyOptions, type ClientId, type ClientLayout, type ClientSpec, type ClientTarget, type ConfigFormat, type EntryView, type InstallContext, type McpStatus,
 } from "./mcp-clients.js";
@@ -75,14 +75,52 @@ const isBlank = (text: string | undefined): text is undefined | "" => text === u
 
 class UnsupportedFormError extends Error {}
 
-/** Reduces a parsed server record (JSON object, TOML table, YAML mapping) to what ownership checks need. */
-function viewFromRecord(value: unknown): EntryView {
+const URL_TRANSPORT_CONFLICT = "the entry uses a URL transport instead of a stdio command";
+
+/** Keys of `required` that `record` lacks or holds with a different value (deep strict equality). */
+function missingRequiredKeysOf(record: Record<string, unknown>, required: Readonly<Record<string, JsonValue>>): string[] {
+  return Object.entries(required)
+    .filter(([key, expected]) => !isDeepStrictEqual(Object.hasOwn(record, key) ? record[key] : undefined, expected))
+    .map(([key]) => key);
+}
+
+/**
+ * Python truthiness of a parsed JSON value (Freehand 0.1.3 checks `if spec.get("url"):`): `None`, `False`, `0`, `""`, `[]`
+ * and `{}` are falsy; everything else, a whitespace-only string included, is truthy.
+ */
+function isPythonTruthy(value: unknown): boolean {
+  if (value === undefined || value === null || value === false || value === 0 || value === "") return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (isPlainObject(value)) return Object.keys(value).length > 0;
+  return true;
+}
+
+/** Entry keys a `urlOverridesCommand` client cannot read as a stdio command: `command` must be a string, `args` an array of strings. */
+function malformedStdioKeys(record: Record<string, unknown>): string[] {
+  const keys: string[] = [];
+  if (typeof record.command !== "string") keys.push("command");
+  if (!Array.isArray(record.args) || !record.args.every((arg) => typeof arg === "string")) keys.push("args");
+  return keys;
+}
+
+/**
+ * Reduces a parsed server record (JSON object, TOML table, YAML mapping) to what ownership checks need. With a JSON `spec`,
+ * its `requiredEntryKeys` are verified. When the `spec` sets `urlOverridesCommand`, any truthy `url` is a transport conflict
+ * (the client selects HTTP for it and ignores `command`) and a malformed `command`/`args` shape keeps the entry from being current.
+ */
+function viewFromRecord(value: unknown, spec?: ClientSpec): EntryView {
   if (!isPlainObject(value)) return { argv: [], disabled: false, conflict: "the entry is not an object" };
+  const urlOverrides = spec?.urlOverridesCommand === true;
+  if (urlOverrides && isPythonTruthy(value.url)) return { argv: [], disabled: false, conflict: URL_TRANSPORT_CONFLICT };
   const { command, args } = value;
   const strings = (list: unknown): string[] => Array.isArray(list) ? list.map(String) : [];
   const argv = Array.isArray(command) ? [...strings(command), ...strings(args)]
     : typeof command === "string" ? [command, ...strings(args)] : [];
-  return { argv, disabled: value.enabled === false || value.disabled === true };
+  const missingRequiredKeys = [
+    ...(spec?.requiredEntryKeys === undefined ? [] : missingRequiredKeysOf(value, spec.requiredEntryKeys)),
+    ...(urlOverrides ? malformedStdioKeys(value) : []),
+  ];
+  return { argv, disabled: value.enabled === false || value.disabled === true, ...(missingRequiredKeys.length > 0 ? { missingRequiredKeys } : {}) };
 }
 
 type JsonObject = { [key: string]: JsonValue };
@@ -98,26 +136,48 @@ function obsoleteKeys(existing: JsonObject, entry: JsonObject): string[] {
 
 /**
  * Brings an existing entry in line with `entry` one property at a time, so comments and formatting next to untouched
- * siblings survive. Unknown user keys stay, `preserved` keys keep their existing value, and equal values are not rewritten.
+ * siblings survive. Unknown user keys stay, `preserved` keys keep their existing value (except `required` keys, which are
+ * always forced to their canonical value), and deeply equal values are not rewritten.
  */
-function mergeEntryKeys(text: string, path: readonly string[], existing: JsonObject, entry: JsonObject, preserved: readonly string[]): string {
+function mergeEntryKeys(
+  text: string, path: readonly string[], existing: JsonObject, entry: JsonObject, preserved: readonly string[], required: readonly string[] = [],
+): string {
   let result = text;
   for (const [key, value] of Object.entries(entry)) {
-    if (key in existing && (preserved.includes(key) || JSON.stringify(existing[key]) === JSON.stringify(value))) continue;
+    const keepExisting = preserved.includes(key) && !required.includes(key);
+    if (key in existing && (keepExisting || JSON.stringify(existing[key]) === JSON.stringify(value))) continue;
     result = setValueAt(result, parseJsonc(result), [...path, key], value);
   }
   for (const key of obsoleteKeys(existing, entry)) result = removeValueAt(result, parseJsonc(result), [...path, key]);
   return result;
 }
 
+const STRICT_JSON_DETAIL = "the file is not strict JSON (comments and trailing commas are rejected by this client)";
+
+function isStrictJson(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function jsonAdapter(spec: ClientSpec, ctx: InstallContext): Adapter {
   const entryPathOf = (root: JsonValue | undefined) => spec.jsonEntryPath!(root);
-  const canonical = (path: string[]) => spec.jsonEntry!(canonicalArgv(ctx), path);
+  const requiredKeys = Object.keys(spec.requiredEntryKeys ?? {});
+  /** The entry written for this client; required keys always carry their required value, so the written entry reads back as current. */
+  const canonical = (path: string[]): JsonValue => {
+    const entry = spec.jsonEntry!(canonicalArgv(ctx), path);
+    return isPlainObject(entry) && spec.requiredEntryKeys !== undefined ? { ...entry, ...spec.requiredEntryKeys } : entry;
+  };
   const nest = (path: readonly string[], value: JsonValue): JsonValue => path.reduceRight<JsonValue>((inner, key) => ({ [key]: inner }), value);
   return {
     inspect(text) {
       if (isBlank(text)) return { kind: "ok" };
       try {
+        // The parser's own message quotes source text, so a fixed summary is reported instead.
+        if (spec.strictJson === true && !isStrictJson(text)) return invalid(STRICT_JSON_DETAIL);
         const root = parseJsonc(text);
         if (root.kind !== "object") return invalid("the top-level JSON value is not an object");
         const path = entryPathOf(nodeToValue(root));
@@ -126,7 +186,7 @@ function jsonAdapter(spec: ClientSpec, ctx: InstallContext): Adapter {
           if (ancestor && ancestor.kind !== "object") return invalid(`"${path.slice(0, depth).join(".")}" is not an object`);
         }
         const node = getNodeAt(root, path);
-        return node ? { kind: "ok", view: viewFromRecord(nodeToValue(node)) } : { kind: "ok" };
+        return node ? { kind: "ok", view: viewFromRecord(nodeToValue(node), spec) } : { kind: "ok" };
       } catch (error) {
         return invalid(error instanceof Error ? error.message : String(error));
       }
@@ -138,7 +198,7 @@ function jsonAdapter(spec: ClientSpec, ctx: InstallContext): Adapter {
       const entry = canonical(path);
       const existing = getNodeAt(root, path);
       if (mode === "merge" && existing?.kind === "object" && isPlainObject(entry)) {
-        return mergeEntryKeys(text, path, nodeToValue(existing) as JsonObject, entry, spec.preserveOnMerge ?? []);
+        return mergeEntryKeys(text, path, nodeToValue(existing) as JsonObject, entry, spec.preserveOnMerge ?? [], requiredKeys);
       }
       return setValueAt(text, root, path, entry);
     },
@@ -510,11 +570,20 @@ function describeEntry(view: EntryView): string {
   return `existing entry runs "${launcherBasename(launcher)}"${args.length > 0 ? ` (+${args.length} ${args.length === 1 ? "arg" : "args"})` : ""}`;
 }
 
+/** Why a stale entry is stale: the launcher when it is not this build, and the required keys that are missing or differ. */
+function describeStale(view: EntryView, ctx: InstallContext, options: ClassifyOptions): string {
+  const keys = view.missingRequiredKeys ?? [];
+  if (keys.length === 0) return describeEntry(view);
+  const keyDetail = `missing or differing required key(s): ${keys.join(", ")}`;
+  return isCurrent(view.argv, ctx, options) ? keyDetail : `${describeEntry(view)}; ${keyDetail}`;
+}
+
 function evaluate(adapter: Adapter, text: string | undefined, ctx: InstallContext, options: ClassifyOptions = {}): { status: McpStatus; detail?: string } {
   const inspection = adapter.inspect(text);
   if (inspection.kind === "invalid") return { status: "invalid", detail: inspection.detail };
   const status = classifyEntry(inspection.view, ctx, options);
-  return { status, detail: inspection.view && status !== "current" ? describeEntry(inspection.view) : undefined };
+  if (inspection.view === undefined || status === "current") return { status, detail: undefined };
+  return { status, detail: status === "stale" ? describeStale(inspection.view, ctx, options) : describeEntry(inspection.view) };
 }
 
 export async function inspectMcp(input: ClientSpec | ClientTarget, ctx: InstallContext): Promise<McpInspection> {

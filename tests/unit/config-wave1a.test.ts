@@ -162,7 +162,6 @@ describe("inherit_mcp is three-state", () => {
     expect(realDefaults.defaults.inherit_mcp).toBe(false);
     const pinned = Object.entries(realDefaults.harnesses).filter(([, harness]) => harness.inherit_mcp !== undefined);
     expect(pinned).toEqual([]);
-    expect(Object.keys(realDefaults.harnesses).length).toBeGreaterThanOrEqual(17);
   });
 
   it("an explicit true or false on a harness overrides the default, and reset returns to inheriting", async () => {
@@ -801,18 +800,22 @@ describe("driver capability matrix", () => {
   it("describes every driver's profile, provider, prefix, and default effort support", () => {
     const flagged = (key: "supportsProfile" | "usesUpstreamProvider" | "usesCliProvider" | "requiresProviderPrefix") =>
       DRIVER_KINDS.filter((kind) => DRIVER_METADATA[kind][key] === true).sort();
+    expect(DRIVER_KINDS).toHaveLength(18);
     expect(flagged("supportsProfile")).toEqual(["codex", "dsh"]);
-    expect(flagged("usesUpstreamProvider")).toEqual(["dsh", "pi"]);
+    expect(flagged("usesUpstreamProvider")).toEqual(["dsh", "freehand", "pi"]);
     expect(flagged("usesCliProvider")).toEqual(["dsh", "fx", "opencode", "pi"]);
     expect(flagged("requiresProviderPrefix")).toEqual(["opencode"]);
   });
 
-  it("offers effort-less drivers only the 'default' effort and reasoning drivers low/medium/high", () => {
+  it("offers the supported effort levels for every driver", () => {
     for (const kind of DRIVER_KINDS) {
       const { defaultEfforts, effortSupport } = DRIVER_METADATA[kind];
       expect(defaultEfforts.length, kind).toBeGreaterThan(0);
       if (["gemini", "qwen", "cursor", "grok", "kiro", "muse", "copilot", "kimi", "vibe", "opencode"].includes(kind)) {
         expect(defaultEfforts, kind).toEqual(["default"]);
+      } else if (kind === "freehand") {
+        expect(effortSupport, kind).toBe("native");
+        expect(defaultEfforts, kind).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
       } else if (kind === "dsh") {
         // Stock DSH models have no "medium": the levels are the ones the built-in catalog lists for its dsh models.
         expect(effortSupport, kind).toBe("native");

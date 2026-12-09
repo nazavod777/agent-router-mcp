@@ -106,6 +106,86 @@ export const MODEL_DISCOVERY_MODES = ["manual", "native", "wrapper"] as const;
 export const MODEL_SOURCES = ["catalog", "manual", "discovered"] as const;
 export const METADATA_QUALITIES = ["curated", "template", "baseline", "reviewed"] as const;
 
+const FREEHAND_AUTH_MODES = ["auto", "chatgpt", "api_key", "google", "none"] as const;
+const FREEHAND_UPSTREAM_PROVIDERS = ["openai-responses", "openai-chat", "anthropic", "copilot"] as const;
+const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const API_KEY_ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
+const RESERVED_API_KEY_ENV_NAMES = new Set([
+  "PATH", "HOME", "SHELL", "USER", "LOGNAME", "TMPDIR", "TERM", "LANG", "TZ", "IFS", "ENV", "BASH_ENV", "FREEHAND_HOME",
+  "FREEHAND_AUTH_BASE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+  "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+  "PROMPT_COMMAND", "TMP", "TEMP", "PWD", "OLDPWD", "CDPATH",
+]);
+/** The only address a ChatGPT sign-in may be sent to (Freehand `agent.plan_signs`); mirrors the runtime check in `freehand-credentials.ts`. */
+const CHATGPT_OFFICIAL_API_BASE = "https://api.openai.com/v1";
+const CHATGPT_PROVIDER = "openai-responses";
+const RESERVED_API_KEY_ENV_PREFIXES = ["ORCH_", "LD_", "DYLD_", "PYTHON", "NODE_", "LC_"] as const;
+
+/** True for an https URL, or a plain-http URL on a loopback host, without credentials, query, or fragment. */
+function isSafeApiBase(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") return false;
+  return url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_HOSTNAMES.has(url.hostname));
+}
+
+function isReservedApiKeyEnv(name: string): boolean {
+  return RESERVED_API_KEY_ENV_NAMES.has(name) || RESERVED_API_KEY_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+interface ApiEndpointFields {
+  readonly driver: (typeof DRIVER_KINDS)[number];
+  readonly default_upstream_provider?: string | undefined;
+  readonly api_base?: string | undefined;
+  readonly api_key_env?: string | undefined;
+  readonly auth_mode?: (typeof FREEHAND_AUTH_MODES)[number] | undefined;
+}
+
+function validateApiEndpointFields(harness: ApiEndpointFields, ctx: z.RefinementCtx): void {
+  const issue = (field: string, message: string): void => {
+    ctx.addIssue({ code: "custom", path: [field], message });
+  };
+  const endpointFields = (["api_base", "api_key_env", "auth_mode"] as const).filter((field) => harness[field] !== undefined);
+  if (DRIVER_METADATA[harness.driver].usesApiEndpoint !== true) {
+    for (const field of endpointFields) issue(field, `${field} is not supported by the ${harness.driver} driver`);
+    return;
+  }
+  const provider = harness.default_upstream_provider;
+  if (harness.driver === "freehand" && provider !== undefined && !(FREEHAND_UPSTREAM_PROVIDERS as readonly string[]).includes(provider)) {
+    const padded = provider !== provider.trim();
+    issue("default_upstream_provider", `default_upstream_provider must be one of ${FREEHAND_UPSTREAM_PROVIDERS.join(", ")} for the freehand driver${padded ? " (no leading or trailing whitespace)" : ""}`);
+  }
+  if (harness.api_base !== undefined && !isSafeApiBase(harness.api_base)) {
+    issue("api_base", "api_base must be an https URL (or http on localhost/127.0.0.1/[::1]) without credentials, query, or fragment");
+  }
+  if (harness.api_key_env !== undefined) {
+    if (!API_KEY_ENV_NAME.test(harness.api_key_env)) {
+      issue("api_key_env", "api_key_env must match /^[A-Z_][A-Z0-9_]{0,127}$/");
+    } else if (isReservedApiKeyEnv(harness.api_key_env)) {
+      issue("api_key_env", `api_key_env ${harness.api_key_env} is a reserved environment variable name`);
+    }
+  }
+  if (harness.auth_mode === "chatgpt") {
+    if (provider !== undefined && provider !== CHATGPT_PROVIDER) {
+      issue("auth_mode", `auth_mode chatgpt requires the ${CHATGPT_PROVIDER} provider, but default_upstream_provider is ${JSON.stringify(provider)}`);
+    }
+    if (harness.api_base !== undefined && harness.api_base.replace(/\/+$/, "") !== CHATGPT_OFFICIAL_API_BASE) {
+      issue("auth_mode", `auth_mode chatgpt only works with ${CHATGPT_OFFICIAL_API_BASE}: another api_base would receive the ChatGPT token`);
+    }
+  }
+  if (harness.driver !== "freehand") return;
+  if (harness.auth_mode === "none" && provider === "anthropic") {
+    issue("auth_mode", "auth_mode none is not allowed with the anthropic provider: Freehand requires an API key for Anthropic");
+  }
+  if (provider === "copilot" && (harness.api_base !== undefined || harness.api_key_env !== undefined || (harness.auth_mode !== undefined && harness.auth_mode !== "auto"))) {
+    issue("default_upstream_provider", "the copilot provider uses the official SDK sign-in: api_base, api_key_env, and a non-auto auth_mode are not allowed");
+  }
+}
+
 export const HarnessSchema = z.strictObject({
   driver: z.enum(DRIVER_KINDS),
   display_name: z.string().min(1),
@@ -120,8 +200,14 @@ export const HarnessSchema = z.strictObject({
   /** Per-harness cap on parallel jobs; overrides what the CLI's own config states. */
   max_concurrency: z.number().int().min(1).max(64).optional(),
   model_discovery: z.enum(MODEL_DISCOVERY_MODES).optional(),
+  /** Custom API endpoint of the upstream provider; only for drivers with `usesApiEndpoint`. */
+  api_base: z.string().trim().min(1).max(2048).optional(),
+  /** Name of the environment variable that holds the API key; the key itself never lives in the config. */
+  api_key_env: z.string().trim().min(1).max(128).optional(),
+  auth_mode: z.enum(FREEHAND_AUTH_MODES).optional(),
   ...entityMetadata,
 }).superRefine((harness, ctx) => {
+  validateApiEndpointFields(harness, ctx);
   const modes = DRIVER_METADATA[harness.driver].writePermissionModes;
   const legacy = LEGACY_WRITE_PERMISSION_MODES[harness.driver] ?? [];
   const mode = harness.write_permission_mode;
@@ -181,7 +267,7 @@ export const ModelSchema = z.strictObject({
 /** Optional fields a sparse override may clear again through `_unset`, so an inherited value can be removed. */
 export const HARNESS_UNSETTABLE_FIELDS = [
   "profile", "default_upstream_provider", "write_permission_mode", "inherit_mcp", "mcp_allowlist", "extra_args", "max_concurrency",
-  "model_discovery",
+  "model_discovery", "api_base", "api_key_env", "auth_mode",
 ] as const;
 export const MODEL_UNSETTABLE_FIELDS = [
   "cli_model", "cli_provider", "vendor_family", "context_window", "checked_at", "source", "metadata_quality", "discovered_at",

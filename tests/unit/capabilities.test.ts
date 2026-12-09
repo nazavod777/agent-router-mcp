@@ -15,6 +15,7 @@ import {
 } from "../../src/planner/capabilities.js";
 import { DRIVER_KINDS, DRIVER_METADATA, type DriverKind } from "../../src/drivers.js";
 import type { ExecutionEnvelope, HarnessHealth, RunMode } from "../../src/types.js";
+import { DSH_DEFAULT_DUMP } from "./helpers/stub-clis.js";
 
 let root: string;
 let cwd: string;
@@ -96,6 +97,10 @@ const EXPECTED_ENVELOPES: Record<DriverKind, Record<RunMode, ExecutionEnvelope>>
     readonly: { read_scope: "unknown", shell: "unknown", verified: "unverified" },
     write: { read_scope: "unknown", shell: "unsandboxed", verified: "unverified" },
   },
+  freehand: {
+    readonly: { read_scope: "unsupported", shell: "none", verified: "flags" },
+    write: { read_scope: "host_readable", shell: "unsandboxed", host_secrets_readable: true, verified: "flags" },
+  },
   fx: {
     readonly: { read_scope: "unsupported", shell: "none", verified: "flags" },
     write: { read_scope: "unknown", shell: "unsandboxed", verified: "unverified" },
@@ -105,8 +110,8 @@ const EXPECTED_ENVELOPES: Record<DriverKind, Record<RunMode, ExecutionEnvelope>>
 describe("adapter execution envelopes", () => {
   const adapters = createBuiltinAdapters();
 
-  it("covers all 17 built-in adapters and matches the declared truth table", () => {
-    expect(adapters).toHaveLength(17);
+  it("covers all 18 built-in adapters and matches the declared truth table", () => {
+    expect(adapters).toHaveLength(18);
     expect(adapters.map((adapter) => adapter.driver).sort()).toEqual([...DRIVER_KINDS].sort());
     for (const adapter of adapters) expect(adapter.executionEnvelopes, adapter.driver).toEqual(EXPECTED_ENVELOPES[adapter.driver]);
   });
@@ -164,7 +169,7 @@ describe("adapter execution envelopes", () => {
     expect((await injected.probeHarness("dsh", stock)).execution_envelopes).toEqual(EXPECTED_ENVELOPES.dsh);
     // The same cached probe is published per configured harness: a wrapper path or `custom` never inherits the stock claim.
     for (const wrapper of [{ ...stock, binary: "/opt/x/dsh" }, { ...stock, custom: true }]) {
-      expect((await injected.probeHarness("dsh", wrapper)).execution_envelopes).toEqual(wrapped(EXPECTED_ENVELOPES.dsh));
+      expect((await injected.probeHarness("dsh", wrapper)).execution_envelopes).toEqual(wrapped());
     }
   });
 
@@ -180,7 +185,7 @@ describe("adapter execution envelopes", () => {
       if (!existsSync(binary)) {
         // DSH is asked for its bundle layers when its installation cannot be found from the binary (as with this stub).
         writeFileSync(binary, driver === "dsh"
-          ? '#!/usr/bin/env node\nif (process.argv.includes("--dump-default-config")) process.stdout.write("- id: mcp-resources\\n");\n'
+          ? `#!${process.execPath}\nif (process.argv.includes("--dump-default-config")) require("node:fs").writeSync(1, ${JSON.stringify(DSH_DEFAULT_DUMP)});\n`
           : "#!/usr/bin/env node\n");
         chmodSync(binary, 0o755);
       }
@@ -229,7 +234,7 @@ describe("adapter execution envelopes", () => {
     it("flag-verified shell-less drivers grant no shell and no broad approvals", async () => {
       const shellLess = DRIVER_KINDS.filter((kind) => {
         const envelope = EXPECTED_ENVELOPES[kind].readonly;
-        return envelope.shell === "none" && envelope.verified === "flags" && kind !== "fx";
+        return envelope.shell === "none" && envelope.verified === "flags" && envelope.read_scope !== "unsupported";
       });
       expect(shellLess.sort()).toEqual(["antigravity", "claude", "copilot", "kimi", "kiro", "opencode", "pi", "vibe"]);
       const args = Object.fromEntries(await Promise.all(shellLess.map(async (driver) => [driver, await buildReadonly(driver)])));
@@ -243,6 +248,11 @@ describe("adapter execution envelopes", () => {
       expect(args.vibe).toEqual(expect.arrayContaining(["--enabled-tools", "read_file,grep,list_dir"]));
       expect(args.copilot).toEqual(expect.arrayContaining(["--deny-tool", "shell"]));
       expect(args.opencode).toEqual(expect.arrayContaining(["--agent", "orch-readonly"]));
+    });
+
+    it("reserves the unsupported static readonly scope for fx and Freehand before probing", () => {
+      expect(DRIVER_KINDS.filter((kind) => EXPECTED_ENVELOPES[kind].readonly.read_scope === "unsupported").sort())
+        .toEqual(["freehand", "fx"]);
     });
 
     it("fx declares an unsupported readonly scope and refuses to build a readonly run", async () => {

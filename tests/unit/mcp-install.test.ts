@@ -5,7 +5,7 @@ import { parse as parseYaml } from "yaml";
 import { describe, expect, it } from "vitest";
 import {
   CLIENTS, CLIENT_IDS, detectClient, inspectMcp, installMcpClient, looksOwned, resolveTargets, uninstallMcpClient,
-  type ClientId, type InstallContext, type McpTargetResult,
+  type ClientId, type ClientSpec, type InstallContext, type McpTargetResult,
 } from "../../src/cli/mcp-install.js";
 import { FAKE_NODE, makeFixture, read, write, type Fixture } from "./helpers/mcp-fixture.js";
 
@@ -30,6 +30,7 @@ describe("client registry and per-format output", () => {
     ["claude", ".claude.json", ["mcpServers", "orchestrator"], (fx) => ({ type: "stdio", ...split(fx) }), ".claude/skills/orchestrate"],
     ["pi", ".pi/agent/mcp.json", ["mcpServers", "orchestrator"], (fx) => split(fx), ".pi/agent/skills/orchestrate"],
     ["gemini", ".gemini/settings.json", ["mcpServers", "orchestrator"], (fx) => split(fx), ".gemini/skills/orchestrate"],
+    ["freehand", ".freehand/config.json", ["mcp_servers", "orchestrator"], (fx) => ({ ...split(fx), persistent: true }), ".freehand/skills/orchestrate"],
     ["antigravity", ".gemini/config/mcp_config.json", ["mcpServers", "orchestrator"], (fx) => split(fx), ".gemini/config/skills/orchestrate"],
     ["cursor", ".cursor/mcp.json", ["mcpServers", "orchestrator"], (fx) => split(fx), ".cursor/skills/orchestrate"],
     ["droid", ".factory/mcp.json", ["mcpServers", "orchestrator"], (fx) => ({ type: "stdio", ...split(fx) }), ".factory/skills/orchestrate"],
@@ -82,7 +83,7 @@ describe("client registry and per-format output", () => {
 
   it("covers every driver exactly once", () => {
     expect(Object.keys(CLIENTS).sort()).toEqual([...CLIENT_IDS].sort());
-    expect(CLIENT_IDS).toHaveLength(17);
+    expect(CLIENT_IDS).toHaveLength(18);
   });
 });
 
@@ -100,6 +101,7 @@ describe("environment overrides and legacy layouts", () => {
     ["grok", "GROK_HOME", "config.toml", "skills/orchestrate"],
     ["opencode", "OPENCODE_CONFIG_DIR", "opencode.json", "skills/orchestrate"],
     ["gemini", "GEMINI_CLI_HOME", ".gemini/settings.json", ".gemini/skills/orchestrate"],
+    ["freehand", "FREEHAND_HOME", "config.json", "skills/orchestrate"],
   ] as const)("%s honors %s", (id, variable, configRel, skillRel) => {
     const base = makeFixture();
     const custom = join(base.root, "custom");
@@ -411,7 +413,7 @@ describe("YAML (dsh) editing", () => {
 });
 
 describe("idempotency, stale upgrades and backups", () => {
-  const ids: ClientId[] = ["claude", "codex", "dsh", "pi", "antigravity", "opencode", "gemini", "cursor", "grok", "kiro", "fx", "muse", "copilot", "droid", "qwen", "kimi", "vibe"];
+  const ids: ClientId[] = ["claude", "codex", "dsh", "pi", "antigravity", "opencode", "gemini", "freehand", "cursor", "grok", "kiro", "fx", "muse", "copilot", "droid", "qwen", "kimi", "vibe"];
 
   it.each(ids)("%s: a second install keeps exact bytes and mtime", async (id) => {
     const fx = makeFixture();
@@ -950,5 +952,192 @@ describe("second review round regressions", () => {
       expect(text).toContain("// keep me");
       expect(JSON.parse(text.replace(/\/\/[^\n]*/g, "")).mcp.servers.orchestrator).toEqual({ type: "local", command: argvOf(fx), timeout: 30 });
     });
+  });
+});
+
+describe("requiredEntryKeys and URL transport conflicts (JSON clients)", () => {
+  describe("Freehand's strict JSON and stdio entry", () => {
+    const configPath = (fx: Fixture) => join(fx.home, ".freehand/config.json");
+    const canonical = (fx: Fixture) => ({ ...split(fx), persistent: true });
+    const document = (orchestrator: Record<string, unknown>) => ({
+      mcp_servers: { orchestrator, docs: { command: "docs" } },
+    });
+
+    it("declares the Freehand parser and transport requirements", () => {
+      expect(CLIENTS.freehand).toMatchObject({
+        strictJson: true, urlOverridesCommand: true, requiredEntryKeys: { persistent: true },
+      });
+    });
+
+    it.each(["comment", "trailing comma"])("rejects a JSONC %s even with the canonical entry", async (syntax) => {
+      const fx = makeFixture();
+      const json = JSON.stringify(document(canonical(fx)));
+      const original = syntax === "comment" ? json.replace("{", "{\n// fixture\n") : json.replace(/}$/, ",}");
+      write(configPath(fx), original);
+      expect(await inspectMcp(CLIENTS.freehand, fx.ctx)).toMatchObject({ status: "invalid" });
+      expect(await install(fx, "freehand", FORCE)).toMatchObject({ status: "invalid", action: "skipped" });
+      expect(read(configPath(fx))).toBe(original);
+    });
+
+    it.each([["https://example.com/mcp"], ["   "], [true], [1], [["x"]], [{ a: 1 }]])(
+      "requires --force to replace a truthy URL (%j)", async (url) => {
+        const fx = makeFixture();
+        const original = JSON.stringify(document({ ...canonical(fx), url }));
+        write(configPath(fx), original);
+        expect(await inspectMcp(CLIENTS.freehand, fx.ctx)).toMatchObject({
+          status: "conflict", detail: "the entry uses a URL transport instead of a stdio command",
+        });
+        expect(await install(fx, "freehand")).toMatchObject({ status: "conflict", action: "skipped" });
+        expect(read(configPath(fx))).toBe(original);
+        expect(await install(fx, "freehand", FORCE)).toMatchObject({
+          status: "conflict", action: "updated", status_after: "current",
+        });
+        expect(JSON.parse(read(configPath(fx)))).toEqual(document(canonical(fx)));
+      },
+    );
+
+    it.each([[""], [null], [false], [0], [[]], [{}]])("keeps a canonical stdio entry with a falsy URL (%j)", async (url) => {
+      const fx = makeFixture();
+      const original = JSON.stringify(document({ ...canonical(fx), url }));
+      write(configPath(fx), original);
+      expect(await inspectMcp(CLIENTS.freehand, fx.ctx)).toMatchObject({ status: "current" });
+      expect(await install(fx, "freehand")).toMatchObject({ status: "current", action: "unchanged" });
+      expect(read(configPath(fx))).toBe(original);
+    });
+
+    it.each(["command", "args"] as const)("repairs an owned entry with malformed %s", async (key) => {
+      const fx = makeFixture();
+      const entry = key === "command"
+        ? { ...canonical(fx), command: argvOf(fx), args: [] }
+        : { ...canonical(fx), args: [fx.entry, ["mcp"]] };
+      write(configPath(fx), JSON.stringify(document(entry)));
+      expect(await inspectMcp(CLIENTS.freehand, fx.ctx)).toMatchObject({
+        status: "stale", detail: expect.stringContaining(key),
+      });
+      expect(await install(fx, "freehand")).toMatchObject({ status: "stale", action: "updated", status_after: "current" });
+      expect(JSON.parse(read(configPath(fx)))).toEqual(document(canonical(fx)));
+    });
+  });
+
+  const PERSISTENT = { persistent: true } as const;
+  /** A cursor-shaped JSON client that additionally requires `persistent: true`; the registry itself is untouched. */
+  const requiring: ClientSpec = {
+    ...CLIENTS.cursor,
+    requiredEntryKeys: PERSISTENT,
+    jsonEntry: (argv) => ({ command: argv[0], args: argv.slice(1), ...PERSISTENT }),
+  };
+  const configPath = (fx: Fixture) => join(fx.home, ".cursor/mcp.json");
+  const run = (fx: Fixture, options = REAL, spec: ClientSpec = requiring): Promise<McpTargetResult> => installMcpClient(spec, fx.ctx, options);
+  const entryOf = (fx: Fixture): unknown => JSON.parse(read(configPath(fx))).mcpServers.orchestrator;
+  const document = (fx: Fixture, orchestrator: Record<string, unknown>) => JSON.stringify({
+    theme: "dark", mcpServers: { other: { command: "other", args: ["x"] }, orchestrator }, tail: { keep: [1, 2] },
+  });
+
+  it("an owned entry with the current argv but no `persistent` is stale and is upgraded in place", async () => {
+    const fx = makeFixture();
+    write(configPath(fx), document(fx, { ...split(fx), env: { TOKEN: "abc" }, cwd: "/work" }));
+    const inspection = await inspectMcp(requiring, fx.ctx);
+    expect(inspection).toMatchObject({ status: "stale", detail: "missing or differing required key(s): persistent" });
+
+    expect(await run(fx)).toMatchObject({ status: "stale", action: "updated", status_after: "current", message: "missing or differing required key(s): persistent" });
+    expect(JSON.parse(read(configPath(fx)))).toEqual({
+      theme: "dark", mcpServers: { other: { command: "other", args: ["x"] }, orchestrator: { ...split(fx), env: { TOKEN: "abc" }, cwd: "/work", persistent: true } }, tail: { keep: [1, 2] },
+    });
+    expect((await inspectMcp(requiring, fx.ctx)).status).toBe("current");
+    expect(await run(fx)).toMatchObject({ status: "current", action: "unchanged" });
+  });
+
+  it.each([
+    ["false", false],
+    ["the string \"true\"", "true"],
+    ["1", 1],
+    ["null", null],
+    ["an object", { value: true }],
+  ])("`persistent` set to %s is stale and becomes the literal true", async (_label, wrong) => {
+    const fx = makeFixture();
+    write(configPath(fx), document(fx, { ...split(fx), persistent: wrong, env: { A: "1" } }));
+    expect((await inspectMcp(requiring, fx.ctx)).status).toBe("stale");
+    expect(await run(fx)).toMatchObject({ status: "stale", action: "updated", status_after: "current" });
+    expect(entryOf(fx)).toEqual({ ...split(fx), persistent: true, env: { A: "1" } });
+    expect(JSON.parse(read(configPath(fx))).mcpServers.other).toEqual({ command: "other", args: ["x"] });
+  });
+
+  it("an entry that already has the required value reads as current and is not rewritten", async () => {
+    const fx = makeFixture();
+    const original = document(fx, { ...split(fx), persistent: true });
+    write(configPath(fx), original);
+    expect(await run(fx)).toMatchObject({ status: "current", action: "unchanged" });
+    expect(read(configPath(fx))).toBe(original);
+  });
+
+  it("a stale launcher plus a missing required key reports both reasons and repairs both", async () => {
+    const fx = makeFixture();
+    write(configPath(fx), document(fx, { command: "node", args: ["/old/dist/cli/main.js", "mcp"], persistent: false }));
+    const inspection = await inspectMcp(requiring, fx.ctx);
+    expect(inspection.status).toBe("stale");
+    expect(inspection.detail).toContain('existing entry runs "node"');
+    expect(inspection.detail).toContain("missing or differing required key(s): persistent");
+    expect(await run(fx)).toMatchObject({ action: "updated", status_after: "current" });
+    expect(entryOf(fx)).toEqual({ ...split(fx), persistent: true });
+  });
+
+  it("required keys win even when the canonical entry omits them or preserveOnMerge lists them", async () => {
+    const fx = makeFixture();
+    const sloppy: ClientSpec = { ...requiring, jsonEntry: (argv) => ({ command: argv[0], args: argv.slice(1) }), preserveOnMerge: ["persistent"] };
+    write(configPath(fx), document(fx, { ...split(fx), persistent: false }));
+    expect(await run(fx, REAL, sloppy)).toMatchObject({ status: "stale", action: "updated", status_after: "current" });
+    expect(entryOf(fx)).toEqual({ ...split(fx), persistent: true });
+
+    const fresh = makeFixture();
+    expect(await run(fresh, REAL, sloppy)).toMatchObject({ action: "created", status_after: "current" });
+    expect(entryOf(fresh)).toEqual({ ...split(fresh), persistent: true });
+  });
+
+  it("a disabled entry is left alone, and --force re-enables it with the required keys", async () => {
+    const fx = makeFixture();
+    write(configPath(fx), document(fx, { ...split(fx), disabled: true }));
+    expect(await run(fx)).toMatchObject({ status: "disabled", action: "skipped" });
+    expect(await run(fx, FORCE)).toMatchObject({ status: "disabled", action: "updated", status_after: "current" });
+    expect(entryOf(fx)).toEqual({ ...split(fx), persistent: true });
+  });
+
+  it("a stale entry is reported as a dry-run update without touching the file", async () => {
+    const fx = makeFixture();
+    const original = document(fx, split(fx));
+    write(configPath(fx), original);
+    expect(await run(fx, DRY)).toMatchObject({ status: "stale", action: "updated", status_after: "current" });
+    expect(read(configPath(fx))).toBe(original);
+  });
+
+  it("a foreign entry stays a conflict regardless of the required keys", async () => {
+    const fx = makeFixture();
+    write(configPath(fx), document(fx, { command: "python", args: ["server.py"], persistent: true }));
+    expect((await inspectMcp(requiring, fx.ctx)).status).toBe("conflict");
+  });
+
+  it("Cursor keeps the existing stdio ownership rules for entries with a URL", async () => {
+    const fx = makeFixture();
+    const url = "https://example.com/mcp";
+    write(configPath(fx), document(fx, { url }));
+    expect(await inspectMcp(CLIENTS.cursor, fx.ctx)).toMatchObject({ status: "conflict" });
+    expect(await install(fx, "cursor")).toMatchObject({ status: "conflict", action: "skipped" });
+
+    for (const value of [url, "", "   ", null, 5]) {
+      const original = document(fx, { ...split(fx), url: value });
+      write(configPath(fx), original);
+      expect(await inspectMcp(CLIENTS.cursor, fx.ctx)).toMatchObject({ status: "current" });
+      expect(await install(fx, "cursor")).toMatchObject({ status: "current", action: "unchanged" });
+      expect(read(configPath(fx))).toBe(original);
+    }
+  });
+
+  it("clients without requiredEntryKeys behave as before: extra keys never make an owned entry stale", async () => {
+    const fx = makeFixture();
+    const original = document(fx, { ...split(fx), persistent: false, env: { A: "1" } }).replace("{", "{\n// Cursor supports JSONC\n");
+    write(configPath(fx), original);
+    expect((await inspectMcp(CLIENTS.cursor, fx.ctx)).status).toBe("current");
+    expect(await install(fx, "cursor")).toMatchObject({ status: "current", action: "unchanged" });
+    expect(read(configPath(fx))).toBe(original);
+    expect(CLIENT_IDS.filter((id) => CLIENTS[id].requiredEntryKeys !== undefined)).toEqual(["freehand"]);
   });
 });

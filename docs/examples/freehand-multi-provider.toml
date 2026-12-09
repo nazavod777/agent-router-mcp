@@ -1,0 +1,148 @@
+# Several Microsoft Freehand harnesses on the stock `freehand` binary, one per upstream provider.
+#
+# No wrapper script is needed: each harness sets `default_upstream_provider`, `api_base`,
+# `api_key_env` and `auth_mode`, which the freehand driver turns into a per-job Freehand config.
+# Harnesses that use the stock binary stay `verified`, so they do NOT set `custom = true`.
+# Model cards that are not in defaults/catalog.toml do need `custom = true` and every required field.
+#
+# `api_key_env` only NAMES an environment variable; export the key in the shell that starts the MCP
+# server (or run `freehand login`). Never write a key into this file.
+#
+# Merge these tables into the "User config" printed by `agrmcp config path`, then run
+# `agrmcp config show --json` and check that `config_warnings` and `quarantined` are empty.
+#
+# Verified by tests/unit/docs-examples.test.ts.
+
+schema_version = 1
+
+# Every model card is bound to exactly one `harness` id. The built-in freehand-gpt-* cards belong to the
+# built-in `[harnesses.freehand]` harness, which already uses your ChatGPT login (`freehand login`) out of
+# the box, so you do not need this example for plain ChatGPT use.
+#
+# This separate ChatGPT harness is optional: create it only to pin `auth_mode = "chatgpt"` explicitly.
+# A harness gets no cards from the built-in ones, so it needs its own model card with
+# `harness = "freehand-chatgpt"` (see `freehand-chatgpt-sol` below) to be routable.
+[harnesses.freehand-chatgpt]
+driver = "freehand"
+display_name = "Freehand (ChatGPT login)"
+binary = "freehand"
+default_upstream_provider = "openai-responses"
+auth_mode = "chatgpt"
+enabled = true
+extra_args = []
+
+# Anthropic-compatible endpoint (for example Z.ai GLM Coding Plan); needs an API key.
+[harnesses.freehand-anthropic]
+driver = "freehand"
+display_name = "Freehand (Anthropic-compatible)"
+binary = "freehand"
+default_upstream_provider = "anthropic"
+api_base = "https://api.z.ai/api/anthropic"
+api_key_env = "ZAI_API_KEY"
+max_concurrency = 1                        # one job at a time against a rate-limited plan
+enabled = true
+extra_args = []
+
+# OpenAI-compatible Chat Completions endpoint (DeepSeek here; OpenRouter is the same shape).
+[harnesses.freehand-deepseek]
+driver = "freehand"
+display_name = "Freehand (DeepSeek)"
+binary = "freehand"
+default_upstream_provider = "openai-chat"  # openai-chat requires api_base
+api_base = "https://api.deepseek.com/v1"   # OpenRouter: https://openrouter.ai/api/v1
+api_key_env = "DEEPSEEK_API_KEY"           # OpenRouter: OPENROUTER_API_KEY
+enabled = true
+extra_args = []
+
+# Local Ollama: no key at all.
+[harnesses.freehand-ollama]
+driver = "freehand"
+display_name = "Freehand (Ollama, local)"
+binary = "freehand"
+default_upstream_provider = "openai-chat"
+api_base = "http://localhost:11434/v1"     # plain http is accepted only for localhost
+auth_mode = "none"
+enabled = true
+extra_args = []
+
+# Model cards for the endpoints above, so that every enabled harness has at least one routable card.
+# `cli_model` is the name the endpoint expects.
+[models."freehand-chatgpt-sol"]
+custom = true
+harness = "freehand-chatgpt"               # binds the card to this harness, not to the built-in `freehand`
+cli_model = "gpt-6.2-sol"
+vendor_family = "openai"
+display_name = "GPT-6.2 Sol (Freehand, ChatGPT login)"
+tier = "standard"
+efforts = ["low", "medium", "high"]
+default_effort = "medium"                  # must be one of efforts
+cost_tier = "medium"
+cost_note = "Billed through your ChatGPT plan; check the provider's current limits."
+speed_note = "Depends on the provider and your network."
+context_window = 256000
+strengths = ["Strong general implementation quality through the ChatGPT login"]
+weaknesses = ["Subject to your ChatGPT plan's usage limits"]
+best_for = ["Routine implementation and documentation in a worktree"]
+avoid_for = ["Tasks that need a verified OS sandbox on write"]
+checked_at = "2026-12-08"
+enabled = true
+
+[models."freehand-anthropic-glm"]
+custom = true
+harness = "freehand-anthropic"
+cli_model = "glm-5.4"
+vendor_family = "zhipu"
+display_name = "GLM 5.4 (Freehand, Anthropic-compatible)"
+tier = "standard"
+efforts = ["low", "high", "max"]
+default_effort = "high"
+cost_tier = "low"
+cost_note = "Billed by the GLM Coding Plan endpoint; check the provider's current price list."
+speed_note = "Depends on the provider, the plan's rate limits and your network."
+context_window = 200000
+strengths = ["Low cost for implementation against a clear spec"]
+weaknesses = ["Rate-limited plan, so jobs run one at a time"]
+best_for = ["Budget implementation and mechanical edits in a worktree"]
+avoid_for = ["Final security review", "Tasks that need a verified OS sandbox on write"]
+checked_at = "2026-12-08"
+enabled = true
+
+[models."freehand-deepseek-chat"]
+custom = true
+harness = "freehand-deepseek"              # must be an existing harness id
+cli_model = "deepseek-chat"
+vendor_family = "deepseek"                 # used for cross-vendor review checks
+display_name = "DeepSeek Chat (Freehand)"
+tier = "standard"                          # deep | standard | light | specialist
+efforts = ["default"]
+default_effort = "default"                 # must be one of efforts
+cost_tier = "low"                          # low | medium | high | premium
+cost_note = "Billed by the DeepSeek API; check the provider's current price list."
+speed_note = "Depends on the provider and your network."
+context_window = 128000
+strengths = ["Low cost for implementation against a clear spec"]
+weaknesses = ["Quality and tool-calling behaviour depend on the endpoint, so verify results"]
+best_for = ["Budget implementation and mechanical edits in a worktree"]
+avoid_for = ["Final security review", "Tasks that need a verified OS sandbox on write"]
+checked_at = "2026-12-08"                  # ISO date (YYYY-MM-DD)
+enabled = true
+
+[models."freehand-ollama-local"]
+custom = true
+harness = "freehand-ollama"
+cli_model = "qwen3-coder"                  # any model you have pulled with `ollama pull`
+vendor_family = "alibaba"
+display_name = "Qwen3 Coder (Ollama via Freehand)"
+tier = "light"
+efforts = ["default"]
+default_effort = "default"
+cost_tier = "low"
+cost_note = "Runs on your own hardware; no API charges."
+speed_note = "Depends on your local hardware."
+context_window = 32768
+strengths = ["Private: prompts stay on the local machine", "No API cost"]
+weaknesses = ["Small local models are weaker on ambiguous engineering tasks"]
+best_for = ["Boilerplate and small mechanical edits"]
+avoid_for = ["Architecture, review, and security-sensitive work"]
+checked_at = "2026-12-08"
+enabled = true

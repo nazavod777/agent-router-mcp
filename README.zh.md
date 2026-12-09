@@ -2,7 +2,7 @@
 
 <img src="assets/hero.svg" width="800" alt="终端演示：agrmcp doctor 检查 CLI，orch_plan_preview 生成经过校验的路由表，智能体立即并行发起 3 个 orch_run，orch_status 报告 3/3 completed"><br><br>
 
-<img src="assets/b-harnesses.svg" height="28" alt="17 个 CLI Harness"> <img src="assets/b-clients.svg" height="28" alt="适配任意 IDE 与独立 CLI"> <img src="assets/b-claude.svg" height="28" alt="Claude Code"> <img src="assets/b-codex.svg" height="28" alt="Codex CLI"> <img src="assets/b-dsh.svg" height="28" alt="DSH"> <img src="assets/b-pi.svg" height="28" alt="Pi"><br>
+<img src="assets/b-harnesses.svg" height="28" alt="18 个 CLI Harness"> <img src="assets/b-clients.svg" height="28" alt="适配任意 IDE 与独立 CLI"> <img src="assets/b-claude.svg" height="28" alt="Claude Code"> <img src="assets/b-codex.svg" height="28" alt="Codex CLI"> <img src="assets/b-dsh.svg" height="28" alt="DSH"> <img src="assets/b-pi.svg" height="28" alt="Pi"><br>
 <img src="assets/b-nodejs.svg" height="28" alt="Node.js 22+"> <img src="assets/b-mcp.svg" height="28" alt="MCP stdio"> <img src="assets/b-worktree.svg" height="28" alt="git worktree"> <img src="assets/b-webui.svg" height="28" alt="local Web UI"> <img src="assets/b-license.svg" height="28" alt="MIT"><br><br>
 
 <a href="README.md">🇬🇧 English</a> · <a href="README.ru.md">🇷🇺 Русский</a> · <a href="README.zh.md">🇨🇳 中文</a>
@@ -11,9 +11,9 @@
 
 # 🧭 agent-router-mcp
 
-> **面向任意 IDE 与独立 CLI 的通用本地 MCP 模型编排器** —— 可接入任何支持 MCP 的客户端（VS Code、Cursor、Windsurf、Zed、JetBrains、Claude Desktop、Antigravity 或终端 CLI），在 **17 个主流编程 CLI Harness** 之间按角色路由子任务：<img src="assets/c-claude.svg" height="20" align="absmiddle" alt="Claude Code"> <img src="assets/c-codex.svg" height="20" align="absmiddle" alt="Codex CLI"> <img src="assets/c-dsh.svg" height="20" align="absmiddle" alt="DSH"> <img src="assets/c-pi.svg" height="20" align="absmiddle" alt="Pi"> <img src="assets/c-antigravity.svg" height="20" align="absmiddle" alt="Antigravity"> <img src="assets/c-opencode.svg" height="20" align="absmiddle" alt="OpenCode"> <img src="assets/c-gemini.svg" height="20" align="absmiddle" alt="Gemini"> <img src="assets/c-cursor.svg" height="20" align="absmiddle" alt="Cursor CLI"> <img src="assets/c-grok.svg" height="20" align="absmiddle" alt="Grok Build"> <img src="assets/c-kiro.svg" height="20" align="absmiddle" alt="Kiro CLI"> <img src="assets/c-fx.svg" height="20" align="absmiddle" alt="Vercel fx"> <img src="assets/c-muse.svg" height="20" align="absmiddle" alt="Muse Code"> <img src="assets/c-copilot.svg" height="20" align="absmiddle" alt="Copilot CLI"> <img src="assets/c-droid.svg" height="20" align="absmiddle" alt="Droid"> <img src="assets/c-qwen.svg" height="20" align="absmiddle" alt="Qwen Code"> <img src="assets/c-kimi.svg" height="20" align="absmiddle" alt="Kimi CLI"> <img src="assets/c-vibe.svg" height="20" align="absmiddle" alt="Mistral Vibe">，具备基于已校验计划的自主执行、git worktree 隔离与本地可视化设置界面。
+> **面向任意 IDE 与独立 CLI 的通用本地 MCP 模型编排器** —— 可接入任何支持 MCP 的客户端（VS Code、Cursor、Windsurf、Zed、JetBrains、Claude Desktop、Antigravity 或终端 CLI），在 **18 个主流编程 CLI Harness** 之间按角色路由子任务：<img src="assets/c-claude.svg" height="20" align="absmiddle" alt="Claude Code"> <img src="assets/c-codex.svg" height="20" align="absmiddle" alt="Codex CLI"> <img src="assets/c-dsh.svg" height="20" align="absmiddle" alt="DSH"> <img src="assets/c-pi.svg" height="20" align="absmiddle" alt="Pi"> <img src="assets/c-antigravity.svg" height="20" align="absmiddle" alt="Antigravity"> <img src="assets/c-opencode.svg" height="20" align="absmiddle" alt="OpenCode"> <img src="assets/c-gemini.svg" height="20" align="absmiddle" alt="Gemini"> **Microsoft Freehand** <img src="assets/c-cursor.svg" height="20" align="absmiddle" alt="Cursor CLI"> <img src="assets/c-grok.svg" height="20" align="absmiddle" alt="Grok Build"> <img src="assets/c-kiro.svg" height="20" align="absmiddle" alt="Kiro CLI"> <img src="assets/c-fx.svg" height="20" align="absmiddle" alt="Vercel fx"> <img src="assets/c-muse.svg" height="20" align="absmiddle" alt="Muse Code"> <img src="assets/c-copilot.svg" height="20" align="absmiddle" alt="Copilot CLI"> <img src="assets/c-droid.svg" height="20" align="absmiddle" alt="Droid"> <img src="assets/c-qwen.svg" height="20" align="absmiddle" alt="Qwen Code"> <img src="assets/c-kimi.svg" height="20" align="absmiddle" alt="Kimi CLI"> <img src="assets/c-vibe.svg" height="20" align="absmiddle" alt="Mistral Vibe">，具备基于已校验计划的自主执行、git worktree 隔离与本地可视化设置界面。
 
-`agent-router-mcp` 是完全独立的 `stdio` MCP 服务器，**不绑定任何特定 IDE 或前端界面**。它将精心校准的双层 TOML 模型目录（**17 个 harness、来自 12 家实验室的 43 款模型、24 个别名、25 个标准角色、8 套通用预设**）与跨 CLI 技能相结合。你的 IDE 或终端 CLI 不再把整项任务硬塞进单一模型，也不会静默派生子智能体；它先生成一张经过校验的路由计划表 —— 模型、effort、读写模式、隔离方式、成本、沙箱保障与盲区提示 —— 随后立即并行启动子任务，不会打断你索要确认。只有当你明确要求先看计划或先做演练时才会暂停。
+`agent-router-mcp` 是完全独立的 `stdio` MCP 服务器，**不绑定任何特定 IDE 或前端界面**。它将精心校准的双层 TOML 模型目录（**18 个 harness、来自 12 家实验室的 45 款模型、24 个别名、25 个标准角色、8 套通用预设**）与跨 CLI 技能相结合。你的 IDE 或终端 CLI 不再把整项任务硬塞进单一模型，也不会静默派生子智能体；它先生成一张经过校验的路由计划表 —— 模型、effort、读写模式、隔离方式、成本、沙箱保障与盲区提示 —— 随后立即并行启动子任务，不会打断你索要确认。只有当你明确要求先看计划或先做演练时才会暂停。
 
 > [!NOTE]
 > `agent-router-mcp` 本身**不发起任何外网请求**，也不会修改你的 CLI 二进制文件。它只调用你本机已安装并登录的 CLI，自动继承现有环境变量、代理设置和自定义 CA 证书。自定义 harness 与额外配置均可在本地通过 `agrmcp settings` 或 `~/.config/orchestrator-mcp/models.toml` 添加。
@@ -25,7 +25,7 @@
 
 | 特性 | 说明 |
 |---|---|
-| 🧩 **17 个内置 CLI Harness** | `claude`、`codex`、`dsh`、`pi`、`antigravity`、`opencode`、`gemini`、`cursor`、`grok`、`kiro`、`fx`、`muse`、`copilot`、`droid`、`qwen`、`kimi`、`vibe`，并支持本地自定义 harness |
+| 🧩 **18 个内置 CLI Harness** | `claude`、`codex`、`dsh`、`pi`、`antigravity`、`opencode`、`gemini`、`freehand`（Microsoft Freehand）、`cursor`、`grok`、`kiro`、`fx`、`muse`、`copilot`、`droid`、`qwen`、`kimi`、`vibe`，并支持本地自定义 harness |
 | 🔍 **自动发现模型** | `agrmcp models discover`（以及设置界面中的 **发现模型**）列出已安装 CLI 已知的模型——可离线读取其自身的配置/缓存文件，或通过零 token 消耗的 CLI 列表命令按需获取——并将你选择的模型以可审查卡片的形式导入；发现未配置的模型时，`agrmcp doctor` 会输出离线提示 |
 | 🚀 **一条命令完成配置** | `agrmcp setup --target all` 为本机检测到的每个 CLI 注册 MCP 服务器**并**安装 `orchestrate` 技能，随后回读两者进行校验；`agrmcp mcp install \| status \| uninstall` 只管理 MCP 条目，`agrmcp doctor` 会标出“技能已安装、MCP 缺失”这类不一致 |
 | 🔌 **适配任意 IDE 与独立 CLI** | 标准 `stdio` MCP 服务器 —— 可接入 VS Code、Cursor、Windsurf、Zed、JetBrains、Claude Desktop 或任意独立终端 CLI |
@@ -33,9 +33,9 @@
 | 🔒 **严格按需启用** | 编排器绝不会自行启动 —— 只有当你明确要求编排（编排器、多模型路由、swarm、`/orchestrate`）时才会调用 `orch_*` 工具；一旦提出要求，便自主运行，不再弹出启动确认 |
 | 🏎️ **高效的 MCP 交互** | 内置 MCP 服务器 `instructions`、默认精简的 `orch_catalog`（默认 `detail: "brief"`）、根据 `plan_id` + `subtask_id` 自动补全 `orch_run` 参数，以及支持游标续读和进度通知的事件驱动 `orch_status` 等待 |
 | 🔁 **原样错误与智能故障转移** | 失败任务保留经脱敏的原始提供方错误（`raw_error`）、分类 `code`（`QUOTA_EXCEEDED`、`RATE_LIMITED`、`PROVIDER_OVERLOADED`、`AUTH_REQUIRED`、`MODEL_UNSUPPORTED`、`CONTENT_REFUSAL`、`REVIEW_EXHAUSTED`、`PROMPT_TOO_LARGE` 等）、`failure_scope`、经校验的 `safe_to_reroute` 标志以及按角色匹配的 `suggested_alternatives`；智能体自主改道并在汇报中说明；`CONTENT_REFUSAL` 不触发冷却，且最多改道 1 次到独立厂商 |
-| 🛰️ **执行信封与能力路由** | 每个 harness 如实声明只读信封（`read_scope`、`shell`）：`claude`/`antigravity` 只能读取 `cwd` 内部且没有 shell，`codex`/`dsh` 可读取主机路径并拥有受操作系统沙箱保护的只读 shell；`subtasks[].requires`（`read_scope`、`external_read_paths`、`shell`）只会路由到满足条件的 harness，无法满足的运行会在任何进程启动之前以 `CAPABILITY_MISMATCH` 拒绝（而不是 `DELEGATION_UNAVAILABLE`），运行结果会给出带 `remediation` 的类型化 `access_denials` |
-| 🧷 **仅可收紧的执行者 MCP 与生态信封** | 在强制 MCP 隔离的驱动上，除非配置启用（`inherit_mcp`），执行者不加载任何 MCP 服务器，`readonly` 不加载 MCP，agent-router 服务器本身始终被排除（没有 CLI 级强制隔离的驱动与包装程序报告 `mcp_isolation: "unverified"`）；`mcp_allowlist`（位于 `[defaults]` 或单个 harness）在 `codex`、`claude`、`opencode`、`dsh`、`gemini` 的 `write` 运行中把范围收窄到指定服务器（其他驱动一律拒绝）；单次运行的 `inherit_mcp` / `mcp_allowlist` 只能收紧配置（否则返回 `SANDBOX_POLICY_VIOLATION`）；`orch_catalog` 与 `agrmcp doctor` 中的 `ecosystem_envelopes` 按驱动和模式展示执行者是否保留 `instructions`、`skills`、`native_subagents` 与 `mcp_isolation` |
-| 🔗 **显式续接任务与自动清理运行记录** | 执行者默认无状态。显式传入 `continue_from_job_id` 以及可选的 `context_id` 可在全部 17 个 CLI 之间传递最多约 12 KB 的上下文，跨厂商故障转移时也适用，除常规的单任务运行目录外不保留任何持久状态。`runs/` 中较旧的已结束运行记录会按保留规则自动清理。 |
+| 🛰️ **执行信封与能力路由** | 每个 harness 如实声明只读信封（`read_scope`、`shell`）：`claude`/`antigravity` 只能读取 `cwd` 内部且没有 shell，`codex`/`dsh` 可读取主机路径并拥有受操作系统沙箱保护的只读 shell，`freehand` 在其原生沙箱通过验证后同样如此（Linux 的 `bwrap` 或 Landlock、macOS 的 Seatbelt、Windows 上的 WSL2；否则直接拒绝运行）；`subtasks[].requires`（`read_scope`、`external_read_paths`、`shell`）只会路由到满足条件的 harness，无法满足的运行会在任何进程启动之前以 `CAPABILITY_MISMATCH` 拒绝（而不是 `DELEGATION_UNAVAILABLE`），运行结果会给出带 `remediation` 的类型化 `access_denials` |
+| 🧷 **仅可收紧的执行者 MCP 与生态信封** | 在强制 MCP 隔离的驱动上，除非配置启用（`inherit_mcp`），执行者不加载任何 MCP 服务器，`readonly` 不加载 MCP，agent-router 服务器本身始终被排除（没有 CLI 级强制隔离的驱动与包装程序报告 `mcp_isolation: "unverified"`）；`mcp_allowlist`（位于 `[defaults]` 或单个 harness）在 `codex`、`claude`、`opencode`、`dsh`、`gemini`、`freehand` 的 `write` 运行中把范围收窄到指定服务器（其他驱动一律拒绝）；单次运行的 `inherit_mcp` / `mcp_allowlist` 只能收紧配置（否则返回 `SANDBOX_POLICY_VIOLATION`）；`orch_catalog` 与 `agrmcp doctor` 中的 `ecosystem_envelopes` 按驱动和模式展示执行者是否保留 `instructions`、`skills`、`native_subagents` 与 `mcp_isolation` |
+| 🔗 **显式续接任务与自动清理运行记录** | 执行者默认无状态。显式传入 `continue_from_job_id` 以及可选的 `context_id` 可在全部 18 个 CLI 之间传递最多约 12 KB 的上下文，跨厂商故障转移时也适用，除常规的单任务运行目录外不保留任何持久状态。`runs/` 中较旧的已结束运行记录会按保留规则自动清理。 |
 | ⚡ **并行、分片与原生子代理** | 全局默认 `max_concurrency = 8`（按仓库会话计，见 `concurrency_scope`）/ `host_max_concurrency = 24` / `max_queue_size = 32`；按 harness 的并发上限从各 CLI 自身配置中读取（Linux、macOS、Windows）；通过 `subtasks[].shards`（1–8）在同一模型上分片；按 harness 非阻塞调度；受控的 CLI 原生子代理，每次调用只会被调低 |
 | ♻️ **保留进度的重试** | 被中断、超时或失败的任务会保存已脱敏的 `checkpoint.json`（部分输出、工具轨迹、变更文件、有界 diff）；`TIMEOUT` 错误带有 `has_partial_progress` 与现成的 `error.resume` 调用，重试时会携带有界的 “Progress before stop” 交接继续执行 |
 | 🕸️ **计划 DAG 与输出契约** | `depends_on`、`scope`、`acceptance` 将计划变成多个批次（wave），`orch_run({ plan_id, launch: "ready" })` 一次调用即可启动所有就绪节点；预览会对 `scope_overlap` 发出告警，已完成的写入者会报告 `scope_violations`；5 种内置输出契约（`findings`、`verdict`、`patch_report`、`plan`、`judge`）由服务器校验（Codex 另有原生 `--output-schema`），上游产物通过 `inputs` 作为不可信数据传递，且 `patch_report` 始终为 `self_reported` |
@@ -49,10 +49,10 @@
 | 🧾 **宽松的 MCP 入参校验** | 全部 7 个工具都接受可选字段为 `null`、字符串形式的数字/布尔值、单值或逗号分隔的列表以及别名；未知参数会连同最接近的键名提示一起在 `ignored_arguments` 中返回；缺少必填参数时返回结构化的 `INVALID_INPUT`，附带 `details.missing` 与 `details.example` |
 | 🌐 **默认英文，可选俄文** | 目录、规划器、技能与设置界面默认使用英文；通过 `locale: "ru"`（或 `[defaults] locale = "ru"`）以及设置界面中可持久保存的 **EN / RU** 切换器启用俄文 |
 | 🌿 **Git worktree 隔离** | 并行 `write` 子任务在 `ORCH_STATE_DIR` 下的独立 worktree 中运行，互不覆盖工作区改动 |
-| 🧠 **反炒作默认目录** | 12 家实验室 43 款模型、25 个角色、8 套预设，写明真实短板、跨厂商评审机制、未安装 CLI 自动回退并避开 `max` 陷阱 |
+| 🧠 **反炒作默认目录** | 12 家实验室 45 款模型、25 个角色、8 套预设，写明真实短板、跨厂商评审机制、未安装 CLI 自动回退并避开 `max` 陷阱 |
 | 🎛️ **Technical Ledger 本地设置界面** | 零依赖本地 Web 编辑器（`agrmcp settings`），提供运维表格、实时 harness 健康状态与委派就绪情况、主从详情预设矩阵、完整 `[defaults]` 编辑器、模型发现审查抽屉、感知驱动的 harness 与模型字段、自定义主题下拉菜单、带状态的常驻保存栏、保存规则提示、favicon 图标、`/` 搜索、只读的 **Runs & Plans** 标签页及严格的离线 nonce CSP |
 | 🛡️ **受控安全执行** | 纯 argv 启动（无 shell）、`ORCH_DEPTH` 防递归、二进制身份校验（`fx`/`agent`）、严格 `readonly` 校验、进程组与孙进程回收、密钥脱敏以及输出上限保护 |
-| 🧪 **全离线测试套件** | 91 个测试文件共 5,758 项测试，覆盖全部 17 个驱动、Windows 进程树 / 沙箱 / 环境变量大小写 / T3 Code 配置档案、模拟 CLI 集成、计划 DAG / 工作流模板 / 输出契约 / Best-of-N / 死循环检测 / Worktree Refinery、持久化谱系收敛账本与增量审查数据包、`agrmcp setup` / `agrmcp mcp` 配置编辑器、按会话并发与基于活动的超时、Web UI 安全与运行面板、目录字节预算、文档 TOML 示例、`agrmcp wait` / `runs` / `stats` / `worktrees`、CLI 限制发现、模型发现、配置隔离、检查点、宽松的 MCP 入参校验、`CONTENT_REFUSAL` 改道、审查模式与等级、脏工作树快照、法定数等待与真实 `stdio` MCP 冒烟检查 |
+| 🧪 **全离线测试套件** | 93 个测试文件共 6,111 项测试，覆盖全部 18 个驱动、Windows 进程树 / 沙箱 / 环境变量大小写 / T3 Code 配置档案、模拟 CLI 集成、计划 DAG / 工作流模板 / 输出契约 / Best-of-N / 死循环检测 / Worktree Refinery、持久化谱系收敛账本与增量审查数据包、`agrmcp setup` / `agrmcp mcp` 配置编辑器、按会话并发与基于活动的超时、Web UI 安全与运行面板、目录字节预算、文档 TOML 示例、`agrmcp wait` / `runs` / `stats` / `worktrees`、CLI 限制发现、模型发现、配置隔离、检查点、宽松的 MCP 入参校验、`CONTENT_REFUSAL` 改道、审查模式与等级、脏工作树快照、法定数等待与真实 `stdio` MCP 冒烟检查 |
 
 ## 🎯 解决什么问题
 
@@ -158,6 +158,16 @@ opencode mcp add
 ```
 
 </td></tr>
+<tr><td width="260"><img src="assets/c-mcp.svg" height="20" align="absmiddle" alt="Microsoft Freehand"><br><sub>Microsoft Freehand：<code>$FREEHAND_HOME/config.json</code>（默认 <code>~/.freehand</code>）；必须设置 <code>persistent: true</code></sub></td><td>
+
+```bash
+agrmcp setup --target freehand   # 写入带 "persistent": true 的 mcp_servers.orchestrator，并把技能装到 $FREEHAND_HOME/skills/
+# 手动："mcp_servers": { "orchestrator": { "command": "/abs/path/to/node",
+#   "args": ["/abs/path/to/agent-router-mcp/dist/cli/main.js", "mcp"], "persistent": true } }
+# Freehand 守护进程：空闲 300 秒超时，单次调用 120 秒超时 -> 用 orch_status({ ..., wait_ms: 90000 }) 等待
+```
+
+</td></tr>
 <tr><td width="260"><img src="assets/c-mcp.svg" height="20" align="absmiddle" alt="Skill"><br><sub>管理 MCP 条目、技能并检测 CLI</sub></td><td>
 
 ```bash
@@ -166,7 +176,7 @@ agrmcp mcp status [--target <cli>|all] [--check] [--json]               # missin
 agrmcp mcp uninstall [--target <cli>|all] [--dry-run] [--force]         # 仅移除 orchestrator 条目
 agrmcp skill install                 # 仅技能：4 个核心 CLI 及本机检测到的其他 CLI
 agrmcp skill install --target gemini # 仅安装技能到指定 CLI
-agrmcp doctor                        # 17 个 harness + “MCP client registrations”表
+agrmcp doctor                        # 18 个 harness + “MCP client registrations”表
 ```
 
 </td></tr>
@@ -179,12 +189,12 @@ agrmcp doctor                        # 17 个 harness + “MCP client registrati
 
 - <img src="assets/c-nodejs.svg" height="20" align="absmiddle" alt="Node.js"> **22.12+** 与 <img src="assets/c-npm.svg" height="20" align="absmiddle" alt="npm">（TypeScript 5.9，ESM）；贡献者运行测试需要 Node.js `>= 22.12`（或 `^24` / `>= 26`），因为 Vitest 5 有此要求
 - <img src="assets/c-git.svg" height="20" align="absmiddle" alt="Git"> 用于以隔离 `worktree` 模式运行 `write` 子任务
-- 至少安装并登录下方 17 个受支持编程 CLI 中的一个
+- 至少安装并登录下方 18 个受支持编程 CLI 中的一个
 - <img src="assets/c-linux.svg" height="20" align="absmiddle" alt="Linux"> 主要验证系统（支持基于 `/proc` + `ORCH_JOB_CHAIN` 的孙进程彻底回收）；<img src="assets/c-macos.svg" height="20" align="absmiddle" alt="macOS"> 使用 POSIX 进程组，<img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"> 使用 `taskkill /T` 而非进程组（见[限制](#%EF%B8%8F-限制)）
 
-## 🔌 支持的 Harness（17 个内置驱动）
+## 🔌 支持的 Harness（18 个内置驱动）
 
-权威定义见 [`src/drivers.ts`](src/drivers.ts)。17 个 harness 在 [`defaults/catalog.toml`](defaults/catalog.toml) 中均默认启用；当存在已安装的替代项时，`orch_plan_preview` 会自动跳过未安装的 CLI。
+权威定义见 [`src/drivers.ts`](src/drivers.ts)。18 个 harness 在 [`defaults/catalog.toml`](defaults/catalog.toml) 中均默认启用；当存在已安装的替代项时，`orch_plan_preview` 会自动跳过未安装的 CLI。
 
 | Harness | 二进制名 | 契约状态 | Readonly | Write | Prompt 传递 | Effort | MCP 隔离 |
 |---|---|---|---|---|---|---|---|
@@ -195,6 +205,7 @@ agrmcp doctor                        # 17 个 harness + “MCP client registrati
 | <img src="assets/c-antigravity.svg" height="20" align="absmiddle" alt="Antigravity"> `antigravity` | `agy` | `verified` | `tool_allowlist` | `unsandboxed` | argv | native | none |
 | <img src="assets/c-opencode.svg" height="20" align="absmiddle" alt="OpenCode"> `opencode` | `opencode` | `verified` | `tool_allowlist` | `unsandboxed` | stdin | variant | config |
 | <img src="assets/c-gemini.svg" height="20" align="absmiddle" alt="Gemini"> `gemini` | `gemini` | `verified` | `tool_allowlist` | `unsandboxed` | stdin | none | flag |
+| Microsoft Freehand `freehand` | `freehand` | `verified` | `os_sandbox` *(Linux `bwrap`/Landlock, macOS Seatbelt, Windows WSL2)* | `unsandboxed` | stdin | native | config |
 | <img src="assets/c-cursor.svg" height="20" align="absmiddle" alt="Cursor CLI"> `cursor` | `cursor-agent` | `experimental` | `tool_allowlist` | `unsandboxed` | argv | none | none |
 | <img src="assets/c-grok.svg" height="20" align="absmiddle" alt="Grok Build"> `grok` | `grok` | `experimental` | `tool_allowlist` | `unsandboxed` | argv | none | none |
 | <img src="assets/c-kiro.svg" height="20" align="absmiddle" alt="Kiro CLI"> `kiro` | `kiro-cli` | `experimental` | `tool_allowlist` | `unsandboxed` | argv | none | none |
@@ -207,7 +218,7 @@ agrmcp doctor                        # 17 个 harness + “MCP client registrati
 | <img src="assets/c-vibe.svg" height="20" align="absmiddle" alt="Mistral Vibe"> `vibe` | `vibe` | `experimental` | `tool_allowlist` | `unsandboxed` | argv | none | none |
 
 > [!IMPORTANT]
-> **`verified`** 表示参数、输出格式与探测命令均已在 Linux 上对着真实 CLI 实测通过。**`experimental`** 表示依据官方文档与离线模拟夹具实现；`orch_plan_preview` 会清晰提示，并在自动回退时优先选择 `verified` 驱动。由于 `fx` 尚无经验证的只读策略，所有 `fx` 的 `readonly` 任务都会在启动前被 `SANDBOX_POLICY_VIOLATION` 拦截。
+> **`verified`** 表示参数、输出格式与探测命令均已在 Linux 上对着真实 CLI 实测通过。**`experimental`** 表示依据官方文档与离线模拟夹具实现；`orch_plan_preview` 会清晰提示，并在自动回退时优先选择 `verified` 驱动。共有 8 个 `verified` 驱动（`claude`、`codex`、`dsh`、`pi`、`antigravity`、`opencode`、`gemini`、`freehand`）和 10 个 `experimental` 驱动。由于 `fx` 尚无经验证的只读策略，所有 `fx` 的 `readonly` 任务都会在启动前被 `SANDBOX_POLICY_VIOLATION` 拦截。`freehand` 只有在 `agrmcp doctor` / 探测对原生沙箱完成自检后才声明只读 `os_sandbox`：Linux 的 `bwrap`（当 `bwrap` 或非特权用户命名空间不可用时自动回退到 Landlock + `seccomp-bpf`）、macOS 的 Seatbelt（`/usr/bin/sandbox-exec`），或在 Windows 上通过 WSL2；没有经过验证的沙箱时，其 `readonly` 运行会以 `SANDBOX_UNAVAILABLE` 直接拒绝。其 `write` 模式为 `unsandboxed`（建议使用 `isolation: "worktree"`），并且需要 POSIX bash（Windows 上通过 WSL2 桥接）。
 
 ## ⚙️ 工作原理
 
@@ -267,9 +278,12 @@ orch_plan_preview({ cwd, subtasks, exclude_harnesses: ["codex"] })  // codex 出
 |---|---|---|
 | `claude`、`antigravity` | `cwd_only` | `none` |
 | `codex`、`dsh` | `host_readable`（包含主机机密） | `readonly_sandboxed` |
+| `freehand`（Linux 的 `bwrap`/Landlock、macOS 的 Seatbelt 或 Windows 上的 WSL2，自检通过；否则只读运行以 `SANDBOX_UNAVAILABLE` 拒绝） | `host_readable`（包含主机机密） | `readonly_sandboxed` |
 | 其他驱动、包装器（`custom`，或任何非标准名称的二进制，例如通过路径指定） | `unknown`（`fx`：`unsupported`） | `none` / `unknown` |
 
 简要的 `orch_catalog` 行带有紧凑的 `readonly_envelope`，`detail: "full"` 按模式给出 `execution_envelopes`，`orch_plan_preview` 的行带有 `execution_envelope` 与 `requires`。按任务需要声明，例如 `requires: { shell: "readonly", external_read_paths: ["/var/log"] }`（仅限 readonly；路径必须是绝对路径且位于 `ORCH_ALLOWED_ROOTS` 之内）；不写 `requires` 时路由保持不变。
+
+**Microsoft Freehand 信封：** `readonly` 运行在 Linux `bwrap` 操作系统沙箱中；当 `bwrap` 或非特权用户命名空间不可用时，自动（无需额外依赖）回退到 Landlock ABI ≥ 3 + `seccomp-bpf` 与互补读取白名单（内核 ≥ 6.2，`x86_64`/`arm64`）；在 macOS 上使用原生 `/usr/bin/sandbox-exec`（Apple Seatbelt SBPL，无外部依赖，仅在通过负向对照自检后才升级）；在 Windows 上通过 WSL2（见本段末尾）。`bwrap` 布局（只读根目录 `/`、全新的 `/tmp`，被屏蔽的有：真实的 Freehand 主目录（`~/.freehand` / `$FREEHAND_HOME` 以及符号链接的 auth/config 目标）、编排器配置目录、编排器状态（`ORCH_STATE_DIR`）与同级运行目录（只暴露本任务私有的 `fh-home`，位于沙箱内隔离路径）、位于 `/tmp` 之外的主机 `TMPDIR`、合成的空 `HOME`（使 `bash -lc` 无法重新加载主机 `~/.profile` / `~/.bashrc` 中的机密），以及丢弃全部 capabilities 的 user/PID/IPC/UTS 命名空间；主机网络与只读的主机挂载仍可访问，因此只有自检通过后才是 `host_readable` + `readonly_sandboxed`），`write` 为 `unsandboxed`（任务私有的 `FREEHAND_HOME`、合成的空 `HOME`，以及只读 `0400` 的生成 `config.json`；建议使用 `isolation: "worktree"`）；生态信封中 `instructions` 与 `skills` 保持 `native`，`native_subagents` 为 `always_off`，`mcp_isolation` 在 `readonly` 中为 `enforced`、在 `write` 中为 `selective_allowlist`（每个允许的服务器在每个任务中以 `persistent: false` 运行；在 `write` 中这只是配置层面的纵深防御，并非内核对不受限 shell 的强制约束）。原生 `freehand-ai 0.1.3` 需要 POSIX bash，因此在 Windows 上，当发行版中已安装 WSL2、Freehand 与 Linux `bwrap`/Landlock 沙箱时，`agent-router-mcp` 会通过 WSL2（`wsl.exe`）桥接运行（任务主目录位于 ext4、凭据经 stdin 暂存、在 WSL 内终止进程组）；否则 `doctor` 与 `HARNESS_UNAVAILABLE` 会给出可操作的 WSL2 诊断。包装程序或任何 `extra_args` 都会把两种信封降级为 `unknown` / `unverified`。
 
 | 情形 | 结果 |
 |---|---|
@@ -284,7 +298,7 @@ orch_plan_preview({ cwd, subtasks, exclude_harnesses: ["codex"] })  // codex 出
 - **全局上限（按会话并发）：** 每个会话默认 `max_concurrency = 8` 个并行运行任务，由 `concurrency_scope` 决定“会话”的含义：`repo`（默认；一个仓库，worktree 归入其主仓库）、`context`（一个 `context_id`）或 `global`（整台主机）。`host_max_concurrency = 24` 是所有会话合计的上限（实际上限为 `max(host_max_concurrency, max_concurrency)`），另有默认 `max_queue_size = 32` 个排队任务；`QUEUE_FULL` 携带 `details.scope`（`session` 或 `host`）；`orch_max_depth` 仍为 `1`。
 - **CLI 限制发现：** `src/config/cli-limits.ts` 在 Linux、macOS 与 Windows 上从本地 CLI 配置中读取真实的并发与深度设置：Codex `config.toml`、Claude `settings.json` 及托管设置、OpenCode `opencode.json`/`opencode.jsonc`、DSH 配置与 `cordis.patch.yml`，以及 Gemini/Pi `settings.json`。只有 CLI 未声明任何限制时，harness 才回退到 `default_harness_concurrency = 5`；`harnesses.<id>.max_concurrency` 可覆盖两者。每个 harness 的有效上限为 `min(max_concurrency, 覆盖值 ?? CLI 限制 ?? default_harness_concurrency)`。
 - **同模型分片：** 用 `subtasks[].shards` 拆分一个子任务，或在同一模型上规划多个子任务，数量不超过该 harness 的 `effective_cap`。`shards: 1` 等同于省略 `shards`（需要隔离的单个写入任务时请显式传入 `isolation: "worktree"`）；`shards: 2..8` 会展开为 `<id>#1..<id>#N`，并对写入强制使用 `isolation: "worktree"`。`readonly` 分片共享工作树。调度按 harness 非阻塞，已饱和的 harness 不会拖住空闲的 harness。
-- **受控的原生子代理：** `native_subagents`（`"cli_limit"` 或 `"off"`，默认 `"cli_limit"`）与 `native_subagent_depth`（0–3，默认 `2`）在单次调用中只会调低 CLI 自身的子代理限制。该限制由 `claude`、`codex`、`opencode` 与 `dsh` 实际强制执行（`pi` 已通过 `--no-extensions` 禁用扩展）；其他 CLI（例如 `gemini` 与实验性驱动）没有单次运行的强制开关，会报告 `unknown` 并附带告警。不会修改用户的 CLI 配置文件，也不会开启全局 `inherit_mcp`。
+- **受控的原生子代理：** `native_subagents`（`"cli_limit"` 或 `"off"`，默认 `"cli_limit"`）与 `native_subagent_depth`（0–3，默认 `2`）在单次调用中只会调低 CLI 自身的子代理限制。该限制由 `claude`、`codex`、`opencode` 与 `dsh` 实际强制执行（`pi` 已通过 `--no-extensions` 禁用扩展，`freehand` 没有原生子代理：`always_off`）；其他 CLI（例如 `gemini` 与实验性驱动）没有单次运行的强制开关，会报告 `unknown` 并附带告警。不会修改用户的 CLI 配置文件，也不会开启全局 `inherit_mcp`。
 - **查看位置：** `orch_catalog`（按 harness）、`orch_plan_preview`（`plan.concurrency`）与 `agrmcp doctor`（`--json` 及表格）。
 
 ### ♻️ 保留进度的重试
@@ -365,7 +379,7 @@ orch_integrate({ action: "discard", job_ids: ["<loser>"] })           // 丢弃�
 
 ### 自定义 Harness 与模型
 
-如果你想在任意 17 个内置驱动之上挂载本机自定义包装脚本或额外配置，只需在 `agrmcp settings` 中点击 **Harness → + 添加 Harness** 与 **模型 → + 添加模型**（或在 `~/.config/orchestrator-mcp/models.toml` 中设置 `custom = true`）；也可以在终端快速修改单项配置：
+如果你想在任意 18 个内置驱动之上挂载本机自定义包装脚本或额外配置，只需在 `agrmcp settings` 中点击 **Harness → + 添加 Harness** 与 **模型 → + 添加模型**（或在 `~/.config/orchestrator-mcp/models.toml` 中为包装脚本或自定义路径的 harness 以及新增模型卡片设置 `custom = true`；基于原生二进制的多提供商 harness 则不设置，见下文）；也可以在终端快速修改单项配置：
 
 ```bash
 # 调整预设中的单个角色
@@ -388,6 +402,7 @@ agrmcp config reset harnesses.codex.max_concurrency
 - **harness 上的 `inherit_mcp` 有 3 种状态：** 未设置（跟随 `defaults.inherit_mcp`）、`true` 或 `false`。内置 harness 不再固定为 `false`，因此修改 `defaults.inherit_mcp` 也会作用于它们。要清除已继承的可选字段，请使用 `_unset`，例如 `agrmcp config set harnesses.<id>._unset '["inherit_mcp"]'`。
 - **harness 上的 `model_discovery`：** `native`（CLI 自行列出模型）、`wrapper`（可请求包装脚本列出模型）或 `manual`（从不探测）。默认值：内置二进制为 `native`，自定义包装器和按路径指定的二进制为 `manual`。
 - **按驱动进行的检查：** `agrmcp doctor` 会对驱动从不读取的字段发出警告（例如 `codex`/`dsh` 之外的 `profile`），并对没有提供商的 OpenCode 模型发出警告（`cli_provider` 或形如 `provider/model` 的 `cli_model`）。用于跨厂商评审的厂商推断可识别聚合型 CLI（包括 Pi 的 `default_upstream_provider`）；当两张卡片同样匹配时，规划器优先选择人工整理或已审查的卡片，而非自动生成的卡片。
+- **类型化端点字段与基于原生二进制的多提供商 harness：** 具备 `usesApiEndpoint` 的驱动（目前为 `freehand`）在 `default_upstream_provider`（`openai-responses`、`openai-chat`、`anthropic`、`copilot`）之外还读取 `api_base`（`https`，或仅限回环地址的 `http`）、`api_key_env`（只写保存密钥的环境变量**名称**，密钥本身绝不写入配置）与 `auth_mode`（`auto`、`chatgpt`、`api_key`、`google`、`none`）；其他驱动会拒绝这些字段。一个原生 `freehand` 二进制无需包装脚本即可服务多个提供商：参见 [`docs/examples/freehand-multi-provider.toml`](docs/examples/freehand-multi-provider.toml)。这类基于原生二进制的多提供商 harness 不设置 `custom = true`，以保留其已验证的信封；包装脚本或自定义路径的二进制以及新增的模型卡片才使用 `custom = true`。
 
 ### 自动发现模型
 
@@ -399,7 +414,7 @@ agrmcp models discover --apply --select <key>[,<key>...] --revision <rev>
 agrmcp models discover --apply --all-new --revision <rev>   # 所有新模型，每次调用最多 50 个
 ```
 
-- **离线层：** 读取各 CLI 自身的本地配置与缓存文件（仅允许列出的模型字段，绝不读取凭据文件）；不启动子进程，也不访问网络。`agrmcp doctor` 在 45 ms 预算内运行它，并输出 `Discovery hint: N unconfigured models detected locally`（即 `--json` 中的 `discovery_hints`）。
+- **离线层：** 读取各 CLI 自身的本地配置与缓存文件（仅允许列出的模型字段，绝不读取凭据文件）；不启动子进程，也不访问网络。`agrmcp doctor` 在 45 ms 预算内运行它，并输出 `Discovery hint: N unconfigured models detected locally`（即 `--json` 中的 `discovery_hints`）。`freehand` 在任何模式下都严格离线发现：只读取 `$FREEHAND_HOME/config.json` 与 `models.json`，绝不读取 `auth.json`，也绝不运行 `freehand models`。
 - **按需层：** 运行固定的列表命令，这些命令不启动 LLM 会话，也不消耗 token（例如 `opencode models`、`pi --no-extensions --no-mcp --no-approve --offline --list-models`，以及仅当 `gemini --help` 声明支持时才运行的 `gemini models list`）。其环境变量为白名单，每次探测 5 秒，总计 15 秒，同时最多 2 个探测，输出有上限，会清理进程树，并对密钥和 URL 中的凭据进行脱敏。绝不会追加 `extra_args`。
 - **审查：** 候选项分为 `new`（作为新卡片导入）、`disabled_in_catalog`（选择它会重新启用唯一一张已存在的禁用卡片）、`ambiguous`（多张禁用卡片匹配；不做任何更改）或 `already_configured`，可操作的候选项排在前面。`--all-new` 只导入 `new`；使用 `--select`（不可与 `--all-new` 组合）来重新启用禁用的卡片。导入的卡片标记为 `source = "discovered"`，并带有 `metadata_quality = "template"`（从匹配的内置卡片复制）或 `"baseline"`（需审查的通用卡片）。`--revision` 使 `--apply` 在预览之后配置有变化时失败。`--all` 还会列出 CLI 报告为未连接的提供商中的模型。
 
@@ -409,12 +424,12 @@ agrmcp models discover --apply --all-new --revision <rev>   # 所有新模型，
 
 内置模型卡片已于 `2026-11-25`（`checked_at`）核验。超过 `stale_after_days = 90` 天后，计划预览会自动提示卡片过期。
 
-### 来自 12 家实验室、覆盖 17 个 Harness 的 43 款模型
+### 来自 12 家实验室、覆盖 18 个 Harness 的 45 款模型
 
 | 实验室 / 平台 | Harness | 模型 |
 |---|---|---|
 | Anthropic | <img src="assets/c-claude.svg" height="20" align="absmiddle" alt="Claude Code"> | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2`, `claude-haiku-5-5` |
-| OpenAI | <img src="assets/c-codex.svg" height="20" align="absmiddle" alt="Codex CLI"> | `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna` |
+| OpenAI | <img src="assets/c-codex.svg" height="20" align="absmiddle" alt="Codex CLI"> Microsoft Freehand | `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`, `freehand-gpt-6.2-sol`, `freehand-gpt-6.1-terra` |
 | Google Gemini | <img src="assets/c-antigravity.svg" height="20" align="absmiddle" alt="Antigravity"> <img src="assets/c-gemini.svg" height="20" align="absmiddle" alt="Gemini"> <img src="assets/c-pi.svg" height="20" align="absmiddle" alt="Pi"> | `agy-gemini-4-neon`, `agy-gemini-4-argon`, `agy-gemini-3.8-flash`, `gemini-cli-4-argon`, `gemini-cli-3.8-flash`, `pi-gemini-4-argon` |
 | DeepSeek | <img src="assets/c-dsh.svg" height="20" align="absmiddle" alt="DSH"> <img src="assets/c-pi.svg" height="20" align="absmiddle" alt="Pi"> | `deepseek-flash`（V4.1 Flash 1017）, `deepseek-v4-pro`, `pi-deepseek-v4.1-flash`, `pi-deepseek-v4-pro` |
 | Zhipu GLM | <img src="assets/c-pi.svg" height="20" align="absmiddle" alt="Pi"> | `pi-glm-5.3`, `pi-glm-5.3-flash`, `pi-glm-5.3-highspeed` |
@@ -485,9 +500,9 @@ agrmcp models discover --apply --all-new --revision <rev>   # 所有新模型，
 |---|---|
 | `agrmcp mcp` | 启动 `stdio` MCP 服务器 |
 | `agrmcp setup [--target <cli>\|all] [--dry-run] [--force] [--json]` | 一条命令完成配置：为每个目标注册 MCP 服务器**并**安装 `orchestrate` 技能（`all` = 本机检测到的 CLI），随后回读两者；执行后状态不是 `current` 的目标（例如被保留原样的已禁用条目）会标记为 `verified: false` 并附 `unverified_reason`；任一目标失败（出错、`conflict` 或 `invalid` 条目）则退出码为 `1` |
-| `agrmcp mcp install\|status\|uninstall [--target <cli>\|all] [--dry-run] [--force] [--check] [--json]` | 仅管理 17 个 CLI 配置中的 MCP 条目；`status --check` 在出现不一致时退出码为 `1`：MCP 状态只要不是 `current`（条目缺失、过期、已禁用、冲突或无效），或技能缺失、过时，即使技能是最新的也一样；`--force` 会覆盖已禁用或他人的 `orchestrator` 条目 |
+| `agrmcp mcp install\|status\|uninstall [--target <cli>\|all] [--dry-run] [--force] [--check] [--json]` | 仅管理 18 个 CLI 配置中的 MCP 条目（Freehand：`mcp_servers.orchestrator` 必须保留 `persistent: true`，否则为 `stale`）；`status --check` 在出现不一致时退出码为 `1`：MCP 状态只要不是 `current`（条目缺失、过期、已禁用、冲突或无效），或技能缺失、过时，即使技能是最新的也一样；`--force` 会覆盖已禁用或他人的 `orchestrator` 条目 |
 | `agrmcp settings [--no-open] [--port N]` | 在浏览器打开本地可视化设置界面 |
-| `agrmcp doctor [--json]` | 探测全部 17 个 harness（最多 4 并发），输出版本、登录态、契约、沙箱等级、从各 CLI 自身配置发现的并行/深度限制与配置健康度（感知驱动的 `config_diagnostics`、自定义包装器警告，以及未配置模型的离线 `discovery_hints` 计数）；还会输出 `MCP client registrations` 表（`--json` 中为 `mcp_clients[]`），并在出现不一致时告警，例如某 CLI 已安装技能但其 MCP 条目缺失、被禁用或已过期 |
+| `agrmcp doctor [--json]` | 探测全部 18 个 harness（最多 4 并发），输出版本、登录态、契约、沙箱等级、从各 CLI 自身配置发现的并行/深度限制与配置健康度（感知驱动的 `config_diagnostics`、自定义包装器警告，以及未配置模型的离线 `discovery_hints` 计数）；还会输出 `MCP client registrations` 表（`--json` 中为 `mcp_clients[]`），并在出现不一致时告警，例如某 CLI 已安装技能但其 MCP 条目缺失、被禁用或已过期 |
 | `agrmcp models discover [--harness <id>] [--offline] [--all] [--json]` | 预览 CLI 报告的或保存在其自身配置中的模型（不写入任何内容）；添加 `--apply --select <key>[,<key>...]` 或 `--apply --all-new`（每次调用最多 50 个）以及 `--revision <rev>` 即可导入 |
 | `agrmcp wait --job <id> [--job <id> ...] [--until any\|all\|quorum] [--timeout <sec>] [--settle-ms <ms>] [--state-dir <path>]` | 使用内核 `fs.watch` 事件等待，并每 5 秒安全检查一次；支持位置参数 ID 或逗号分隔的 `--job`；`quorum`（仅限 readonly 任务；`--min-completed`、`--straggler-grace-sec`、`--vendor`、`--host-vendor`）会继续等待仍在运行的任务，直到落后者宽限期结束，并在以最新读取确认法定数后以退出码 `0` 退出，且绝不取消落后者；默认使用 `any`，超时为 1800 秒（上限 7200 秒），合并窗口为 1500 毫秒；退出码 `0` 表示已到终态（`any`、`all` 或已确认的 `quorum`），`2` 表示超时，`130` 表示被取消（SIGINT/SIGTERM） |
 | `agrmcp config path\|show\|get\|set\|reset` | 在终端查看、修改或重置稀疏用户配置；点分路径可用引号包裹 ID（`models."<id>".tier`），或使用 `--section <defaults\|harnesses\|models\|presets\|aliases> --id <id> [--field <field>]`；`reset` 支持 `aliases`、`aliases.<id>`、`models.<id>.<field>` 与 `harnesses.<id>.<field>` |
@@ -498,20 +513,21 @@ agrmcp models discover --apply --all-new --revision <rev>   # 所有新模型，
 
 ## 🔐 安全模型
 
-- **`os_sandbox`**（`codex`、`dsh`）—— 由操作系统沙箱限制文件系统与执行权限。
+- **`os_sandbox`**（`codex`、`dsh`；`freehand` 在原生沙箱自检通过后的 `readonly`：Linux 的 `bwrap`/Landlock、macOS 的 Seatbelt、Windows 上的 WSL2）—— 由操作系统沙箱限制文件系统与执行权限。
 - **`tool_allowlist`**（`claude` 及 `pi`/`antigravity`/`opencode`/`gemini`/`cursor`/`grok`/`kiro`/`muse`/`copilot`/`droid`/`qwen`/`kimi`/`vibe` 的 `readonly` 模式）—— 由 CLI 限制可用工具集合（例如 OpenCode v2 `OPENCODE_CONFIG_CONTENT` 全拒 + `read/grep/glob/list`、Kimi 私有 0600 只读代理文件、`--mode plan`、`--approval-mode plan`、`--no-mcp`），无内核级 OS 沙箱。
 - **`unsandboxed`** —— 无沙箱；计划预览会明确警示，`readonly` 下强制禁止（如 `fx`），`write` 下可通过 `allow_unsandboxed_write = false` 全局禁用。
 
 ### 执行与 Web UI 防护
 
 - 🔁 **防递归调用：** 子进程继承 `ORCH_DEPTH` 与 `ORCH_JOB_ID`；超过 `orch_max_depth`（默认 `1`）立即返回 `RECURSION_BLOCKED`；同一闸门也会拒绝嵌套编排器发起的 `orch_cancel` 及会修改状态的 `orch_integrate` 操作（`stage`、`apply`、`discard`）。
-- 🧷 **执行者 MCP 隔离：** 在强制 MCP 隔离的驱动上（包括 `codex` 与 `dsh`），`readonly` 运行都不加载 MCP 服务器；`write` 运行只加载 `inherit_mcp` / `mcp_allowlist` 配置允许的服务器（单次运行参数只能收紧；选择性 allowlist 支持 `codex`、`claude`、`opencode`、`dsh`、`gemini`，其他驱动以及 `allow_unsandboxed_write = false` 时一律拒绝）；执行者无论按名称还是别名都不会加载 agent-router 服务器。没有 CLI 级强制隔离的驱动与包装程序则在 `ecosystem_envelopes` 中报告 `mcp_isolation: "unverified"`。
+- 🧷 **执行者 MCP 隔离：** 在强制 MCP 隔离的驱动上（包括 `codex` 与 `dsh`），`readonly` 运行都不加载 MCP 服务器；`write` 运行只加载 `inherit_mcp` / `mcp_allowlist` 配置允许的服务器（单次运行参数只能收紧；选择性 allowlist 支持 `codex`、`claude`、`opencode`、`dsh`、`gemini`、`freehand`（每个服务器在每个任务中被强制设为 `persistent: false`；对无沙箱的 `freehand` `write` 而言，这只是配置层面的纵深防御，并非内核强制，请使用 `isolation: "worktree"`），其他驱动以及 `allow_unsandboxed_write = false` 时一律拒绝）；执行者无论按名称还是别名都不会加载 agent-router 服务器。没有 CLI 级强制隔离的驱动与包装程序则在 `ecosystem_envelopes` 中报告 `mcp_isolation: "unverified"`。
 - 🪪 **二进制身份与参数校验：** 探测时区分 Vercel `fx` 与 `antonmedv/fx` JSON 查看器，并对 Cursor 的 `agent` 校验版本格式；基于 argv 的驱动强制执行 100 KiB 提示上限（`PROMPT_TOO_LARGE`）并拒绝会削弱 `readonly` 的 `extra_args`（`SANDBOX_POLICY_VIOLATION`）。
 - ⚙️ **进程树清理：** 所有 CLI 均通过 argv 直接启动（不经由 shell）并置于独立进程组。在 POSIX 上，取消、超时或正常退出时向整组发送 `SIGTERM` → `SIGKILL`；Linux 还会通过 `/proc` 按 `ORCH_JOB_ID` / `ORCH_JOB_CHAIN` 回收脱离的孙进程，macOS 依赖 POSIX 进程组。在 Windows 上，CLI 以隐藏的无头方式启动（`windowsHide: true`，不再闪现 `detached` 控制台），终止使用 `taskkill /T`（随后 `/T /F`，`taskkill` 不可用时回退到 `process.kill(pid)`），并通过 Windows 进程表校验后代进程已退出，而不是进程组。Windows 上的 Codex 若无法启动其操作系统沙箱，则返回 `SANDBOX_UNAVAILABLE`；沙箱参数绝不会被放宽。
 - 🌿 **路径与计划约束：** worktree 全部位于 `ORCH_STATE_DIR` 内；工作目录受 `ORCH_ALLOWED_ROOTS` 校验；启用 `require_plan_id`（默认 `false`）后会严格核对执行参数与配置版本是否匹配有效的 `orch_plan_preview` 行。
 - 🌐 **加固的本机 Web UI：** 仅绑定 `127.0.0.1` 随机端口并严格校验 `Host`（防 DNS rebinding）；一次性 URL 令牌（启动后 5 分钟内有效）换取 `HttpOnly; SameSite=Strict` cookie；仅通过一次性重定向 URL 片段（`/#t=<token>`，不会经 HTTP 发送，也绝不出现在返回的 HTML 中）把与源（origin）绑定的 `X-Orch-Token` 交给页面（页面将其存入按 origin 与端口隔离的 `sessionStorage`，并立即清除地址栏中的片段），并要求**每一次** `/api/*` 调用都同时携带它与 cookie，包括 `GET /api/state` 与 `/api/health` 等读取请求；拒绝 `Sec-Fetch-Site` 不是 `same-origin` 的任何浏览器请求；写操作还会校验精确 `Origin` + `Content-Type: application/json` + 256 KiB 请求体上限，并配合 nonce CSP 与无 CORS；空闲 15 分钟自动关闭（页面打开时每分钟心跳保活）。
 - 🕶️ **密钥脱敏：** 名称含 `KEY`、`TOKEN`、`SECRET`、`PASSWORD` 或 `CREDENTIAL` 的环境变量值，以及 `Bearer` 令牌和 `Authorization` 头，均会从日志、摘要、diff 与错误中清除；对环境变量值的字面脱敏只匹配长度至少为 8 个字符的密钥值。用户配置、临时提示文件与备份均以 `0600` 权限写入。
 - 🛰️ **代理与证书透传：** 子 CLI 自动继承 `HTTPS_PROXY`、`NO_PROXY`、`SSL_CERT_FILE` 与 `NODE_EXTRA_CA_CERTS`。
+- 🔑 **Freehand 凭据租约：** Freehand 执行者永远看不到你真实的 `FREEHAND_HOME`。使用 ChatGPT 登录时，由主机自行刷新访问令牌（按 Freehand 主目录串行执行，并受 Freehand 自身的 `auth.lock` 保护），再给每个任务一份私有 `auth.json`，其中只有该令牌和一个随机的哨兵刷新令牌，同时 `FREEHAND_AUTH_BASE` 被设为 `disabled://freehand-lease-refresh-disabled`（Python 会在任何 DNS 查询、套接字或代理之前拒绝该 URL 协议），因此执行者无法轮换或耗尽你的刷新令牌；租约过期会以可重试的 `AUTH_REQUIRED` 失败。使用 API 密钥的任务只会拿到 `api_key_env` 指定的那一个密钥。
 - 🔍 **只读模型发现：** 离线读取器只打开常规的、有大小上限的文件（符号链接仅在指向常规文件时才会被跟随，且链接名与目标的凭据文件名均被拒绝），且仅复制白名单中的模型字段；列表探测在不经过 shell 的情况下、于环境变量白名单下运行（丢弃 API 密钥、令牌、`NODE_OPTIONS`、`LD_*`/`DYLD_*` 以及代理变量），以进程树方式回收，并对其输出中的密钥和 URL 凭据进行脱敏。发现功能绝不会在 `agrmcp mcp`、`orch_plan_preview` 或 `orch_run` 内运行。
 - 🏭 **集成防护：** `orch_integrate` 运行 Git 时关闭 hooks、`fsmonitor`、外部 diff/merge 驱动与子模块递归，绝不执行项目代码；`apply` 只把未提交的改动落到干净的目标路径，且在 `defaults.allow_integrate_apply = false` 时以 `SANDBOX_POLICY_VIOLATION` 拒绝。执行者的契约会在服务器端脱敏并校验，`patch_report` 始终为 `self_reported`。
 
@@ -529,9 +545,9 @@ agrmcp models discover --apply --all-new --revision <rev>   # 所有新模型，
 
 ## ⚠️ 限制
 
-- 🧪 **实验性适配器（10 个驱动）：** `cursor`、`grok`、`kiro`、`fx`、`muse`、`copilot`、`droid`、`qwen`、`kimi` 与 `vibe` 依据文档契约和离线模拟夹具测试，尚未在本机实采真实 CLI 输出。`aider`、`amp` 与 `goose` 留待后续双向 ACP 驱动统一支持。
-- 🔒 **无沙箱写入与只读限制：** 仅 `codex` 与 `dsh` 提供 `os_sandbox` 写入；`claude` 使用 `tool_allowlist`；其余 CLI 写入为 `unsandboxed`（请配合 `isolation: "worktree"` 或 `allow_unsandboxed_write = false`）。`fx` 在获得经验证的只读配置前会拒绝 `readonly`。
-- 📏 **argv 提示词长度限制：** 仅支持通过 argv 传入提示词的 CLI（`antigravity`、`cursor`、`grok`、`kiro`、`fx`、`copilot`、`kimi`、`vibe`）强制执行 100 KiB 上限（`PROMPT_TOO_LARGE`），以避免触发 Linux `MAX_ARG_STRLEN`；超长提示词请选用 stdin/文件驱动（`claude`、`codex`、`dsh`、`pi`、`opencode`、`gemini`、`qwen`、`muse`、`droid`）。
+- 🧪 **实验性适配器（10 个驱动）：** `cursor`、`grok`、`kiro`、`fx`、`muse`、`copilot`、`droid`、`qwen`、`kimi` 与 `vibe` 依据文档契约和离线模拟夹具测试，尚未在本机实采真实 CLI 输出；其余 8 个驱动均为 `verified`。`aider`、`amp` 与 `goose` 留待后续双向 ACP 驱动统一支持。
+- 🔒 **无沙箱写入与只读限制：** 仅 `codex` 与 `dsh` 提供 `os_sandbox` 写入；`claude` 使用 `tool_allowlist`；其余 CLI 写入为 `unsandboxed`（请配合 `isolation: "worktree"` 或 `allow_unsandboxed_write = false`）。`fx` 在获得经验证的只读配置前会拒绝 `readonly`。`freehand` 仅在 `readonly` 且原生自检通过后获得操作系统沙箱：Linux 的 `bwrap`（`bwrap` 不可用时为 Landlock + `seccomp-bpf`）或 macOS 的 Seatbelt（否则返回 `SANDBOX_UNAVAILABLE`）；其 `write` 为 `unsandboxed`，且无法在 Windows 上原生运行（Freehand 0.1.3 需要 POSIX bash，因此在已安装 WSL2、Freehand 与 Linux 沙箱时通过 WSL2 桥接）。
+- 📏 **argv 提示词长度限制：** 仅支持通过 argv 传入提示词的 CLI（`antigravity`、`cursor`、`grok`、`kiro`、`fx`、`copilot`、`kimi`、`vibe`）强制执行 100 KiB 上限（`PROMPT_TOO_LARGE`），以避免触发 Linux `MAX_ARG_STRLEN`；超长提示词请选用 stdin/文件驱动（`claude`、`codex`、`dsh`、`pi`、`opencode`、`gemini`、`freehand`、`qwen`、`muse`、`droid`）。
 - 🔁 **故障转移的边界：** 冷却只在当前 MCP 服务器会话内有效；无法分类的失败以 `NON_ZERO_EXIT` / `PARSE_ERROR` 返回并附原样 `raw_error`，由智能体判断。若所有 harness 都失败，则适用 HARD STOP 规则：停止全部主要工作，保留未提交的改动与 worktree，并向用户通报每个被阻塞的 harness、原样错误与恢复选项。
 - <img src="assets/c-git.svg" height="20" align="absmiddle" alt="Git"> 隔离 worktree 默认从 `HEAD` 检出 —— 除非启用 `defaults.dirty_worktree_snapshot = true`，父工作区中尚未提交的改动不会复制到子 worktree。
 - <img src="assets/c-macos.svg" height="20" align="absmiddle" alt="macOS"> <img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"> 基于 `/proc` + `ORCH_JOB_CHAIN` 的脱离孙进程回收仅支持 Linux；macOS 依赖 POSIX 进程组，Windows 使用 `taskkill /T`（随后 `/T /F`，并回退到 `process.kill(pid)`）加退出后后代进程校验，而不是进程组。Claude `readonly`（`--restricted`）仅从用户级 `settings.json` 转发严格白名单内的认证/端点变量（绝不读取项目文件，也不转发代理/CA/自定义请求头变量），且 `--restricted` 绝不被放宽。
@@ -547,20 +563,20 @@ npm run build && npm run typecheck && npm test
 | 测试集 | 覆盖范围 |
 |---|---|
 | 🧪 **单元测试** | 双层 TOML 解析（按对象隔离）、Schema 与原子写入、对象 ID 策略、25 角色注册表、厂商推断、规划器自动回退与只读拦截、运行器策略校验、CLI 限制发现、模型发现（读取器、探测、富化）与 `agrmcp models`、检查点、宽松的 MCP 入参校验、MCP 与技能配置编辑器、并发作用域、截止时间计时器 |
-| 🔌 **17 驱动适配器套件** | 全部 17 个内置驱动：启动参数、`readonlyForbiddenArgs`、`PROMPT_TOO_LARGE`、`fx`/`agent` 身份探测、JSON/NDJSON 解析 |
+| 🔌 **18 驱动适配器套件** | 全部 18 个内置驱动：启动参数、`readonlyForbiddenArgs`、`PROMPT_TOO_LARGE`、`fx`/`agent` 身份探测、JSON/NDJSON 解析 |
 | 🔒 **设置界面安全** | `Host` 防重绑定、一次性令牌换 cookie、`Origin`/CSRF/`Content-Type`/体积限制、409 冲突、动态 `supported_drivers`、重置备份、模型发现预览与导入（含 409 冲突和 410 过期的恢复） |
-| 📡 **MCP stdio 冒烟** | 真实启动 JSON-RPC `stdio` 服务器、`tools/list`、17 harness 目录在 24 KB 预算内完整分页、`orch_plan_preview`、`orch_run` → `orch_status` |
+| 📡 **MCP stdio 冒烟** | 真实启动 JSON-RPC `stdio` 服务器、`tools/list`、18 harness 目录在 24 KB 预算内完整分页、`orch_plan_preview`、`orch_run` → `orch_status` |
 
-离线套件包含 **91 个文件中的 5,758 项测试**，涵盖 Windows 进程树、沙箱、环境变量大小写与 T3 Code 配置档案。
+离线套件包含 **93 个文件中的 6,111 项测试**，涵盖 Windows 进程树、沙箱、环境变量大小写与 T3 Code 配置档案。
 
 ## 🗂️ 目录结构
 
 | | 路径 | 内容 |
 |:---:|---|---|
-| 🔌 | `src/drivers.ts` | 全部 17 个 `DRIVER_KINDS` 与元数据的唯一权威来源 |
-| 📚 | `defaults/catalog.toml` | 内置目录：17 个 harness、43 款模型、24 个别名、8 套预设 |
+| 🔌 | `src/drivers.ts` | 全部 18 个 `DRIVER_KINDS` 与元数据的唯一权威来源 |
+| 📚 | `defaults/catalog.toml` | 内置目录：18 个 harness、45 款模型、24 个别名、8 套预设 |
 | 🧭 | `skills/orchestrate/SKILL.md` | 跨 CLI 快速自主编排协议 |
-| 🧩 | `src/adapters/` | 17 个 CLI 适配器（`claude`、`codex`、`dsh`、`pi`、`antigravity`、`opencode`、`gemini`/`qwen`、`vendor-clis`、`ecosystem`）、公共解析器与有界探测池 |
+| 🧩 | `src/adapters/` | 18 个 CLI 适配器（`claude`、`codex`、`dsh`、`pi`、`antigravity`、`opencode`、`gemini`/`qwen`、带 `bwrap`/Landlock/Seatbelt/WSL2 沙箱与凭据租约的 `freehand`、`vendor-clis`、`ecosystem`）、公共解析器与有界探测池 |
 | ⚙️ | `src/config/` | 稀疏 TOML 解析器（按对象隔离）、Zod 校验、共享的对象 ID 策略（`ids.ts`）、带锁原子写入、跨平台 CLI 限制发现 |
 | 🔍 | `src/discovery/` | 模型发现：离线本地读取器、零 token 的 CLI 列表探测、净化器、富化为可审查候选项、预览/应用服务 |
 | 🗺️ | `src/planner/` 与 `src/roles/` | 25 角色注册表、5 个声明式工作流模板、跨厂商评审保护与计划 DAG 预览生成器 |
@@ -568,11 +584,11 @@ npm run build && npm run typecheck && npm test
 | <img src="assets/c-mcp.svg" height="20" align="absmiddle" alt="MCP"> | `src/mcp/` 与 `src/cli/` | `stdio` MCP 服务器、7 个工具处理器与 统一的 `agrmcp` CLI、`agrmcp setup` / `agrmcp mcp` 安装器、`agrmcp models discover`、`agrmcp runs` / `stats` / `worktrees`、宽松入参校验 |
 | 🎛️ | `src/settings-ui/` | 加固本地 HTTP 服务器与零依赖 HTML/JS 可视化编辑器，含只读的 Runs & Plans 标签页 |
 | 🎨 | [`DESIGN.md`](DESIGN.md) | 设置界面的视觉设计规范、布局与交互约定 |
-| 🧪 | `tests/` | 91 个文件 5,758 项离线测试（单元测试、DAG/模板/契约/谱系收敛/增量数据包/Refinery/死循环检测、`agrmcp wait`/`runs`/`stats`/`worktrees`、TOML 示例、多驱动适配、模型发现、UI 安全与运行面板、MCP 冒烟） |
+| 🧪 | `tests/` | 93 个文件 6,111 项离线测试（单元测试、DAG/模板/契约/谱系收敛/增量数据包/Refinery/死循环检测、`agrmcp wait`/`runs`/`stats`/`worktrees`、TOML 示例、多驱动适配、模型发现、UI 安全与运行面板、MCP 冒烟） |
 | 🎨 | `assets/` | README 用的 SVG |
 | 🤖 | `AGENTS.md` | 面向 AI 编程智能体的简明说明：任务分支、硬性约束与快速操作手册 |
 | 🤖 | `CLAUDE.md` | 引导 Claude Code 读取 `AGENTS.md` |
-| 📖 | `docs/` | `AI_AGENT_GUIDE.md`（P1–P10 分步手册、故障排查、配置结构速查）以及经过测试的 `examples/*.toml` 配置 |
+| 📖 | `docs/` | `AI_AGENT_GUIDE.md`（P1–P10 分步手册、故障排查、配置结构速查）以及经过测试的 `examples/*.toml` 配置（包括基于原生二进制的 `freehand-multi-provider.toml`） |
 
 ## 🤝 致谢
 

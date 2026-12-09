@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { getStateDir } from "../config/paths.js";
+import { isDriverKind, isStockBinary } from "../drivers.js";
 import { ConfigManager, parseUserOverrides, readOptionalConfig, type ConfigSnapshot } from "../config/resolver.js";
 import type { DefaultsPatch, HarnessPatch, ModelPatch, PresetPatch } from "../config/schema.js";
 import { ConfigWriter } from "../config/writer.js";
@@ -17,7 +18,8 @@ const USAGE = `Usage:
 
 Dotted paths may quote an ID that contains dots: models."acme-1.5".tier
 Use --section/--id for IDs with dots, slashes, or colons (acme-1.5, openai/gpt-5, qwen3:32b).
-Setting an unknown ID to a JSON object creates a new custom entity.
+Setting an unknown ID to a JSON object creates a new custom entity. A new harness that uses its driver's stock binary
+is left unstamped (verified); a non-stock binary is stamped custom = true.
 Aliases: config set aliases.<alias> <model-id>; config reset aliases.<alias> removes your override.
 To clear an inherited optional field: config set models.<id>._unset '["cli_provider"]'.`;
 
@@ -172,7 +174,13 @@ async function setField(writer: ConfigWriter, config: ConfigSnapshot, target: Co
   /** A whole object under an unknown ID creates a new custom entity. */
   const wholeEntity = (): Record<string, unknown> => {
     const patch = entityPatch(fields, value);
-    return fields.length === 0 && !Object.hasOwn(config[section], id) && patch.custom === undefined ? { ...patch, custom: true } : patch;
+    const isNewEntity = fields.length === 0 && !Object.hasOwn(config[section], id) && patch.custom === undefined;
+    if (!isNewEntity) return patch;
+    // A new harness on its driver's own bare-name binary (a multi-provider alias such as freehand-openai) stays unstamped so
+    // its verified envelopes survive; the resolver still records its provenance as custom.
+    const usesStockBinary = section === "harnesses" && typeof patch.driver === "string" && isDriverKind(patch.driver)
+      && typeof patch.binary === "string" && isStockBinary(patch.driver, patch.binary);
+    return usesStockBinary ? patch : { ...patch, custom: true };
   };
   switch (section) {
     case "harnesses":

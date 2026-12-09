@@ -308,7 +308,9 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     const mcpLines = (instructions ?? "").split("\n").filter((line) => /^MCP:/.test(line));
     expect(mcpLines).toHaveLength(1);
     expect(mcpLines[0]).not.toMatch(/unconditionally/);
-    expect(mcpLines[0]).toMatch(/inherit_mcp and mcp_allowlist are tighten-only[^\n]*on drivers with enforced MCP isolation, readonly loads no MCP and the agent-router server is always excluded \(drivers and wrapper binaries without CLI-level enforcement report mcp_isolation:"unverified" in ecosystem_envelopes\)[^\n]*codex, claude, opencode, dsh and gemini[^\n]*RECURSION_BLOCKED/);
+    expect(mcpLines[0]).toMatch(/inherit_mcp and mcp_allowlist are tighten-only[^\n]*on drivers with enforced MCP isolation, readonly loads no MCP and the agent-router server is always excluded \(drivers and wrapper binaries without CLI-level enforcement report mcp_isolation:"unverified" in ecosystem_envelopes\)[^\n]*codex, claude, opencode, dsh, gemini and freehand[^\n]*RECURSION_BLOCKED/);
+    expect(instructions).toContain("A Freehand host runs this server behind a persistent daemon with a 300 s idle timeout and a 120 s per-call timeout: wait with wait_ms:90000");
+    expect(instructions).toContain("freehand on Linux once its bwrap is verified (it fails closed otherwise)");
     const progressLines = (instructions ?? "").split("\n").filter((line) => /^Progress:/.test(line));
     expect(progressLines).toHaveLength(1);
     const [progressLine] = progressLines;
@@ -1014,8 +1016,9 @@ else {
   it("pages every catalog model within the byte limit and keeps unavailable harnesses compact", async () => {
     await connect();
     const modelIds = Object.keys(DEFAULT_CATALOG.models);
-    expect(Object.keys(DEFAULT_CATALOG.harnesses)).toHaveLength(17);
-    expect(modelIds.length).toBeGreaterThanOrEqual(43);
+    expect(Object.keys(DEFAULT_CATALOG.harnesses)).toHaveLength(18);
+    expect(modelIds).toHaveLength(45);
+    expect(modelIds).toEqual(expect.arrayContaining(["freehand-gpt-6.2-sol", "freehand-gpt-6.1-terra"]));
 
     const seen: string[] = [];
     let offset = 0;
@@ -1024,7 +1027,7 @@ else {
       expect(reply.isError).toBe(false);
       expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(24_000);
       expect(reply.data.models.length).toBeGreaterThan(0);
-      expect(reply.data.harnesses).toHaveLength(17);
+      expect(reply.data.harnesses).toHaveLength(18);
       seen.push(...reply.data.models.map((model) => model.id));
       expect(reply.data.omitted_models).toBe(modelIds.length - seen.length);
       if (reply.data.next_offset === undefined) break;
@@ -1047,10 +1050,10 @@ else {
       readonly: expect.objectContaining({ read_scope: "host_readable", shell: "readonly_sandboxed", verified: "flags" }),
       write: expect.objectContaining({ shell: "workspace_sandboxed" }),
     });
-    // All 17 harnesses in the brief view, with their readonly envelope, still fit the brief byte budget.
+    // All 18 harnesses in the brief view, with their readonly envelope, still fit the brief byte budget.
     const everyBrief = await call<CatalogResponse>("orch_catalog", { include_unavailable: true });
     expect(everyBrief.isError).toBe(false);
-    expect(everyBrief.data.harnesses).toHaveLength(17);
+    expect(everyBrief.data.harnesses).toHaveLength(18);
     expect(Buffer.byteLength(everyBrief.text)).toBeLessThanOrEqual(8000);
     expect(everyBrief.data.harnesses.find((entry) => entry.harness === "codex")).toHaveProperty("readonly_envelope");
     expect(first.data.harnesses.find((entry) => entry.harness === "codex")?.concurrency)

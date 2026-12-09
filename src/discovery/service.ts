@@ -38,6 +38,8 @@ import {
 export const OFFLINE_HINT_DEADLINE_MS = 45;
 /** Drivers whose only model source is a CLI listing: offline discovery has nothing to read for them. */
 const PROBE_ONLY_DRIVERS: ReadonlySet<DriverKind> = new Set<DriverKind>(["cursor", "kiro", "muse"]);
+/** Drivers whose models come from local files only: the binary is never run to list models, whatever `model_discovery` says. */
+const OFFLINE_ONLY_DRIVERS: ReadonlySet<DriverKind> = new Set<DriverKind>(["freehand"]);
 const FAILURE_CODES: ReadonlySet<DiscoveryDiagnostic["code"]> = new Set([
   "timeout", "cancelled", "busy", "output_limit", "invalid_output", "source_unreadable", "binary_missing", "unsupported_version",
 ]);
@@ -201,7 +203,7 @@ async function observeHarness(ctx: RunContext, id: string, harness: HarnessConfi
   let truncated = false;
   const layers: DiscoveryObservation[] = [await readLayerOne(ctx, id, harness, discovery)];
 
-  if (ctx.options.mode === "on_demand") {
+  if (ctx.options.mode === "on_demand" && !OFFLINE_ONLY_DRIVERS.has(harness.driver)) {
     if (discovery === "wrapper" || (discovery === "native" && !custom)) {
       layers.push(await runLayerTwo(ctx, id, harness, discovery));
     } else if (discovery === "native") {

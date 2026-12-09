@@ -865,3 +865,31 @@ describe("Session token hand-off", () => {
     expect(html).not.toMatch(/orch-csrf|__ORCH_CSRF__/);
   });
 });
+
+describe("saving a new Freehand harness", () => {
+  it.each([["freehand", false], ["freehand-wrapper", true], ["/usr/local/bin/freehand", true]])(
+    "sets custom based on the executable %s",
+    async (binary, wrapper) => {
+      const draft = {
+        binary, driver: "freehand", display_name: "Freehand local", default_upstream_provider: "openai-chat",
+        api_base: "http://localhost:1234/v1", api_key_env: "", auth_mode: "none",
+      };
+      const state = { drawer: { draft, isNew: true }, driverMeta: { freehand: { defaultBinary: "freehand" } } };
+      const payloads: unknown[] = [];
+      const { saveHarness } = load<{ saveHarness: () => Promise<void> }>(
+        ["dropBlankOptionals", "cleanHarnessDraft", "harnessDraftProblem", "driverMetaOf", "saveHarness"],
+        {
+          state, t, validateNewId: () => "freehand-local",
+          mutate: async (method: string, url: string, body: unknown) => {
+            expect([method, url]).toEqual(["PUT", "/api/harnesses/freehand-local"]);
+            payloads.push(body);
+            return false;
+          },
+        },
+      );
+      await saveHarness();
+      const { api_key_env: _blank, ...clean } = draft;
+      expect(payloads).toEqual([{ patch: wrapper ? { ...clean, custom: true } : clean }]);
+    },
+  );
+});

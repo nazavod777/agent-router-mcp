@@ -101,6 +101,15 @@ export interface ClientSpec {
   jsonEntry?(argv: readonly string[], existingPath: readonly string[]): JsonValue;
   /** JSON clients: entry keys the user may have tailored; a repair keeps their existing value instead of the default. */
   preserveOnMerge?: readonly string[];
+  /** JSON clients: entry keys that MUST match these exact values for an owned entry to count as `current` (e.g. `{ persistent: true }` for Freehand). Never overridden by `preserveOnMerge`. */
+  requiredEntryKeys?: Readonly<Record<string, JsonValue>>;
+  /** JSON clients: the config file is read by a strict JSON parser, so inspection and the post-write check use `JSON.parse` (no comments, no trailing commas). */
+  strictJson?: boolean;
+  /**
+   * JSON clients: any truthy `url` selects the HTTP transport and wins over `command`, so such an entry is a conflict, and a stdio
+   * entry must carry a string `command` and an array of string `args` (Freehand 0.1.3 `mcp.py`).
+   */
+  urlOverridesCommand?: boolean;
   /** The binary name is shared with an unrelated tool, so PATH alone does not prove the client; the config directory must also exist. */
   binaryNeedsConfigDir?: boolean;
 }
@@ -481,6 +490,16 @@ const CLIENT_SPECS: Record<ClientId, Omit<ClientSpec, "id" | "label" | "binary" 
     },
     jsonEntryPath: () => ["mcpServers", SERVER_NAME], jsonEntry: mcpServersEntry,
   },
+  freehand: {
+    format: "json",
+    layout: (ctx) => simpleLayout(rooted("FREEHAND_HOME", ".freehand")(ctx), "config.json"),
+    jsonEntryPath: () => ["mcp_servers", SERVER_NAME],
+    jsonEntry: (argv) => ({ ...command(argv), persistent: true }),
+    requiredEntryKeys: { persistent: true },
+    // Freehand 0.1.3 parses config.json with Python json.loads and picks HTTP transport for any truthy `url`.
+    strictJson: true,
+    urlOverridesCommand: true,
+  },
   cursor: {
     format: "json", layout: (ctx) => simpleLayout(join(ctx.homeDir, ".cursor"), "mcp.json"),
     jsonEntryPath: () => ["mcpServers", SERVER_NAME], jsonEntry: mcpServersEntry,
@@ -596,6 +615,8 @@ export interface EntryView {
   disabled: boolean;
   /** Set when the entry cannot be ours for a reason other than its command (for example a foreign plugin). */
   conflict?: string;
+  /** Set when an owned entry lacks or differs on one or more `requiredEntryKeys` (classified as `stale` so install/setup repairs it). */
+  missingRequiredKeys?: string[];
 }
 
 function realOrResolved(path: string): string {
@@ -745,7 +766,8 @@ export function classifyEntry(view: EntryView | undefined, ctx: InstallContext, 
   if (!view) return "missing";
   if (view.conflict || !looksOwned(view.argv, ctx)) return "conflict";
   if (view.disabled) return "disabled";
-  return isCurrent(view.argv, ctx, options) ? "current" : "stale";
+  if (!isCurrent(view.argv, ctx, options) || (view.missingRequiredKeys !== undefined && view.missingRequiredKeys.length > 0)) return "stale";
+  return "current";
 }
 
 export { DSH_ENTRY_ID, DSH_MCP_PLUGIN };

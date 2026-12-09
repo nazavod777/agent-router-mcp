@@ -65,7 +65,8 @@ function clean(value: string | undefined): string | undefined {
 /**
  * Normalizes `(harness, cli_model, cli_provider)` the way each driver builds its invocation: `pi` and `opencode` fold
  * `provider/model` and split at the first slash, `dsh` fills the default provider, drivers without provider support
- * route by model alone.
+ * route by model alone. `freehand` keeps `cli_model` opaque: a slash belongs to the model slug (an OpenRouter-style
+ * `anthropic/claude-opus-5.5`), so it is never split into a provider.
  */
 export function normalizeRoute(
   driver: DriverKind, harness: Pick<ConfigHarness, "default_upstream_provider">, model: { cli_model: string; cli_provider?: string },
@@ -73,6 +74,7 @@ export function normalizeRoute(
   const cliModel = model.cli_model.trim();
   const cliProvider = clean(model.cli_provider);
   const capabilities = DRIVER_METADATA[driver];
+  if (driver === "freehand") return { model: cliModel };
   if (driver === "pi" || driver === "opencode") {
     const joined = cliProvider === undefined ? cliModel : `${cliProvider}/${cliModel}`;
     const slash = joined.indexOf("/");
@@ -267,7 +269,9 @@ function proposeCard(
   const stored = storedRoute(driver, route);
   const baselineVendor = inferredVendor(harnessId, driver, route);
   const efforts = effortsFor(driver, discovered, match?.template.model.efforts);
-  const defaultEffort = match !== undefined && efforts.includes(match.template.model.default_effort) ? match.template.model.default_effort : efforts[0];
+  // Without a template the default is the first level that actually reasons: an off level ("none", "off") is never a sensible default.
+  const defaultEffort = match !== undefined && efforts.includes(match.template.model.default_effort) ? match.template.model.default_effort
+    : efforts.find((effort) => effort !== "none" && effort !== "off") ?? efforts[0];
   const vendor = match?.template.model.vendor_family ?? baselineVendor;
   const quality = match === undefined ? "baseline" : "template";
   const model: ModelPatch = {

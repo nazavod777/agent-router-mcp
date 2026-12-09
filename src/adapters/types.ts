@@ -62,6 +62,11 @@ export interface BuildInvocationInput {
   env?: NodeJS.ProcessEnv;
   /** Draft-07 JSON Schema of the job's structured output contract; adapters with a native schema flag pass it to the CLI. */
   outputSchema?: Record<string, unknown>;
+  /**
+   * The job's expected runtime budget in seconds still ahead of it (the soft limit when the job cannot be extended, the hard
+   * limit otherwise). Adapters that lease short-lived credentials use it to cover the whole run; absent means unknown.
+   */
+  expectedRunSec?: number;
 }
 
 /** One finished assistant message: how much text it carried and whether it called a tool. */
@@ -108,12 +113,26 @@ export interface BuiltInvocation {
   args: string[];
   stdin: string;
   envOverrides?: Record<string, string>;
+  /** When set, only these environment variable names (plus `envOverrides` and reserved `ORCH_*` variables) reach the spawned CLI. */
+  envAllowlist?: readonly string[];
   /** Secret values the adapter loaded from user config files; the runner redacts them from every log, result and error. */
   secrets?: string[];
   /** Optional path where the CLI writes its final message (e.g. codex -o). */
   outputFile?: string;
   /** Per-job temp files created with 0600 permissions; runner removes them after process exit. */
   tempFiles: string[];
+  /**
+   * Per-job temp directories (for example a scoped CLI home) that the runner removes recursively after process exit,
+   * cancellation or a rebuild. Only a directory strictly inside the job directory is ever removed.
+   */
+  tempDirs?: string[];
+  /**
+   * True when `command` is a sandbox launcher (such as `bwrap`) wrapping the CLI: a spawn failure then means the sandbox
+   * cannot start (SANDBOX_UNAVAILABLE), not that the CLI is missing.
+   */
+  sandboxLauncher?: boolean;
+  /** True when the run uses a per-job ChatGPT credential lease that the worker cannot refresh itself. */
+  usesChatGptLease?: boolean;
   warnings: string[];
   nativeEffort: string;
   /**
@@ -194,11 +213,18 @@ export interface StreamParserOptions {
   env?: NodeJS.ProcessEnv;
   /** The CLI's effective config file, when the caller already resolved it; takes precedence over `env`. */
   configPath?: string;
+  /** The invocation's `usesChatGptLease`: a failed token refresh then means the job's lease expired (job-scoped, retryable). */
+  usesChatGptLease?: boolean;
 }
 
 export interface CliAdapter {
   readonly driver: DriverKind;
   readonly securityGuarantees: Record<RunMode, SecurityGuarantee>;
+  /**
+   * True only for drivers whose readonly OS sandbox is verified dynamically at probe time (such as Linux bubblewrap for Freehand):
+   * their static `readonly` guarantee may be `unsandboxed` and is then resolved from the probed health at admission.
+   */
+  readonly dynamicReadonlySandbox?: boolean;
   /** What a run of this driver can read and execute, per mode; declared next to `securityGuarantees`. */
   readonly executionEnvelopes: Record<RunMode, ExecutionEnvelope>;
   /** Which parts of the CLI's own ecosystem a run keeps, per mode; declare only what the built argv enforces. */

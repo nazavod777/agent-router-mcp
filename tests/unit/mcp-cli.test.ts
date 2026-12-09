@@ -276,6 +276,7 @@ describe("orch doctor MCP client diagnostics", () => {
     const empty = join(fx.root, "empty-path");
     mkdirSync(empty, { recursive: true });
     vi.stubEnv("HOME", fx.home);
+    vi.stubEnv("FREEHAND_HOME", join(fx.home, ".freehand"));
     vi.stubEnv("PATH", empty);
     vi.stubEnv("XDG_CONFIG_HOME", join(fx.root, "xdg"));
     vi.stubEnv("XDG_STATE_HOME", join(fx.root, "state"));
@@ -297,7 +298,8 @@ describe("orch doctor MCP client diagnostics", () => {
     await runMcpCommand(["install", "--target", "codex"], captureIo().io, fx.ctx);
     const report = JSON.parse(await runDoctor(["--json"], fx)) as Record<string, any>;
     expect(Array.isArray(report.harnesses)).toBe(true);
-    expect(report.harnesses.length).toBeGreaterThanOrEqual(17);
+    expect(report.harnesses.length).toBeGreaterThanOrEqual(18);
+    expect(report.harnesses).toContainEqual(expect.objectContaining({ harness: "freehand", driver: "freehand" }));
     expect(report.harnesses[0]).toHaveProperty("auth_status");
     expect(report.config_warnings).toEqual([]);
     const byClient = Object.fromEntries(report.mcp_clients.map((client: { client: string }) => [client.client, client]));

@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -35,7 +35,8 @@ afterEach(() => {
 });
 
 /** Stands in for a CLI: answers `--help` the way Vercel fx does (its identity is checked before it is run), else prints nothing. */
-const STUB_BODY = 'const args = process.argv.slice(2); if (args.length === 1 && args[0] === "--help") console.log("Usage: fx ask | fx acp");';
+const FX_HELP = 'require("node:fs").writeSync(1, "Usage: fx ask | fx acp\\n");';
+const STUB_BODY = `const args = process.argv.slice(2); if (args.length === 1 && args[0] === "--help") { ${FX_HELP} }`;
 
 function input(driver: DriverKind): BuildInvocationInput {
   // An adapter refuses a binary it cannot resolve, so the harness always points at an existing executable.
@@ -56,7 +57,7 @@ function input(driver: DriverKind): BuildInvocationInput {
   };
 }
 
-type NewDriver = Exclude<DriverKind, "claude" | "codex" | "pi" | "dsh">;
+type NewDriver = Exclude<DriverKind, "claude" | "codex" | "pi" | "dsh" | "freehand">;
 const flags = {
   antigravity: { read: ["--mode", "plan", "--settings", '{"allowNonWorkspaceAccess":false}'], write: ["--mode", "accept-edits"], deny: ["--dangerously-skip-permissions", "--mode=auto", "--disable-slash-commands", "--settings"] },
   opencode: { read: ["--agent", "orch-readonly"], write: ["--agent", "orch-write", "--auto"], deny: ["--agent", "--auto"] },
@@ -86,7 +87,7 @@ function containsSequence(args: string[], sequence: string[]): void {
 
 describe("built-in registry", () => {
   it("covers the entire driver contract once", () => {
-    expect(DRIVER_KINDS).toHaveLength(17);
+    expect(DRIVER_KINDS).toHaveLength(18);
     expect(createBuiltinAdapters().map((adapter) => adapter.driver).sort()).toEqual([...DRIVER_KINDS].sort());
     for (const driver of DRIVER_KINDS) expect(registry.get(driver).driver).toBe(driver);
   });
@@ -126,11 +127,11 @@ describe.each(drivers)("%s invocation", (driver) => {
     mock(request.harness.binary, `
       const fs = require("node:fs");
       const args = process.argv.slice(2);
-      if (args.length === 1 && args[0] === "--help") { console.log("Usage: fx ask | fx acp"); process.exit(0); }
+      if (args.length === 1 && args[0] === "--help") { ${FX_HELP} process.exit(0); }
       const stdin = fs.readFileSync(0, "utf8");
       const i = args.findIndex(arg => arg === "-f" || arg === "--prompt-file");
       const file = i >= 0 ? fs.readFileSync(args[i + 1], "utf8") : undefined;
-      console.log(JSON.stringify({ args, stdin, file }));
+      fs.writeSync(1, JSON.stringify({ args, stdin, file }));
     `);
     expect(adapter.securityGuarantees).toEqual({ readonly: driver === "fx" ? "unsandboxed" : "tool_allowlist", write: "unsandboxed" });
     for (const mode of ["readonly", "write"] as const) {
@@ -139,11 +140,14 @@ describe.each(drivers)("%s invocation", (driver) => {
         continue;
       }
       const invocation = await adapter.buildInvocation({ ...request, mode });
-      const child = spawnSync(invocation.command, invocation.args, {
-        input: invocation.stdin, encoding: "utf8", timeout: 3000, cwd: jobDir, env: { ...process.env, ...invocation.envOverrides },
+      const stdout = await new Promise<string>((resolve, reject) => {
+        const child = execFile(invocation.command, invocation.args, {
+          encoding: "utf8", timeout: 3000, cwd: jobDir, env: { ...process.env, ...invocation.envOverrides },
+        }, (error, output) => error ? reject(error) : resolve(output));
+        child.stdin?.on("error", reject);
+        child.stdin?.end(invocation.stdin);
       });
-      expect(child.status, child.stderr).toBe(0);
-      const { args, stdin, file } = JSON.parse(child.stdout);
+      const { args, stdin, file } = JSON.parse(stdout);
       containsSequence(args, flags[driver][mode === "readonly" ? "read" : "write"]);
       const delivery = DRIVER_METADATA[driver].promptDelivery;
       if (delivery === "stdin") {
@@ -295,7 +299,7 @@ async function probe(driver: DriverKind, responses: Record<string, Response>, na
     fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
     const response = ${JSON.stringify(responses)}[args.join(" ")];
     if (!response) process.exit(98);
-    console.log(response[0]);
+    fs.writeSync(1, response[0] + "\\n");
     process.exitCode = response[1] || 0;
   `);
   const health = await registry.get(driver).probe(driver, harness, { timeoutMs: 2000 });

@@ -30,13 +30,14 @@ const EXPECTED: Record<DriverKind, { readonly: Row; write: Row }> = {
   droid: { readonly: UNVERIFIED, write: UNVERIFIED },
   vibe: { readonly: UNVERIFIED, write: UNVERIFIED },
   cursor: { readonly: UNVERIFIED, write: UNVERIFIED },
+  freehand: { readonly: ["native", "native", "always_off", "enforced"], write: ["native", "native", "always_off", "selective_allowlist"] },
   fx: { readonly: UNVERIFIED, write: UNVERIFIED },
   grok: { readonly: UNVERIFIED, write: UNVERIFIED },
   kiro: { readonly: UNVERIFIED, write: UNVERIFIED },
   muse: { readonly: UNVERIFIED, write: UNVERIFIED },
 };
 
-const SELECTIVE_DRIVERS = ["claude", "codex", "dsh", "gemini", "opencode"];
+const SELECTIVE_DRIVERS = ["claude", "codex", "dsh", "freehand", "gemini", "opencode"];
 
 function envelope([instructions, skills, native_subagents, mcp_isolation]: Row): EcosystemEnvelope {
   return { instructions, skills, native_subagents, mcp_isolation } as EcosystemEnvelope;
@@ -45,8 +46,8 @@ function envelope([instructions, skills, native_subagents, mcp_isolation]: Row):
 const registry = new AdapterRegistry();
 
 describe("ecosystem envelopes of every built-in driver", () => {
-  it("covers all 17 drivers", () => {
-    expect(DRIVER_KINDS).toHaveLength(17);
+  it("covers all 18 drivers", () => {
+    expect(DRIVER_KINDS).toHaveLength(18);
     expect(Object.keys(EXPECTED).sort()).toEqual([...DRIVER_KINDS].sort());
   });
 
@@ -152,6 +153,7 @@ describe("doctor surfaces the ecosystem envelopes", () => {
     const modelsPath = join(fx.root, "models.toml");
     writeFileSync(modelsPath, userConfig);
     vi.stubEnv("HOME", fx.home);
+    vi.stubEnv("FREEHAND_HOME", join(fx.home, ".freehand"));
     vi.stubEnv("PATH", join(fx.root, "empty-path"));
     vi.stubEnv("XDG_CONFIG_HOME", join(fx.root, "xdg"));
     vi.stubEnv("XDG_STATE_HOME", join(fx.root, "state"));
@@ -169,13 +171,17 @@ describe("doctor surfaces the ecosystem envelopes", () => {
 
   it("publishes ecosystem_envelopes for every harness in --json, downgrading a wrapper and keeping stock ones", async () => {
     const fx = makeFixture();
-    stubEnvironment(fx, ['[harnesses.dsh]', 'binary = "/custom/bin/dsh"', ""].join("\n"));
+    stubEnvironment(fx, `
+[harnesses.dsh]
+binary = "/custom/bin/dsh"
+`);
     const report = JSON.parse(await doctorOutput(fx, ["--json"])) as {
       harnesses: Array<{ harness: string; ecosystem_envelopes?: Record<RunMode, EcosystemEnvelope> }>;
     };
     const byId = Object.fromEntries(report.harnesses.map((entry) => [entry.harness, entry]));
     for (const driver of DRIVER_KINDS) expect(byId[driver]?.ecosystem_envelopes, driver).toEqual(expect.objectContaining({ readonly: expect.anything(), write: expect.anything() }));
     expect(byId.codex.ecosystem_envelopes).toEqual({ readonly: envelope(EXPECTED.codex.readonly), write: envelope(EXPECTED.codex.write) });
+    expect(byId.freehand.ecosystem_envelopes).toEqual({ readonly: envelope(EXPECTED.freehand.readonly), write: envelope(EXPECTED.freehand.write) });
     expect(byId.dsh.ecosystem_envelopes).toEqual({ readonly: UNVERIFIED_ECOSYSTEM_ENVELOPE, write: UNVERIFIED_ECOSYSTEM_ENVELOPE });
   }, 30_000);
 

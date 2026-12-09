@@ -665,6 +665,10 @@ function notAdvertisedMessage(cli: string, advertises: HelpAdvertisement): strin
   return `The installed ${cli} CLI does not list a "${advertises.name}" ${advertises.kind} in its help, so the model listing was not run; declare models manually.`;
 }
 
+/**
+ * Verified listing commands per driver. `freehand` is deliberately absent: its `models` command can sync over the network
+ * and Freehand discovery stays strictly offline (config.json and models.json only, see `readFreehand`).
+ */
 const LISTING_SPECS: Partial<Record<DriverKind, ListingSpec>> = {
   pi: {
     args: [...PI_ISOLATION_ARGS, "--no-approve", "--offline", "--list-models"],

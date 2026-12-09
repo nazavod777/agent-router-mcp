@@ -6,6 +6,7 @@ export const DRIVER_KINDS = [
   "antigravity",
   "opencode",
   "gemini",
+  "freehand",
   "cursor",
   "grok",
   "kiro",
@@ -34,6 +35,8 @@ export interface DriverCapabilities {
   readonly usesCliProvider: boolean;
   /** The CLI needs `provider/model`, from `cli_provider` or a `/` inside `cli_model`. */
   readonly requiresProviderPrefix?: boolean;
+  /** The adapter reads `harness.api_base`, `harness.api_key_env` and `harness.auth_mode`. */
+  readonly usesApiEndpoint?: boolean;
   /** Effort levels suggested for a new model on this driver. */
   readonly defaultEfforts: readonly string[];
 }
@@ -155,6 +158,18 @@ const DRIVER_BASE_METADATA: Record<DriverKind, DriverBaseMetadata> = {
     supportsReadonly: true,
     writePermissionModes: ["auto_edit", "yolo"],
     skillDir: { homeSegments: [".gemini"], subDir: "skills" },
+  },
+  freehand: {
+    kind: "freehand",
+    label: "Microsoft Freehand",
+    defaultBinary: "freehand",
+    contract: "verified",
+    promptDelivery: "stdin",
+    effortSupport: "native",
+    mcpIsolation: "config",
+    probeTimeoutMs: 4000,
+    supportsReadonly: true,
+    skillDir: { envVar: "FREEHAND_HOME", homeSegments: [".freehand"], subDir: "skills" },
   },
   cursor: {
     kind: "cursor",
@@ -299,6 +314,13 @@ const DRIVER_CAPABILITIES: Record<DriverKind, DriverCapabilities> = {
   antigravity: { ...NO_CAPABILITIES, defaultEfforts: REASONING_EFFORTS },
   opencode: { ...NO_CAPABILITIES, usesCliProvider: true, requiresProviderPrefix: true, defaultEfforts: NO_EFFORTS },
   gemini: { ...NO_CAPABILITIES, defaultEfforts: NO_EFFORTS },
+  freehand: {
+    supportsProfile: false,
+    usesUpstreamProvider: true,
+    usesCliProvider: false,
+    usesApiEndpoint: true,
+    defaultEfforts: ["none", "low", "medium", "high", "xhigh", "max"],
+  },
   cursor: { ...NO_CAPABILITIES, defaultEfforts: NO_EFFORTS },
   grok: { ...NO_CAPABILITIES, defaultEfforts: NO_EFFORTS },
   kiro: { ...NO_CAPABILITIES, defaultEfforts: NO_EFFORTS },

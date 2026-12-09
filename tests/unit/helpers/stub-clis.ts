@@ -5,7 +5,7 @@ import { delimiter, join } from "node:path";
 /** Environment variables that move a CLI's own configuration; tests point them at an empty directory. */
 const CLI_HOME_VARIABLES = [
   "CODEX_HOME", "DSH_HOME", "COPILOT_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
-  "GEMINI_CLI_HOME", "GEMINI_HOME",
+  "GEMINI_CLI_HOME", "GEMINI_HOME", "FREEHAND_HOME",
 ] as const;
 
 const FX_STUB = `#!/bin/sh

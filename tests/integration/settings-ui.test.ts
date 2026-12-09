@@ -769,11 +769,12 @@ describe("settings UI server", () => {
     expect(state.supported_drivers).toEqual([...DRIVER_KINDS]);
     expect(state.supported_drivers).toEqual(expect.arrayContaining([
       "claude", "codex", "dsh", "pi", "antigravity", "opencode", "gemini", "cursor", "grok", "kiro", "fx", "muse",
-      "copilot", "droid", "qwen", "kimi", "vibe",
+      "copilot", "droid", "qwen", "kimi", "vibe", "freehand",
     ]));
-    expect(state.supported_drivers).toHaveLength(17);
+    expect(state.supported_drivers).toHaveLength(18);
     expect(state.driver_metadata.cursor).toMatchObject({ kind: "cursor", contract: "experimental" });
     expect(state.driver_metadata.antigravity).toMatchObject({ contract: "verified", writePermissionModes: ["accept-edits", "auto"] });
+    expect(state.driver_metadata.freehand).toMatchObject({ usesApiEndpoint: true, defaultBinary: "freehand" });
     expect(state.driver_metadata.fx.supportsReadonly).toBe(false);
     expect(Object.keys(state.snapshot.harnesses)).toEqual(expect.arrayContaining([...DRIVER_KINDS]));
   });
@@ -1953,7 +1954,8 @@ const parseInheritMcp = (value) => (value === "true" ? true : value === "false" 
         expect(editor).toMatch(/type: "number", min: 1, max: MAX_CONCURRENCY_LIMIT/);
         expect(editor).toContain("/reset-field");
         expect(editor).toContain("applyDriverChange(d, v)");
-        expect(editor).toContain("MODEL_DISCOVERY_MODES");
+        expect(editor).toContain("discoveryModesFor");
+        expect(functionSource("discoveryModesFor")).toContain("MODEL_DISCOVERY_MODES");
         expect(editor).not.toContain("toggle(Boolean(d.inherit_mcp)");
         expect(html).toMatch(/const MODEL_DISCOVERY_MODES = \["manual", "native", "wrapper"\]/);
       });

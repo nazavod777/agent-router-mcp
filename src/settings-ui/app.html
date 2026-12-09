@@ -1012,7 +1012,7 @@ dialog[open] { animation: rise var(--dur-mid) var(--ease); }
 const TIERS = ["deep", "standard", "light", "specialist"];
 const COST_TIERS = ["low", "medium", "high", "premium"];
 // Used only until /api/state reports supported_drivers.
-const FALLBACK_DRIVERS = ["claude", "codex", "dsh", "pi", "antigravity", "opencode", "gemini", "cursor", "grok", "kiro", "fx",
+const FALLBACK_DRIVERS = ["claude", "codex", "dsh", "pi", "antigravity", "opencode", "gemini", "freehand", "cursor", "grok", "kiro", "fx",
   "muse", "copilot", "droid", "qwen", "kimi", "vibe"];
 const EFFORT_SUGGESTIONS = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const META_KEYS = new Set(["provenance", "field_provenance", "default_changed", "is_stale", "_base_hash", "custom"]);
@@ -1024,7 +1024,10 @@ const MAX_CONCURRENCY_LIMIT = 64;
 const FALLBACK_EFFORTS = ["low", "medium", "high"];
 const MAX_LISTED_IDS = 8;
 /** Optional fields: an empty value means "not set", sent as `_unset` when the stored entity had one. */
-const HARNESS_OPTIONAL_KEYS = ["profile", "default_upstream_provider", "write_permission_mode", "inherit_mcp", "max_concurrency", "model_discovery"];
+const HARNESS_OPTIONAL_KEYS = ["profile", "default_upstream_provider", "write_permission_mode", "inherit_mcp", "max_concurrency", "model_discovery",
+  "api_base", "api_key_env", "auth_mode"];
+/** Mirrors FREEHAND_AUTH_MODES in src/adapters/freehand-credentials.ts; an empty value lets the driver decide. */
+const AUTH_MODE_OPTIONS = ["auto", "chatgpt", "api_key", "google", "none"];
 const MODEL_OPTIONAL_KEYS = ["cli_model", "cli_provider", "vendor_family", "context_window", "checked_at"];
 const ROLE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const HEARTBEAT_MS = 60_000;
@@ -1241,6 +1244,13 @@ const russian = {
   "claude or /abs/path": "claude или /abs/path",
   "Profile": "Профиль",
   "Default provider": "Провайдер по умолчанию",
+  "API base URL": "Базовый URL API",
+  "API key variable": "Переменная с ключом API",
+  "Auth mode": "Режим авторизации",
+  "Inherit / unset": "Наследовать / не задано",
+  "auto (explicit)": "авто (явно)",
+  "How this harness's model list is found: read from the CLI's local config files (the CLI is never run to list models).": "Как находится список моделей харнесса: читается из локальных файлов настройки CLI (сам CLI для этого не запускается).",
+  "How the CLI signs in: ChatGPT login, an API key, Google credentials, or none (local endpoints).": "Как CLI входит: через ChatGPT, по ключу API, через учётные данные Google или без входа (локальные эндпоинты).",
   "Inherit MCP": "Наследовать MCP",
   "Yes": "Да",
   "No": "Нет",
@@ -1334,6 +1344,7 @@ const russian = {
   "medium": "средний",
   "high": "высокий",
   "premium": "премиум",
+  "none": "нет",
   "minimal": "минимальный",
   "xhigh": "очень высокий",
   "max": "максимальный",
@@ -2179,7 +2190,7 @@ function capitalize(text) {
 }
 
 function effortLabel(effort) {
-  return EFFORT_SUGGESTIONS.includes(effort) ? t(effort) : effort;
+  return EFFORT_SUGGESTIONS.includes(effort) || effort === "none" ? t(effort) : effort;
 }
 
 function formatContext(tokens) {
@@ -3385,7 +3396,9 @@ function openDrawer(kind, id, { returnKey } = {}) {
     };
   }
   const original = entity ? strip(entity) : newEntity(kind);
-  state.drawer = { kind, id, isNew: !id, newId: "", original, draft: clone(original), conflicts: [], deletedElsewhere: false, pending: {} };
+  // `strip` drops the `custom` flag from the editable copy; it is remembered here so "Recreate" can restore an explicit `custom: true`.
+  state.drawer = { kind, id, isNew: !id, newId: "", original, draft: clone(original), conflicts: [], deletedElsewhere: false, pending: {},
+    wasCustom: Boolean(entity && entity.custom === true) };
   render();
   requestAnimationFrame(focusDrawerStart);
 }
@@ -3558,6 +3571,7 @@ function syncDraftsAfterConflict() {
       drawer.original = strip(entity);
       drawer.draft = rebased.merged;
       drawer.conflicts = rebased.conflicts;
+      drawer.wasCustom = entity.custom === true;
       conflicts.push(...rebased.conflicts);
     }
   }
@@ -4023,9 +4037,28 @@ function writePermissionModes(driver) {
 
 /** Switching the driver drops a write mode that the new driver does not know, instead of failing validation at save time. */
 function applyDriverChange(draft, driver) {
+  const previousDriver = draft.driver;
   draft.driver = driver;
   const modes = writePermissionModes(driver);
   if (draft.write_permission_mode && modes.length && !modes.includes(draft.write_permission_mode)) draft.write_permission_mode = undefined;
+  // Endpoint fields exist only for drivers with an API endpoint; the schema rejects them on any other driver, so they are dropped here.
+  if (!(Object.hasOwn(state.driverMeta, driver) && state.driverMeta[driver].usesApiEndpoint)) {
+    draft.api_base = undefined;
+    draft.api_key_env = undefined;
+    draft.auth_mode = undefined;
+  }
+  // The Freehand provider enum (openai-responses, anthropic, ...) means nothing to another driver, and another driver's
+  // upstream provider means nothing to Freehand, so it carries over in neither direction.
+  if ((previousDriver === "freehand") !== (driver === "freehand")) draft.default_upstream_provider = undefined;
+}
+
+/** Drivers whose models come only from local files; mirrors OFFLINE_ONLY_DRIVERS in src/discovery/service.ts (the CLI is never run to list them). */
+const OFFLINE_ONLY_DISCOVERY_DRIVERS = ["freehand"];
+const offlineOnlyDiscovery = (driver) => OFFLINE_ONLY_DISCOVERY_DRIVERS.includes(driver);
+
+/** The "wrapper" mode probes a wrapper binary, which an offline-only driver never does; a stored "wrapper" stays listed so the select shows it. */
+function discoveryModesFor(draft) {
+  return MODEL_DISCOVERY_MODES.filter((mode) => mode !== "wrapper" || !offlineOnlyDiscovery(draft.driver) || draft.model_discovery === "wrapper");
 }
 
 function inheritMcpOptions() {
@@ -4079,6 +4112,20 @@ function driverGatedField(props, d, { key, label, supported, fk, placeholder, ke
     h("div", { class: "field-hint warn", text: t("Ignored by this driver") })));
 }
 
+/** The Freehand auth mode select: shown for drivers with an API endpoint, and for any entity that already holds a value (as ignored, with Clear). */
+function authModeField(props, d, { supported, keep = false }) {
+  const set = typeof d.auth_mode === "string" && d.auth_mode !== "";
+  if (!supported && !set && !keep) return null;
+  // "Inherit / unset" and an explicit "auto" are both always selectable: they differ when the user's own Freehand config
+  // names an auth mode (unset inherits it, explicit "auto" overrides it).
+  const select = selectBox([["", t("Inherit / unset")], ...AUTH_MODE_OPTIONS.map((mode) => [mode, mode === "auto" ? t("auto (explicit)") : mode])], d.auth_mode || "",
+    (v) => setDraft("auth_mode", v || undefined), { fk: "h-auth_mode", label: t("Auth mode") });
+  if (supported) return props("auth_mode", t("Auth mode"), select, { hint: t("How the CLI signs in: ChatGPT login, an API key, Google credentials, or none (local endpoints).") });
+  return props("auth_mode", t("Auth mode"), h("div", { class: "control-stack" },
+    h("div", { class: "input-row" }, select, set ? clearButton("auth_mode") : null),
+    h("div", { class: "field-hint warn", text: t("Ignored by this driver") })));
+}
+
 function harnessEditor(drawer) {
   const entity = drawer.isNew ? null : entry(state.snap.harnesses, drawer.id);
   const base = drawer.isNew ? null : (entry(state.defs.harnesses, drawer.id) || null);
@@ -4113,6 +4160,11 @@ function harnessEditor(drawer) {
         keep: overriddenField("profile") }),
       driverGatedField(props, d, { key: "default_upstream_provider", label: t("Default provider"), supported: Boolean(meta.usesUpstreamProvider),
         fk: "h-default_upstream_provider", placeholder: t("optional"), keep: overriddenField("default_upstream_provider") }),
+      driverGatedField(props, d, { key: "api_base", label: t("API base URL"), supported: Boolean(meta.usesApiEndpoint),
+        fk: "h-api_base", placeholder: "https://api.example.com/v1", keep: overriddenField("api_base") }),
+      driverGatedField(props, d, { key: "api_key_env", label: t("API key variable"), supported: Boolean(meta.usesApiEndpoint),
+        fk: "h-api_key_env", placeholder: "PROVIDER_API_KEY", keep: overriddenField("api_key_env") }),
+      authModeField(props, d, { supported: Boolean(meta.usesApiEndpoint), keep: overriddenField("auth_mode") }),
       writePermissionField(props, d, { keep: overriddenField("write_permission_mode") }),
       props("inherit_mcp", t("Inherit MCP"), selectBox(inheritMcpOptions(), inheritMcpValue(d.inherit_mcp), (v) => setDraft("inherit_mcp", parseInheritMcp(v)),
         { fk: "h-inherit_mcp", label: t("Inherit MCP") }), { hint: t("Inherit default follows the global “Inherit MCP servers” setting.") }),
@@ -4120,8 +4172,10 @@ function harnessEditor(drawer) {
         { fk: "h-max_concurrency", type: "number", min: 1, max: MAX_CONCURRENCY_LIMIT, placeholder: t("CLI limit, else {0}", defaultConcurrency) }),
       { hint: t("Leave empty to use the CLI's own limit, then the global default.") }),
       props("model_discovery", t("Model discovery"), selectBox([["", t("Default (native for built-in, manual for custom)")],
-        ...MODEL_DISCOVERY_MODES.map((mode) => [mode, t(mode)])], d.model_discovery || "", (v) => setDraft("model_discovery", v || undefined),
-      { fk: "h-model_discovery", label: t("Model discovery") }), { hint: t("How this harness's model list is found: typed by hand, listed by the CLI, or listed by a wrapper script.") }),
+        ...discoveryModesFor(d).map((mode) => [mode, t(mode)])], d.model_discovery || "", (v) => setDraft("model_discovery", v || undefined),
+      { fk: "h-model_discovery", label: t("Model discovery") }), { hint: offlineOnlyDiscovery(d.driver)
+        ? t("How this harness's model list is found: read from the CLI's local config files (the CLI is never run to list models).")
+        : t("How this harness's model list is found: typed by hand, listed by the CLI, or listed by a wrapper script.") }),
       props("enabled", t("Enabled"), toggle(d.enabled, (v) => setDraft("enabled", v), { fk: "h-enabled", label: t("Enabled"), text: d.enabled ? t("Available for plans") : t("Disabled") })),
       props("extra_args", t("Additional CLI arguments"), argvEditor(d.extra_args || [], (v, rerender = true) => setDraft("extra_args", v, rerender),
         { fk: "h-extra_args", placeholder: t("--flag or value, Enter") }),
@@ -4148,7 +4202,8 @@ function harnessDraftProblem(draft) {
 }
 
 function cleanHarnessDraft(draft) {
-  const out = dropBlankOptionals(draft, ["binary", "display_name", "profile", "default_upstream_provider", "write_permission_mode", "model_discovery"]);
+  const out = dropBlankOptionals(draft, ["binary", "display_name", "profile", "default_upstream_provider", "write_permission_mode", "model_discovery",
+    "api_base", "api_key_env", "auth_mode"]);
   if (out.max_concurrency === "" || out.max_concurrency === null) delete out.max_concurrency;
   // One token per row: only empty rows are dropped; whitespace-only or padded tokens are literal arguments and stay as typed.
   if (out.extra_args) out.extra_args = out.extra_args.filter((token) => token !== "");
@@ -4165,7 +4220,11 @@ async function saveHarness() {
   if (drawer.isNew) {
     id = validateNewId("harnesses");
     if (!id) return;
-    patch = { ...draft, custom: true };
+    // A harness on the driver's stock binary (a bare name, not a path) keeps inheriting the built-in contract; only wrappers are custom.
+    // A harness that was explicitly custom before it was deleted elsewhere stays custom on "Recreate", so it never regains verified envelopes.
+    const meta = driverMetaOf(draft.driver);
+    const isStock = Boolean(meta.defaultBinary && draft.binary === meta.defaultBinary && !/[\\/]/.test(draft.binary));
+    patch = isStock && drawer.wasCustom !== true ? { ...draft } : { ...draft, custom: true };
   } else {
     patch = buildPatch(drawer.original, draft, HARNESS_OPTIONAL_KEYS);
     if (!Object.keys(patch).length) { toast("info", () => t("No changes")); return; }

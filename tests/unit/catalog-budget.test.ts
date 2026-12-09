@@ -101,11 +101,11 @@ describe("catalog byte budgets with every harness ready", () => {
     return { isError: reply.isError === true, text, data: JSON.parse(text) as CatalogReply };
   }
 
-  it.each([{}, { limit: 1 }, { include_unavailable: true }, { limit: 100 }])("serves a brief catalog of all 17 ready harnesses within the byte budget (%j)", async (args) => {
+  it.each([{}, { limit: 1 }, { include_unavailable: true }, { limit: 100 }])("serves a brief catalog of all 18 ready harnesses within the byte budget (%j)", async (args) => {
     await start();
     const reply = await catalog(args);
     expect(reply.isError).toBe(false);
-    expect(reply.data.harnesses).toHaveLength(17);
+    expect(reply.data.harnesses).toHaveLength(18);
     expect(reply.data.models.length).toBeGreaterThan(0);
     expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(BRIEF_BUDGET_BYTES);
     for (const entry of reply.data.harnesses) expect(entry).toHaveProperty("readonly_envelope");
@@ -116,10 +116,10 @@ describe("catalog byte budgets with every harness ready", () => {
     const reply = await catalog({ detail: "full", limit: 100 });
     expect(reply.isError, reply.text.slice(0, 600)).toBe(false);
     expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(FULL_BUDGET_BYTES);
-    expect(reply.data.harnesses).toHaveLength(17);
+    expect(reply.data.harnesses).toHaveLength(18);
     expect(reply.data.models.length).toBeGreaterThan(0);
     for (const entry of reply.data.harnesses) expect(entry.execution_envelopes).toEqual(expect.objectContaining({ readonly: expect.anything(), write: expect.anything() }));
-    // 17 ready harnesses with long probe paths: the preset prose is compacted first, so the ecosystem tables stay on every row.
+    // 18 ready harnesses with long probe paths: the preset prose is compacted first, so the ecosystem tables stay on every row.
     expect(reply.data).not.toHaveProperty("ecosystem_envelopes_omitted");
     expect(reply.data).toHaveProperty("presets_compacted", expect.stringContaining('preset: "<id>"'));
     for (const entry of reply.data.harnesses) {
@@ -153,7 +153,7 @@ describe("catalog byte budgets with every harness ready", () => {
     const reply = await catalog({ detail: "full", include_unavailable: true, limit: 100 });
     expect(reply.isError, reply.text.slice(0, 600)).toBe(false);
     expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(FULL_BUDGET_BYTES);
-    expect(reply.data.harnesses).toHaveLength(17);
+    expect(reply.data.harnesses).toHaveLength(18);
     expect(reply.data.models.length).toBeGreaterThan(0);
     expect(reply.data).not.toHaveProperty("ecosystem_envelopes_omitted");
     expect(reply.data).toHaveProperty("diagnostics_trimmed", expect.stringContaining("agrmcp doctor"));
@@ -186,7 +186,7 @@ describe("catalog byte budgets with every harness ready", () => {
     const reply = await catalog({ detail: "full", include_unavailable: true, limit: 100 });
     expect(reply.isError, reply.text.slice(0, 600)).toBe(false);
     expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(FULL_BUDGET_BYTES);
-    expect(reply.data.harnesses).toHaveLength(17);
+    expect(reply.data.harnesses).toHaveLength(18);
     expect(reply.data.models.length).toBeGreaterThan(0);
     expect(reply.data).not.toHaveProperty("ecosystem_envelopes_omitted");
     for (const entry of reply.data.harnesses) {
@@ -201,7 +201,7 @@ describe("catalog byte budgets with every harness ready", () => {
     const brief = await catalog({ include_unavailable: true, limit: 100 });
     expect(brief.isError, brief.text.slice(0, 600)).toBe(false);
     expect(Buffer.byteLength(brief.text)).toBeLessThanOrEqual(BRIEF_BUDGET_BYTES);
-    expect(brief.data.harnesses).toHaveLength(17);
+    expect(brief.data.harnesses).toHaveLength(18);
     for (const entry of brief.data.harnesses) {
       expect(entry, entry.harness).toHaveProperty("eco", expect.stringMatching(/^[a-z?]{4}\/[a-z?]{4}$/));
       expect(entry.runtime_warning, entry.harness).toEqual(expect.stringMatching(/^model-0: RATE_LIMITED/));
@@ -246,7 +246,7 @@ describe("catalog byte budgets with every harness ready", () => {
     expect(byId.pi.ecosystem_envelopes).toMatchObject({ write: { instructions: "stripped", native_subagents: "always_off", mcp_isolation: "enforced" } });
   });
 
-  it("keeps ecosystem_envelopes when a full catalog of all 17 harnesses is filtered to one", async () => {
+  it("keeps ecosystem_envelopes when a full catalog of all 18 harnesses is filtered to one", async () => {
     await start();
     const reply = await catalog({ detail: "full", harness: "dsh", limit: 5 });
     expect(reply.isError).toBe(false);
@@ -299,7 +299,7 @@ describe("catalog byte budgets with every harness ready", () => {
       expect(empty.data.models).toEqual([]);
     }
     expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(BRIEF_BUDGET_BYTES);
-    expect(reply.data.harnesses).toHaveLength(17);
+    expect(reply.data.harnesses).toHaveLength(18);
     expect(reply.data.models).toHaveLength(1);
     for (const entry of reply.data.harnesses) {
       expect(entry).toHaveProperty("readonly_envelope");
@@ -309,7 +309,7 @@ describe("catalog byte budgets with every harness ready", () => {
   });
 
   it.each([648, 1_600])(
-    "keeps all 17 eco codes and ecosystem tables with long versions, cooldown warnings and a %i-character config path at once", async (configPathChars) => {
+    "keeps all 18 eco codes and ecosystem tables with long versions, cooldown warnings and a %i-character config path at once", async (configPathChars) => {
       noisy = {
         binary_path: `${LONG_BINARY_DIRECTORY}/${"deeply-nested-wrapper-directory/".repeat(8)}bin`, note: "Probe note. ".repeat(60),
         version: `cli ${"1.2.3-nightly+build.abcdef0123456789 ".repeat(40)}`,
@@ -330,7 +330,7 @@ describe("catalog byte budgets with every harness ready", () => {
         const brief = await catalog(args);
         expect(brief.isError, brief.text.slice(0, 600)).toBe(false);
         expect(Buffer.byteLength(brief.text), JSON.stringify(args)).toBeLessThanOrEqual(BRIEF_BUDGET_BYTES);
-        expect(brief.data.harnesses).toHaveLength(17);
+        expect(brief.data.harnesses).toHaveLength(18);
         expect(brief.data.models.length).toBeGreaterThan(0);
         expect(brief.data).toHaveProperty("eco_legend");
         for (const entry of brief.data.harnesses) expect(entry, entry.harness).toHaveProperty("eco", expect.stringMatching(/^[a-z?]{4}\/[a-z?]{4}$/));
@@ -347,7 +347,7 @@ describe("catalog byte budgets with every harness ready", () => {
       const full = await catalog({ detail: "full", include_unavailable: true, limit: 100 });
       expect(full.isError, full.text.slice(0, 600)).toBe(false);
       expect(Buffer.byteLength(full.text)).toBeLessThanOrEqual(FULL_BUDGET_BYTES);
-      expect(full.data.harnesses).toHaveLength(17);
+      expect(full.data.harnesses).toHaveLength(18);
       expect(full.data).not.toHaveProperty("ecosystem_envelopes_omitted");
       for (const entry of full.data.harnesses) expect(entry, entry.harness).toHaveProperty("ecosystem_envelopes");
     });

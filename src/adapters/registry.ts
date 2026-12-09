@@ -7,6 +7,7 @@ import { ClaudeAdapter } from "./claude.js";
 import { CodexAdapter } from "./codex.js";
 import { DshAdapter } from "./dsh.js";
 import { CopilotAdapter, DroidAdapter, KimiAdapter, VibeAdapter } from "./ecosystem.js";
+import { FreehandAdapter } from "./freehand.js";
 import { GeminiAdapter, QwenAdapter } from "./gemini.js";
 import { OpenCodeAdapter } from "./opencode.js";
 import { PiAdapter } from "./pi.js";
@@ -31,6 +32,7 @@ const ADAPTER_FACTORIES = {
   antigravity: () => new AntigravityAdapter(),
   opencode: () => new OpenCodeAdapter(),
   gemini: () => new GeminiAdapter(),
+  freehand: () => new FreehandAdapter(),
   cursor: () => new CursorAdapter(),
   grok: () => new GrokAdapter(),
   kiro: () => new KiroAdapter(),
@@ -198,6 +200,7 @@ export class AdapterRegistry implements AdapterRegistryLike {
     return JSON.stringify([
       harnessId, harness.driver, harness.binary, harness.default_upstream_provider ?? null,
       harness.profile ?? null, harness.extra_args ?? null, harness.custom ?? null,
+      harness.api_base ?? null, harness.api_key_env ?? null, harness.auth_mode ?? null,
     ]);
   }
 

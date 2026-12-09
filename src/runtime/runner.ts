@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, unlink, writeFile, type FileHandle } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
@@ -9,11 +10,13 @@ import type {
   AdapterStreamParser, AdapterRegistryLike, BuiltInvocation, CliAdapter, NativeSubagentsControl, ParsedAdapterResult,
 } from "../adapters/types.js";
 import { isSuppressedClaudeLogLine } from "../adapters/claude.js";
+import { SEATBELT_RUNTIME_DIR_PREFIX } from "../adapters/freehand-sandbox-seatbelt.js";
 import { mcpPolicyViolation, resolveEffectiveMcpPolicy, type EffectiveMcpPolicy } from "../adapters/mcp-policy.js";
 import { assertCommandLineFits } from "../adapters/parsers.js";
 import { harnessEcosystemEnvelopes } from "../adapters/registry.js";
 import { discoverCliLimits, type CliLimitDiscoveryOptions } from "../config/cli-limits.js";
 import { getLocksDir, getWorktreesDir } from "../config/paths.js";
+import { DRIVER_METADATA } from "../drivers.js";
 import { resolveModelAlias, type ConfigManager, type ConfigSnapshot } from "../config/resolver.js";
 import type { DefaultsConfig, HarnessConfig, ModelConfig, NativeSubagentPolicy } from "../config/schema.js";
 import { logger, redactBoundedUnifiedDiff, redactSecrets, registerSecretValues, unifiedDiffRedactionLookahead } from "../logging.js";
@@ -3090,15 +3093,35 @@ function getSecrets(env: NodeJS.ProcessEnv): string[] {
 /** Orchestration variables the runner owns; an adapter's `envOverrides` can never replace them. */
 const RESERVED_CHILD_ENV = ["ORCH_DEPTH", "ORCH_JOB_ID", "ORCH_JOB_CHAIN", "ORCH_MAX_DEPTH"] as const;
 
+/** The entries of `baseEnv` whose names match `allowlist` (exact name, or prefix when the entry ends with `*`). */
+function filterEnvByAllowlist(baseEnv: NodeJS.ProcessEnv, allowlist: readonly string[], platform: NodeJS.Platform): NodeJS.ProcessEnv {
+  const fold = (text: string): string => (platform === "win32" ? text.toUpperCase() : text);
+  const exact = new Set<string>();
+  const prefixes: string[] = [];
+  for (const entry of allowlist) {
+    if (entry.endsWith("*")) prefixes.push(fold(entry.slice(0, -1)));
+    else exact.add(fold(entry));
+  }
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(baseEnv)) {
+    const folded = fold(name);
+    if (exact.has(folded) || prefixes.some((prefix) => folded.startsWith(prefix))) env[name] = value;
+  }
+  return env;
+}
+
 /**
  * The environment the CLI is spawned with: the base child environment plus the adapter's overrides. Names match
  * case-insensitively on Windows (an override of `Path` replaces `PATH`), and the reserved orchestration variables keep
- * the base values.
+ * the base values. With an `allowlist` the child starts from an empty environment and inherits only the base variables the
+ * list names (exact names, or a prefix ending in `*` such as `LC_*`; case-insensitive on Windows); the overrides and the
+ * reserved orchestration variables are applied on top either way.
  */
 export function applyEnvOverrides(
   baseEnv: NodeJS.ProcessEnv, overrides: Record<string, string> | undefined, platform: NodeJS.Platform = process.platform,
+  allowlist?: readonly string[],
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  const env: NodeJS.ProcessEnv = allowlist === undefined ? { ...baseEnv } : filterEnvByAllowlist(baseEnv, allowlist, platform);
   for (const [name, value] of Object.entries(overrides ?? {})) setEnvValue(env, name, value, platform);
   for (const name of RESERVED_CHILD_ENV) {
     const value = getEnvValue(baseEnv, name, platform);
@@ -3436,8 +3459,13 @@ export async function consumeLog(
  * Waits for `work`, but stops waiting as soon as `signal` aborts. The abandoned work keeps running; when it later
  * finishes, `discard` gets its result so nothing it created is leaked.
  */
-async function raceAbort<T>(work: Promise<T>, signal: AbortSignal, discard: (late: T) => Promise<void>): Promise<T> {
+async function raceAbort<T>(start: () => Promise<T>, signal: AbortSignal, discard: (late: T) => Promise<void>): Promise<T> {
+  // Checked before the work starts: an already aborted run never creates anything (temp files, temp dirs) to clean up.
   signal.throwIfAborted();
+  const work = start();
+  // Attached before the race, so it sees the result first: work that finishes after the abort is always discarded here, and
+  // work that finishes before it is returned to the caller, which then owns its cleanup. Exactly one owner either way.
+  void work.then((late) => (signal.aborted ? discard(late) : undefined), () => undefined).catch(() => undefined);
   let onAbort!: () => void;
   const aborted = new Promise<never>((_resolve, reject) => {
     onAbort = () => reject(signal.reason);
@@ -3445,16 +3473,84 @@ async function raceAbort<T>(work: Promise<T>, signal: AbortSignal, discard: (lat
   });
   try {
     return await Promise.race([work, aborted]);
-  } catch (cause) {
-    if (signal.aborted) void work.then(discard, () => undefined);
-    throw cause;
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
 }
 
-async function removeAdapterTempFiles(invocation: BuiltInvocation): Promise<void> {
-  await Promise.all(invocation.tempFiles.map((path) => unlink(path).catch(() => undefined)));
+/** True when `child` lies strictly inside `parent` (both already canonical). */
+function isStrictlyInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/**
+ * True when `realDir` is this job's dedicated private runtime directory inside the macOS Seatbelt runtime root under
+ * `tmpdir()` (strictly a direct child whose basename matches `realJobDir`). The root itself must be a real directory (not a
+ * symbolic link) owned by this user on POSIX before its canonical path is trusted, so a link planted at the predictable
+ * root path can never turn the cleanup into a removal elsewhere.
+ */
+async function isOwnedSeatbeltRuntimeDir(realDir: string, realJobDir: string): Promise<boolean> {
+  let realSeatbeltRoot: string;
+  try {
+    const seatbeltRootPath = join(await realpath(tmpdir()), `${SEATBELT_RUNTIME_DIR_PREFIX}root`);
+    const info = await lstat(seatbeltRootPath);
+    const uid = process.getuid?.();
+    if (info.isSymbolicLink() || !info.isDirectory() || (uid !== undefined && info.uid !== uid)) return false;
+    realSeatbeltRoot = await realpath(seatbeltRootPath);
+  } catch {
+    return false;
+  }
+  return dirname(realDir) === realSeatbeltRoot && basename(realDir) === basename(realJobDir);
+}
+
+/**
+ * Removes an adapter temp directory recursively, but only when its canonical path lies strictly inside the canonical job
+ * directory (or is this job's own Seatbelt private runtime directory under `tmpdir()`): a wrong or hostile path can never
+ * delete anything outside the job. A missing directory is not an error.
+ */
+async function removeAdapterTempDir(dir: string, jobDir: string): Promise<void> {
+  let realJobDir: string;
+  let realDir: string;
+  try {
+    realJobDir = await realpath(jobDir);
+    realDir = await realpath(dir);
+  } catch (cause) {
+    if (isMissing(cause)) return;
+    throw cause;
+  }
+  if (!isStrictlyInside(realJobDir, realDir) && !(await isOwnedSeatbeltRuntimeDir(realDir, realJobDir))) {
+    throw new Error("an adapter temp directory outside the job directory was not removed");
+  }
+  await rm(realDir, { recursive: true, force: true });
+}
+
+/** Removes an invocation's temp files and (inside `jobDir` only) temp directories; failures are reported, never thrown. */
+async function cleanupAdapterTemp(invocation: BuiltInvocation, jobDir: string | undefined): Promise<string[]> {
+  const problems: string[] = [];
+  for (const path of invocation.tempFiles) {
+    try {
+      await unlink(path);
+    } catch (cause) {
+      if (!isMissing(cause)) problems.push(`Could not remove adapter temp file: ${failureMessage(cause)}`);
+    }
+  }
+  for (const dir of invocation.tempDirs ?? []) {
+    if (jobDir === undefined) {
+      problems.push("Could not remove adapter temp directory: the job directory is unknown.");
+      continue;
+    }
+    try {
+      await removeAdapterTempDir(dir, jobDir);
+    } catch (cause) {
+      problems.push(`Could not remove adapter temp directory: ${failureMessage(cause)}`);
+    }
+  }
+  return problems;
+}
+
+async function removeAdapterTempFiles(invocation: BuiltInvocation, jobDir?: string): Promise<void> {
+  await cleanupAdapterTemp(invocation, jobDir).catch(() => undefined);
 }
 
 /**
@@ -3958,6 +4054,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (job.status === "failed" && error?.code === "PROVIDER_OVERLOADED") this.holdOverloadedPool(job);
     const duration = error && COOLDOWNS[error.code];
     if (!error || !duration) return;
+    // A job-scoped auth failure (an expired per-job credential lease) says nothing about the harness login: a retry gets a
+    // fresh lease, so the harness is not put on cooldown.
+    if (error.code === "AUTH_REQUIRED" && error.failure_scope === "job") return;
     this.getRuntimeDegradations();
     const modelScoped = error.code === "MODEL_UNSUPPORTED";
     const key = modelScoped ? modelKey : harnessKey;
@@ -4401,9 +4500,42 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     } catch {
       throw failure("HARNESS_UNAVAILABLE", `No adapter is registered for ${harness.driver}.`);
     }
-    const securityGuarantee = adapter.securityGuarantees[mode];
+    let securityGuarantee = adapter.securityGuarantees[mode];
+    // Set when the readonly guarantee was resolved from a (cached or fresh) probe: the capability gates judge that health.
+    let probedHealth: HarnessHealth | undefined;
     if (mode === "readonly" && securityGuarantee === "unsandboxed") {
-      throw failure("SANDBOX_POLICY_VIOLATION", `Driver ${harness.driver} does not support safe readonly execution.`);
+      // Only adapters that verify their readonly OS sandbox at probe time may be probed; any other static "unsandboxed" is final.
+      if (adapter.dynamicReadonlySandbox !== true || !DRIVER_METADATA[harness.driver].supportsReadonly) {
+        throw failure("SANDBOX_POLICY_VIOLATION", `Driver ${harness.driver} does not support safe readonly execution.`);
+      }
+      // The driver sandboxes readonly runs only when the host allows it (for example Linux bubblewrap), which the probe decides.
+      probedHealth = this.options.adapterRegistry.getCachedHealth?.(harnessId, harness) ??
+        await this.options.adapterRegistry.probeHarness(harnessId, harness);
+      securityGuarantee = probedHealth.security_guarantees[mode];
+      // A missing CLI or an unsupported platform is not a sandbox problem: report what actually blocks the run.
+      if (!probedHealth.installed) {
+        throw failure("CLI_NOT_FOUND", probedHealth.note || `The ${harness.driver} CLI ${JSON.stringify(harness.binary)} was not found.`);
+      }
+      if (process.platform === "win32" && harness.driver === "freehand" && securityGuarantee === "unsandboxed"
+        && probedHealth.note?.includes("requires POSIX bash")) {
+        throw failure("HARNESS_UNAVAILABLE", probedHealth.note);
+      }
+      // An installed CLI older than the supported minimum is a version problem, not a missing sandbox.
+      if (probedHealth.version_supported === false) {
+        throw {
+          ...failure("HARNESS_UNAVAILABLE", `The installed ${harness.driver} CLI${probedHealth.version ? ` ${probedHealth.version}` : ""} is older ` +
+            `than the minimum version this orchestrator supports.${probedHealth.note ? ` ${probedHealth.note}` : ""}`),
+          failure_scope: "harness",
+          safe_to_reroute: true,
+        } satisfies StructuredError;
+      }
+      if (securityGuarantee === "unsandboxed") {
+        throw {
+          ...failure("SANDBOX_UNAVAILABLE", probedHealth.note || `Driver ${harness.driver} could not enable its readonly OS sandbox on this host.`),
+          failure_scope: "harness",
+          safe_to_reroute: true,
+        } satisfies StructuredError;
+      }
     }
     if (mode === "write" && securityGuarantee === "unsandboxed" && !config.defaults.allow_unsandboxed_write) {
       throw failure("SANDBOX_POLICY_VIOLATION", "Unsandboxed write operations are disabled.");
@@ -4412,7 +4544,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const mcp = resolveRunMcpPolicy({ request, mode, harnessId, harness, adapter, defaults: config.defaults });
     // The job ID exists before the first Git call so that every job-scoped Git subprocess carries ORCH_JOB_ID.
     const jobId = randomUUID();
-    const capabilityInput = { request, mode, harnessId, harness, modelId, adapter, config, env, plan: storedPlan };
+    const capabilityInput = { request, mode, harnessId, harness, modelId, adapter, config, env, plan: storedPlan, health: probedHealth };
     // A harness whose envelope already fails the declared requirements is refused before the working directory is inspected
     // (no Git subprocess, no slot, no worktree, no CLI invocation); the full path checks below still run for a compatible one.
     // A continuation's plan or context scope is settled (in memory, at no cost) before its requirements are judged.
@@ -6882,8 +7014,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   /** The readonly envelope of a harness from the cached probe (never a fresh one), else the adapter's static table. */
-  private readonlyEnvelope(harnessId: string, harness: HarnessConfig, adapter: CliAdapter): ExecutionEnvelope | undefined {
-    const health = this.options.adapterRegistry.getCachedHealth?.(harnessId, harness) ??
+  private readonlyEnvelope(
+    harnessId: string, harness: HarnessConfig, adapter: CliAdapter, probedHealth?: HarnessHealth,
+  ): ExecutionEnvelope | undefined {
+    const health = probedHealth ?? this.options.adapterRegistry.getCachedHealth?.(harnessId, harness) ??
       (adapter.executionEnvelopes ? { execution_envelopes: adapter.executionEnvelopes } as HarnessHealth : undefined);
     return resolveExecutionEnvelope(harness.driver, "readonly", { harness, health });
   }
@@ -6904,6 +7038,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private assertCapabilitiesEarly(input: {
     request: ResolvedRunRequest; mode: RunMode; harnessId: string; harness: HarnessConfig; modelId: string; adapter: CliAdapter;
     config: ConfigSnapshot; env: NodeJS.ProcessEnv; plan?: StoredPlan; readsOtherCheckout: boolean; upstreamCwd: boolean;
+    health?: HarnessHealth;
   }): void {
     const { request, mode, harnessId, harness, adapter, config, env } = input;
     if (request.requires === undefined) return;
@@ -6920,7 +7055,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const judged: SubtaskRequirements = input.upstreamCwd
       ? { ...(requires.read_scope ? { read_scope: requires.read_scope } : {}), ...(requires.shell ? { shell: requires.shell } : {}) }
       : requires;
-    const envelope = this.readonlyEnvelope(harnessId, harness, adapter);
+    const envelope = this.readonlyEnvelope(harnessId, harness, adapter, input.health);
     const verdict = envelope ? envelopeSatisfiesRequirements(envelope, judged) : { ok: false, missing: ["execution_envelope: unknown"] };
     if (!verdict.ok) throw this.capabilityMismatch(input, requires, verdict.missing, envelope);
   }
@@ -6935,6 +7070,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private assertCapabilities(input: {
     request: ResolvedRunRequest; mode: RunMode; harnessId: string; harness: HarnessConfig; modelId: string; adapter: CliAdapter;
     config: ConfigSnapshot; env: NodeJS.ProcessEnv; cwd: string; plan?: StoredPlan; keepPathsInsideCwd: boolean;
+    health?: HarnessHealth;
   }): { requires?: SubtaskRequirements; messages: string[] } {
     const { request, mode, harnessId, harness, adapter, config, env, cwd } = input;
     if (request.requires === undefined) return { messages: [] };
@@ -6947,7 +7083,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const messages = [...normalized.warnings, ...normalized.notes];
     // Nothing left to enforce (every path was inside cwd), but the caller still hears what was dropped or adjusted.
     if (requires === undefined) return { messages };
-    const envelope = this.readonlyEnvelope(harnessId, harness, adapter);
+    const envelope = this.readonlyEnvelope(harnessId, harness, adapter, input.health);
     const verdict = envelope ? envelopeSatisfiesRequirements(envelope, requires) : { ok: false, missing: ["execution_envelope: unknown"] };
     if (!verdict.ok) throw this.capabilityMismatch(input, requires, verdict.missing, envelope);
     return { requires, messages };
@@ -9642,7 +9778,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       });
       // A write worktree builds into its own Cargo directory (outside the checkout), never one shared with other worktrees.
       if (worktree && state.record.mode === "write") baseChildEnv.CARGO_TARGET_DIR = getWorktreeCargoTargetDir(worktree.path);
-      const buildAdapterInvocation = (text: string): Promise<BuiltInvocation> => raceAbort(adapter.buildInvocation({
+      // The run budget still ahead of the job (soft when it cannot be extended, hard otherwise), so a credential lease can cover it.
+      const runBudgetSec = strict || !defaults.auto_extend_timeout ? softSec : hardSec;
+      const expectedRunSec = (): number => Math.max(1, Math.ceil(runBudgetSec - (performance.now() - started) / 1000));
+      const buildAdapterInvocation = (text: string): Promise<BuiltInvocation> => raceAbort(() => adapter.buildInvocation({
         harnessId: state.record.harness,
         harness: execution.harness,
         modelId: state.record.model,
@@ -9661,8 +9800,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         nativeSubagents: execution.nativeSubagents,
         signal: state.abort.signal,
         env: baseChildEnv,
+        expectedRunSec: expectedRunSec(),
         ...(contractKind ? { outputSchema: contractJsonSchema(contractKind) } : {}),
-      }), state.abort.signal, removeAdapterTempFiles);
+      }), state.abort.signal, (built) => removeAdapterTempFiles(built, state.record.log_path));
       // F3 (R2): the adapter may know secrets the prompt was not redacted against, and a rebuilt prompt may make it report more:
       // the prompt is rebuilt until a build introduces no unseen secret, at most MAX_SECRET_REBUILD_PASSES builds; a build that
       // still introduces one fails closed instead of spawning with a prompt that may carry it.
@@ -9670,14 +9810,15 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         invocation = await buildAdapterInvocation(prompt);
         const known = new Set(extraSecrets);
         const discovered = [...new Set([
-          ...(invocation.secrets ?? []), ...getSecrets(applyEnvOverrides(baseChildEnv, invocation.envOverrides)),
+          ...(invocation.secrets ?? []),
+          ...getSecrets(applyEnvOverrides(baseChildEnv, invocation.envOverrides, process.platform, invocation.envAllowlist)),
         ])].filter((secret) => secret !== "" && !known.has(secret));
         if (discovered.length === 0) break;
         extraSecrets = [...extraSecrets, ...discovered];
         registerSecretValues(discovered);
         const stale = invocation;
         invocation = undefined;
-        await removeAdapterTempFiles(stale);
+        await removeAdapterTempFiles(stale, state.record.log_path);
         if (pass >= MAX_SECRET_REBUILD_PASSES) {
           throw failure("INTERNAL_ERROR", `The adapter kept reporting new secrets after ${MAX_SECRET_REBUILD_PASSES} prompt builds; the CLI ` +
             "was not started, so no prompt redacted against an incomplete secret list was sent.");
@@ -9686,7 +9827,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       }
       if (invocation) warnings.push(...invocation.warnings);
       if (!state.stop && invocation) {
-        const childEnv = applyEnvOverrides(baseChildEnv, invocation.envOverrides);
+        const childEnv = applyEnvOverrides(baseChildEnv, invocation.envOverrides, process.platform, invocation.envAllowlist);
         const adapterSecrets = invocation.secrets ?? [];
         // Registered process-wide too, so redactSecrets() calls inside adapters mask the same values.
         registerSecretValues(adapterSecrets);
@@ -9694,7 +9835,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         // Every job secret is registered before the child runs, so streaming parsers redact it before any truncation.
         registerSecretValues(extraSecrets);
         tail = new StderrTail(extraSecrets);
-        streamParser = adapter.createStreamParser({ extraSecrets, cwd: effectiveCwd, mode: state.record.mode, env: childEnv });
+        streamParser = adapter.createStreamParser({
+          extraSecrets, cwd: effectiveCwd, mode: state.record.mode, env: childEnv,
+          ...(invocation.usesChatGptLease === true ? { usesChatGptLease: true } : {}),
+        });
         state.liveParser = streamParser;
         state.liveCtx = { extraSecrets, cwd: effectiveCwd };
         state.liveActivityCache = undefined;
@@ -9715,13 +9859,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       if (!isTerminal(state.record)) state.livePhase = "finalizing";
       deadline.freeze();
       await state.termination;
-      for (const path of invocation?.tempFiles ?? []) {
-        try {
-          await unlink(path);
-        } catch (cause) {
-          if (!isMissing(cause)) warnings.push(`Could not remove adapter temp file: ${failureMessage(cause)}`);
-        }
-      }
+      if (invocation) warnings.push(...await cleanupAdapterTemp(invocation, state.record.log_path));
     }
 
     if (state.terminationError) warnings.push(`Could not terminate the process tree: ${state.terminationError}`);
@@ -10620,6 +10758,16 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       state.drainedToolCalls = parsedEverything ? liveToolCalls(parser) : undefined;
       if (exit.status === "rejected") throw exit.reason;
       if (spawnError) {
+        const spawnCode = (spawnError as NodeJS.ErrnoException).code;
+        // A sandbox launcher (bwrap) that cannot be started means the sandbox is unavailable on this host, not a missing CLI.
+        if (invocation.sandboxLauncher === true && (spawnCode === "ENOENT" || spawnCode === "EACCES" || spawnCode === "EPERM")) {
+          throw {
+            ...failure("SANDBOX_UNAVAILABLE",
+              `The sandbox launcher ${JSON.stringify(invocation.command)} could not be started (${spawnCode}), so the readonly sandbox is unavailable.`),
+            failure_scope: "harness",
+            safe_to_reroute: true,
+          } satisfies StructuredError;
+        }
         if (isMissing(spawnError)) throw failure("CLI_NOT_FOUND", `CLI executable ${JSON.stringify(invocation.command)} was not found.`);
         throw spawnError;
       }
