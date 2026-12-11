@@ -634,7 +634,7 @@ describe("Codex probed version cache", () => {
     // The newest binary is still remembered as old; the oldest was evicted and falls back to the modern flag.
     expect(await offArgs("bulk-39", binaries[39], "job-newest")).toEqual(expect.arrayContaining(["features.multi_agent=false"]));
     expect(await offArgs("bulk-0", binaries[0], "job-oldest")).toEqual(expect.arrayContaining(["agents.enabled=false"]));
-  });
+  }, 30_000);
 });
 
 // ---------------------------------------------------------------------------

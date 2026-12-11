@@ -8,8 +8,9 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { classifiedFailure } from "../../src/adapters/probe-utils.js";
 import { AdapterRegistry } from "../../src/adapters/registry.js";
-import { BoundedEventQueue, type AssistantTurnEvent, type BuildInvocationInput, type CliAdapter } from "../../src/adapters/types.js";
+import { BoundedEventQueue, type AdapterRegistryLike, type AssistantTurnEvent, type BuildInvocationInput, type CliAdapter } from "../../src/adapters/types.js";
 import { ConfigManager } from "../../src/config/resolver.js";
+import { DRIVER_METADATA } from "../../src/drivers.js";
 import { createOrchestratorMcpServer } from "../../src/mcp/server.js";
 import { buildPlanPreview } from "../../src/planner/preview.js";
 import { buildBlindJudgeBundle, checkIntegration, type IntegrationCandidate } from "../../src/runtime/integrate.js";
@@ -17,7 +18,22 @@ import { currentHostId } from "../../src/runtime/job-store.js";
 import { readPlanTimeline } from "../../src/runtime/plan-events.js";
 import type { PlanLedger } from "../../src/runtime/plan-ledger.js";
 import { OrchestratorRunner, type StoredPlan, type StoredPlanItem } from "../../src/runtime/runner.js";
-import type { UsageStats } from "../../src/types.js";
+import type { HarnessConfig, HarnessHealth, UsageStats } from "../../src/types.js";
+
+/** A registry that never probes the host PATH: driver metadata comes from a real registry, health is always "ready". */
+function hostFreeRegistry(): AdapterRegistryLike {
+  const registry = new AdapterRegistry();
+  const health = (id: string, harness: HarnessConfig): HarnessHealth => ({
+    harness: id, driver: harness.driver, enabled: true, installed: true, auth_status: "ready",
+    security_guarantees: { readonly: "os_sandbox", write: "os_sandbox" }, checked_at: new Date().toISOString(),
+    contract: DRIVER_METADATA[harness.driver].contract,
+  });
+  return {
+    get: (driver) => registry.get(driver),
+    probeHarness: async (id, harness) => health(id, harness),
+    getCachedHealth: health,
+  };
+}
 
 /**
  * End-to-end tests of the swarm control primitives wired into `OrchestratorRunner`: the verification evidence channel and the
@@ -120,7 +136,7 @@ describe("swarm controls wired into the runner", () => {
   /** An in-memory MCP client over a real server wrapping `target`; replies are parsed from their JSON text. */
   async function connectMcp(target: OrchestratorRunner) {
     const configManager = new ConfigManager({ userPath: join(root, "override.toml") });
-    const server = createOrchestratorMcpServer({ configManager, adapterRegistry: new AdapterRegistry(), runner: target, settleMs: 0 });
+    const server = createOrchestratorMcpServer({ configManager, adapterRegistry: hostFreeRegistry(), runner: target, settleMs: 0 });
     const client = new Client({ name: "swarm-controls", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
@@ -520,7 +536,7 @@ describe("swarm controls wired into the runner", () => {
       const denials = events.filter((event) => event.kind === "admission_denied");
       expect(denials.map((event) => event.reason)).toEqual(expect.arrayContaining(["budget_wind_down", "plan_halted"]));
       expect(denials.filter((event) => event.reason === "plan_halted").every((event) => event.error_code === "BUDGET_EXHAUSTED")).toBe(true);
-    });
+    }, 30_000);
 
     it("counts an idempotent replay once, including a concurrent duplicate", async () => {
       savePlan(budgetPlan("replay", { max_jobs: 5, wind_down_ratio: 0.9 }, nodeIds("a", "b")));

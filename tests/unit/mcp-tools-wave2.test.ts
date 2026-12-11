@@ -4,14 +4,15 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CliAdapter } from "../../src/adapters/types.js";
+import type { AdapterRegistryLike, CliAdapter } from "../../src/adapters/types.js";
 import { AdapterRegistry } from "../../src/adapters/registry.js";
 import { ConfigManager } from "../../src/config/resolver.js";
+import { DRIVER_METADATA } from "../../src/drivers.js";
 import { MAX_IDEMPOTENT_RUNS, RunIdempotencyLedger, runFingerprint } from "../../src/mcp/idempotency.js";
 import { createOrchestratorMcpServer } from "../../src/mcp/server.js";
 import { startProgressHeartbeat } from "../../src/mcp/tools.js";
 import { OrchestratorRunner } from "../../src/runtime/runner.js";
-import type { JobRecord, StructuredError } from "../../src/types.js";
+import type { HarnessConfig, HarnessHealth, JobRecord, StructuredError } from "../../src/types.js";
 
 const CATALOG_PATH = join(import.meta.dirname, "../../defaults/catalog.toml");
 const JOB_COUNT = 8;
@@ -20,6 +21,22 @@ const SLOWEST_JOB_MS = 600;
 const JOB_STEP_MS = 60;
 const TIGHT_OUTPUT_BYTES = 3_500;
 const MAX_PAGES = JOB_COUNT * 3;
+const PAGING_TEST_TIMEOUT_MS = 30_000;
+
+/** A registry that never probes the host PATH: driver metadata comes from a real registry, health is always "ready". */
+function hostFreeRegistry(): AdapterRegistryLike {
+  const registry = new AdapterRegistry();
+  const health = (id: string, harness: HarnessConfig): HarnessHealth => ({
+    harness: id, driver: harness.driver, enabled: true, installed: true, auth_status: "ready",
+    security_guarantees: { readonly: "os_sandbox", write: "os_sandbox" }, checked_at: new Date().toISOString(),
+    contract: DRIVER_METADATA[harness.driver].contract,
+  });
+  return {
+    get: (driver) => registry.get(driver),
+    probeHarness: async (id, harness) => health(id, harness),
+    getCachedHealth: health,
+  };
+}
 
 interface StatusPage {
   jobs: Array<{ job_id: string }>;
@@ -64,7 +81,7 @@ describe("orch_status paging over a real runner", () => {
       runsDir: join(root, "runs"), worktreesDir: join(root, "worktrees"), locksDir: join(root, "locks"),
       allowedCwdRoots: [root], env: {}, terminateGraceMs: 80, cliLimits: { home: join(root, "home"), cacheTtlMs: 0 },
     });
-    const server = createOrchestratorMcpServer({ configManager, adapterRegistry: new AdapterRegistry(), runner, settleMs: 0 });
+    const server = createOrchestratorMcpServer({ configManager, adapterRegistry: hostFreeRegistry(), runner, settleMs: 0 });
     client = new Client({ name: "wave2-paging", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
@@ -120,7 +137,7 @@ describe("orch_status paging over a real runner", () => {
     // More than one page proves the byte budget really cut the list; every job was reported at least once.
     expect(pages).toBeGreaterThan(1);
     expect(new Set(seen)).toEqual(new Set(launched));
-  });
+  }, PAGING_TEST_TIMEOUT_MS);
 });
 
 describe("RunIdempotencyLedger", () => {

@@ -386,6 +386,9 @@ describe("P2-15: a literal harness named \"all\" is not a wildcard", () => {
 });
 
 describe("P2-10: doctor's offline hints stay inside the 45 ms budget", () => {
+  /** For the cases that test counting semantics, not the wall clock: a loaded CI runner must not cut them short. */
+  const GENEROUS_OFFLINE_DEADLINE_MS = 2_000;
+
   const bulk = (prefix: string, count: number, extra: Partial<DiscoveredModel> = {}): DiscoveredModel[] =>
     Array.from({ length: count }, (_, index) => listed(`${prefix}-${index}`, extra));
 
@@ -403,8 +406,11 @@ describe("P2-10: doctor's offline hints stay inside the 45 ms budget", () => {
       attempt.hints.harnesses.map((entry) => entry.harness).join(",") === "claude,cursor,gemini,pi" &&
       attempt.hints.truncated === undefined;
     for (let attempt = 0; attempt < 3 && !attempts.some(isComplete); attempt += 1) {
+      // Fixture construction stays outside the timer: the budget covers `offlineDiscoveryHints` alone.
+      const snapshot = w.snapshot();
+      const deps = fakeDeps(layer1);
       const started = performance.now();
-      const hints = await offlineDiscoveryHints(w.snapshot(), w.environment, fakeDeps(layer1));
+      const hints = await offlineDiscoveryHints(snapshot, w.environment, deps);
       attempts.push({ elapsed: performance.now() - started, hints });
     }
     const winner = attempts.find(isComplete);
@@ -413,7 +419,7 @@ describe("P2-10: doctor's offline hints stay inside the 45 ms budget", () => {
 
   it("caps one harness at the per-source limit and says the count is a lower bound", async () => {
     const w = setup();
-    const hints = await offlineDiscoveryHints(w.snapshot(), w.environment, fakeDeps({ claude: bulk("c", 8000) }));
+    const hints = await offlineDiscoveryHints(w.snapshot(), { ...w.environment, offlineDeadlineMs: GENEROUS_OFFLINE_DEADLINE_MS }, fakeDeps({ claude: bulk("c", 8000) }));
     expect(hints.unconfigured_models).toBe(MAX_MODELS_PER_SOURCE);
     expect(hints.truncated).toBe(true);
   });
@@ -450,7 +456,7 @@ describe("P2-10: doctor's offline hints stay inside the 45 ms budget", () => {
       claude: [listed("claude-opus-5-5"), listed("claude-new-1"), listed("claude-new-1"), listed("claude-hidden", { availability: "unconnected" })],
       opencode: [listed("gpt-x", { cli_provider: "openai" }), listed("gpt-y", { cli_provider: "openai" }), listed("no-provider")],
     };
-    const hints = await offlineDiscoveryHints(w.snapshot(), w.environment, fakeDeps(layer1));
+    const hints = await offlineDiscoveryHints(w.snapshot(), { ...w.environment, offlineDeadlineMs: GENEROUS_OFFLINE_DEADLINE_MS }, fakeDeps(layer1));
     const preview = await previewDiscovery(w.snapshot(), { mode: "offline", providers: "configured", ...w.environment }, fakeDeps(layer1));
     const count = (status: string) => preview.candidates.filter((candidate) => candidate.status === status).length;
     expect(hints.unconfigured_models).toBe(count("new"));

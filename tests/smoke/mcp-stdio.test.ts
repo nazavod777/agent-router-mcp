@@ -1619,6 +1619,7 @@ describe("orch_status hold calibration over in-memory MCP", () => {
   let configManager: ConfigManager;
   let adapterRegistry: AdapterRegistry;
   let runner: OrchestratorRunner<PlanPreviewResult>;
+  let stateDir: string;
   let liveJob: JobRecord;
   let waitDetailed: ReturnType<typeof vi.fn<(options: WaitForStatusOptions) => Promise<WaitForStatusResult>>>;
 
@@ -1629,7 +1630,12 @@ describe("orch_status hold calibration over in-memory MCP", () => {
     });
     const config = configManager.load();
     adapterRegistry = new AdapterRegistry();
-    runner = new OrchestratorRunner<PlanPreviewResult>({ configManager, adapterRegistry });
+    // Job state lives under a temporary directory, never the host's ~/.local/state/orchestrator-mcp.
+    stateDir = await mkdtemp(join(tmpdir(), "orch-mcp-calibration-"));
+    runner = new OrchestratorRunner<PlanPreviewResult>({
+      configManager, adapterRegistry,
+      runsDir: join(stateDir, "runs"), worktreesDir: join(stateDir, "worktrees"), locksDir: join(stateDir, "locks"),
+    });
     liveJob = {
       job_id: "live", version: 2, status: "running", harness: "codex", driver: "codex",
       model: MODEL, cli_model: MODEL, effort: "medium", mode: "readonly", isolation: "shared",
@@ -1686,6 +1692,11 @@ describe("orch_status hold calibration over in-memory MCP", () => {
     } finally {
       vi.useRealTimers();
       vi.unstubAllEnvs();
+      try {
+        await runner?.shutdown();
+      } finally {
+        await rm(stateDir, { recursive: true, force: true });
+      }
     }
   });
 

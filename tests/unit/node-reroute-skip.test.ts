@@ -7,15 +7,31 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { classifiedFailure } from "../../src/adapters/probe-utils.js";
 import { AdapterRegistry } from "../../src/adapters/registry.js";
-import { BoundedEventQueue, type AssistantTurnEvent, type CliAdapter } from "../../src/adapters/types.js";
+import { BoundedEventQueue, type AdapterRegistryLike, type AssistantTurnEvent, type CliAdapter } from "../../src/adapters/types.js";
 import { ConfigManager } from "../../src/config/resolver.js";
+import { DRIVER_METADATA } from "../../src/drivers.js";
 import { createOrchestratorMcpServer } from "../../src/mcp/server.js";
 import { buildPlanPreview, type PlanSubtaskInput } from "../../src/planner/preview.js";
 import { currentHostId } from "../../src/runtime/job-store.js";
 import { readPlanTimeline } from "../../src/runtime/plan-events.js";
 import { PlanLedger, buildPersistedPlanRecord, computePlanProgress, type PersistedMcpTightening } from "../../src/runtime/plan-ledger.js";
 import { OrchestratorRunner, type RunJobRequest, type StoredPlan, type StoredPlanItem } from "../../src/runtime/runner.js";
-import type { JobRecord } from "../../src/types.js";
+import type { HarnessConfig, HarnessHealth, JobRecord } from "../../src/types.js";
+
+/** A registry that never probes the host PATH: driver metadata comes from a real registry, health is always "ready". */
+function hostFreeRegistry(): AdapterRegistryLike {
+  const registry = new AdapterRegistry();
+  const health = (id: string, harness: HarnessConfig): HarnessHealth => ({
+    harness: id, driver: harness.driver, enabled: true, installed: true, auth_status: "ready",
+    security_guarantees: { readonly: "os_sandbox", write: "os_sandbox" }, checked_at: new Date().toISOString(),
+    contract: DRIVER_METADATA[harness.driver].contract,
+  });
+  return {
+    get: (driver) => registry.get(driver),
+    probeHarness: async (id, harness) => health(id, harness),
+    getCachedHealth: health,
+  };
+}
 
 /**
  * Wave 4: the node-level caller reroute (`orch_run` with `reroute: true`) and the durable skip of an optional leaf (`orch_cancel`
@@ -694,7 +710,7 @@ describe("node-level reroute and skip in the runner", { timeout: 20_000 }, () =>
 
   async function connectMcp(target: OrchestratorRunner) {
     const configManager = new ConfigManager({ userPath: join(root, "override.toml") });
-    const server = createOrchestratorMcpServer({ configManager, adapterRegistry: new AdapterRegistry(), runner: target, settleMs: 0 });
+    const server = createOrchestratorMcpServer({ configManager, adapterRegistry: hostFreeRegistry(), runner: target, settleMs: 0 });
     const client = new Client({ name: "node-reroute-skip", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);

@@ -13,6 +13,8 @@ import { fakeDeps, listed, makeWorld, write, type DiscoveryWorld } from "./helpe
 
 let world: DiscoveryWorld | undefined;
 const cleanups: string[] = [];
+/** Far above the production 45 ms hint budget, so a loaded CI runner cannot cut the file reads short. */
+const GENEROUS_OFFLINE_DEADLINE_MS = 2_000;
 afterEach(() => {
   if (world) rmSync(world.root, { recursive: true, force: true });
   world = undefined;
@@ -226,9 +228,10 @@ describe("doctor: offline discovery hints", () => {
   it("counts locally detected unconfigured models with zero subprocesses", async () => {
     const w = setup();
     write(join(w.home, ".pi/agent/models.json"), JSON.stringify({ providers: { ollama: { apiKey: "sk-LEAK", models: [{ id: "llama-local", name: "Llama" }, { id: "second" }] } } }));
-    const hints = await offlineDiscoveryHints(w.snapshot(), w.environment);
+    const hints = await offlineDiscoveryHints(w.snapshot(), { ...w.environment, offlineDeadlineMs: GENEROUS_OFFLINE_DEADLINE_MS });
     // The fixture catalog has two pi harnesses that share one ~/.pi directory, so each reports the same two models.
     expect(hints).toMatchObject({ mode: "offline", unconfigured_models: 4, disabled_models: 0 });
+    expect(hints.truncated).toBeUndefined();
     expect(hints.harnesses.map((entry) => `${entry.harness}:${entry.new_models}`).sort()).toEqual(["pi-alt:2", "pi:2"]);
     expect(JSON.stringify(hints)).not.toContain("sk-LEAK");
     expect(discoveryHintLine(hints)).toBe(`Discovery hint: 4 unconfigured models detected locally — run \`${CLI_NAME} models discover\` to review.`);
@@ -259,7 +262,7 @@ describe("doctor: offline discovery hints", () => {
     vi.stubEnv("ORCH_MODELS_PATH", join(fx.root, "models.toml"));
     const lines: string[] = [];
     vi.spyOn(console, "log").mockImplementation((line: unknown) => { lines.push(String(line)); });
-    await runDoctorCommand(args, fx.ctx);
+    await runDoctorCommand(args, fx.ctx, { discovery: { offlineDeadlineMs: GENEROUS_OFFLINE_DEADLINE_MS } });
     return lines.join("\n");
   }
 

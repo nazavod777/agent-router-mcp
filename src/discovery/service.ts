@@ -481,7 +481,9 @@ function countHarnessHints(counter: HintCounter, id: string, harness: HarnessCon
  * the moment its own read finishes, so one slow reader cannot cost the numbers of the harnesses that were quick.
  */
 export async function offlineDiscoveryHints(
-  config: DiscoveryConfig, environment: Partial<DiscoveryEnvironment> & { signal?: AbortSignal } = {}, deps: DiscoveryDeps = {},
+  config: DiscoveryConfig,
+  environment: Partial<DiscoveryEnvironment> & Pick<DiscoverModelsOptions, "offlineDeadlineMs" | "signal"> = {},
+  deps: DiscoveryDeps = {},
 ): Promise<DiscoveryHints> {
   const options: DiscoverModelsOptions = { mode: "offline", providers: "configured", offlineDeadlineMs: OFFLINE_HINT_DEADLINE_MS, ...environment };
   const harnesses: DiscoveryHints["harnesses"] = [];

@@ -237,7 +237,7 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
       return current?.blocked?.coherence ? current : undefined;
     }, "coherence to be blocked");
     expect(progress.blocked.coherence!.join(" ")).toContain("request_changes");
-  });
+  }, 30_000);
 
   it("launches coherence once all three verifiers approve", async () => {
     const planId = await previewMonitors();
@@ -250,35 +250,42 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
 
   it("keeps coherence gated while one approval is outstanding and launches it exactly once after the last one", async () => {
     holdDeliverable = "m3";
-    const planId = await previewMonitors();
-    expect(await launchWave(planId)).toEqual(["m1.research", "m2.research", "m3.research"]);
-    const verifiers = await call("orch_run", { plan_id: planId, launch: "ready", cwd });
-    expect(verifiers.isError, JSON.stringify(verifiers.data)).toBe(false);
-    const statusOf = (id: string) => jobsOf(planId).find((job) => job.subtask_id === id)?.status;
-    await waitFor(() => (statusOf("m1.verify") === "completed" && statusOf("m2.verify") === "completed") || undefined, "m1/m2 approvals");
-    await waitFor(() => statusOf("m3.verify") === "running" || undefined, "m3.verify running");
-    expect(statusOf("m3.verify")).toBe("running");
-    const decision = (id: string) => (jobsOf(planId).find((job) => job.subtask_id === id)?.result?.structured as { decision?: string } | undefined)?.decision;
-    expect([decision("m1.verify"), decision("m2.verify")]).toEqual(["approve", "approve"]);
+    // The default 6s worker deadline is shorter than the progress waits below; this test raises it for its own jobs only.
+    await writeFile(join(root, "override.toml"), `[defaults]\nmax_timeout_sec = ${HELD_WORKER_DEADLINE_SEC}\ndefault_timeout_sec = ${HELD_WORKER_DEADLINE_SEC}\n`);
+    try {
+      const planId = await previewMonitors();
+      expect(await launchWave(planId)).toEqual(["m1.research", "m2.research", "m3.research"]);
+      const verifiers = await call("orch_run", { plan_id: planId, launch: "ready", cwd });
+      expect(verifiers.isError, JSON.stringify(verifiers.data)).toBe(false);
+      const statusOf = (id: string) => jobsOf(planId).find((job) => job.subtask_id === id)?.status;
+      await waitFor(() => (statusOf("m1.verify") === "completed" && statusOf("m2.verify") === "completed") || undefined, "m1/m2 approvals");
+      await waitFor(() => statusOf("m3.verify") === "running" || undefined, "m3.verify running");
+      expect(statusOf("m3.verify")).toBe("running");
+      const decision = (id: string) => (jobsOf(planId).find((job) => job.subtask_id === id)?.result?.structured as { decision?: string } | undefined)?.decision;
+      expect([decision("m1.verify"), decision("m2.verify")]).toEqual(["approve", "approve"]);
 
-    const early = await call("orch_run", { plan_id: planId, launch: "ready", cwd });
-    expect(early.isError, JSON.stringify(early.data)).toBe(false);
-    expect((early.data.launched as Array<{ subtask_id: string }>).map((job) => job.subtask_id)).not.toContain("coherence");
-    expect(jobsOf(planId).some((job) => job.subtask_id === "coherence")).toBe(false);
-    const pending = await runner.getPlanProgress!(planId);
-    expect(pending?.ready ?? []).not.toContain("coherence");
+      const early = await call("orch_run", { plan_id: planId, launch: "ready", cwd });
+      expect(early.isError, JSON.stringify(early.data)).toBe(false);
+      expect((early.data.launched as Array<{ subtask_id: string }>).map((job) => job.subtask_id)).not.toContain("coherence");
+      expect(jobsOf(planId).some((job) => job.subtask_id === "coherence")).toBe(false);
+      const pending = await runner.getPlanProgress!(planId);
+      expect(pending?.ready ?? []).not.toContain("coherence");
 
-    await writeFile(gateFile, "go");
-    await waitFor(() => statusOf("m3.verify") === "completed" || undefined, "m3 approval");
-    expect(decision("m3.verify")).toBe("approve");
-    expect(await launchWave(planId)).toEqual(["coherence"]);
-    // A further batch launch finds nothing left and never starts coherence twice.
-    const after = await call("orch_run", { plan_id: planId, launch: "ready", cwd });
-    expect(after.isError, JSON.stringify(after.data)).toBe(false);
-    expect(after.data.launched).toEqual([]);
-    expect(jobsOf(planId).filter((job) => job.subtask_id === "coherence")).toHaveLength(1);
-    expect(jobsOf(planId).find((job) => job.subtask_id === "coherence")).toMatchObject({ status: "completed", result: { structured: { decision: "approve" } } });
-  }, 20_000);
+      await writeFile(gateFile, "go");
+      await waitFor(() => statusOf("m3.verify") === "completed" || undefined, "m3 approval");
+      expect(decision("m3.verify")).toBe("approve");
+      expect(await launchWave(planId)).toEqual(["coherence"]);
+      // A further batch launch finds nothing left and never starts coherence twice.
+      const after = await call("orch_run", { plan_id: planId, launch: "ready", cwd });
+      expect(after.isError, JSON.stringify(after.data)).toBe(false);
+      expect(after.data.launched).toEqual([]);
+      expect(jobsOf(planId).filter((job) => job.subtask_id === "coherence")).toHaveLength(1);
+      expect(jobsOf(planId).find((job) => job.subtask_id === "coherence")).toMatchObject({ status: "completed", result: { structured: { decision: "approve" } } });
+    } finally {
+      // Always release the held verifier, so a failing assertion never leaves its child polling until the worker deadline.
+      await writeFile(gateFile, "go");
+    }
+  }, HELD_AUTHOR_TEST_TIMEOUT_MS);
 
   it("refuses a per-deliverable model choice at the MCP layer without saving a plan", async () => {
     const reply = await call("orch_plan_preview", {

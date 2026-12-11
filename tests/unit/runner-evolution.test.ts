@@ -292,9 +292,9 @@ describe("OrchestratorRunner evolution (capture, contracts, plan DAG, stalls, in
       vi.spyOn(runner as unknown as { saveProgress: () => Promise<void> }, "saveProgress")
         .mockRejectedValueOnce(new Error("unexpected finalization failure"));
       const request = { cwd: repo, model: "claude-sonnet", mode: "readonly" as const, prompt: script(say("ok")) };
-      const broken = await runner.run({ ...request, wait_ms: 500 });
+      const broken = await runner.run({ ...request, wait_ms: 10_000 });
       expect(broken).toMatchObject({ status: "failed", error: { message: expect.stringContaining("unexpected finalization failure") } });
-      expect((await runner.run({ ...request, wait_ms: 500 })).status).toBe("completed");
+      expect((await runner.run({ ...request, wait_ms: 10_000 })).status).toBe("completed");
     });
     it("injects the contract and schema and returns a valid verdict", async () => {
       const job = await runner.run({

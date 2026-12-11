@@ -8,7 +8,7 @@ import {
 } from "../adapters/codex.js";
 import { AdapterRegistry } from "../adapters/registry.js";
 import { discoverAllCliLimits, type CliLimits } from "../config/cli-limits.js";
-import type { DiscoveryEnvironment, DiscoveryHints } from "../discovery/index.js";
+import type { DiscoverModelsOptions, DiscoveryEnvironment, DiscoveryHints } from "../discovery/index.js";
 import { DRIVER_METADATA, isStockBinary } from "../drivers.js";
 import { getStateDir } from "../config/paths.js";
 import { ConfigManager, type ConfigSnapshot } from "../config/resolver.js";
@@ -261,11 +261,14 @@ export interface DoctorOptions {
   pathEnv?: string;
   repoRoot?: string;
   /** Overrides what offline model discovery reads; by default it follows the install context (home, env, platform, cwd). */
-  discovery?: Partial<DiscoveryEnvironment>;
+  discovery?: DoctorDiscoveryOptions;
 }
 
+/** Internal/test-only discovery overrides: the environment plus the offline budget (production keeps its own default). */
+type DoctorDiscoveryOptions = Partial<DiscoveryEnvironment> & Pick<DiscoverModelsOptions, "offlineDeadlineMs">;
+
 /** Offline-only discovery summary; a failure here must never break `doctor`, so it simply yields no hint. */
-async function discoveryHints(config: ConfigSnapshot, environment: Partial<DiscoveryEnvironment> | undefined): Promise<DiscoveryHints | undefined> {
+async function discoveryHints(config: ConfigSnapshot, environment: DoctorDiscoveryOptions | undefined): Promise<DiscoveryHints | undefined> {
   try {
     // Loaded on demand so that nothing but `doctor` and `models` ever pulls in model discovery.
     const { offlineDiscoveryHints } = await import("../discovery/index.js");
