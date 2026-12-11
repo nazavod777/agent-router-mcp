@@ -461,6 +461,32 @@ describe("rankPoolCandidates ordering keys", () => {
     expect(rankedIds(input(mixed))).toEqual(["pool-ok"]);
   });
 
+  it("judges the adapter's effort aliases natively: `maximum` is max on Antigravity and Claude, `off` is low on Antigravity", () => {
+    for (const harness of ["antigravity", "claude"]) {
+      // `maximum` is the adapter's own spelling of max: a card that offers nothing else is never picked implicitly, and a card that
+      // offers a weaker effort next to it is picked at that one instead.
+      const only = onlyModels(["pool-alias"], customModel("pool-alias", { harness, efforts: ["maximum"], defaultEffort: "maximum" }));
+      expect(rankedIds(input(only)), harness).toEqual([]);
+      const stepsDown = onlyModels(["pool-alias"], customModel("pool-alias", { harness, efforts: ["maximum", "high"], defaultEffort: "maximum" }));
+      expect(rankPoolCandidates(input(stepsDown)).map((candidate) => [candidate.modelId, candidate.effort]), harness).toEqual([["pool-alias", "high"]]);
+    }
+    // Negative control: another driver passes `maximum` through unchanged (an opaque effort), so the pool does not treat it as max.
+    const codex = onlyModels(["pool-alias"], customModel("pool-alias", { efforts: ["maximum"], defaultEffort: "maximum" }));
+    expect(rankedIds(input(codex))).toEqual(["pool-alias"]);
+
+    // The ceiling and the floor judge `off` on Antigravity as the `low` it runs at (and on Codex as `off`).
+    const off = (harness: string) => onlyModels(["pool-alias"], customModel("pool-alias", { harness, efforts: ["off"], defaultEffort: "off" }));
+    expect(rankPoolCandidates(input(off("antigravity"))).map((candidate) => [candidate.effort, candidate.admission.effort])).toEqual([["off", "low"]]);
+    expect(rankPoolCandidates(input(off("codex"))).map((candidate) => [candidate.effort, candidate.admission.effort])).toEqual([["off", "off"]]);
+  });
+
+  it("holds an Antigravity `maximum` card to defaults.max_effort as max", () => {
+    const ceiling = 'max_effort = "high"';
+    const config = onlyModels(["pool-alias"], customModel("pool-alias", { harness: "antigravity", efforts: ["maximum", "medium"], defaultEffort: "maximum" }), ceiling);
+    // Stepping off `maximum` lands on the effort the ceiling allows.
+    expect(rankPoolCandidates(input(config)).map((candidate) => candidate.effort)).toEqual(["medium"]);
+  });
+
   it("returns undefined when no model is eligible", () => {
     const config = onlyModels(["pool-a"], customModel("pool-a"));
     expect(selectFromPool(input(config))?.modelId).toBe("pool-a");

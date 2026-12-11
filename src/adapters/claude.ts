@@ -115,6 +115,11 @@ const EFFORT_SYNONYMS: Record<string, string> = {
   maximum: "max",
 };
 
+/** The effort Claude really runs a route at; the adapter's argv and every routing decision share this one mapping. */
+export function claudeNativeEffort(effort: string): string {
+  return mapEffortWith(EFFORT_SYNONYMS, effort);
+}
+
 /**
  * Refuses `--mcp-config` in a write run whenever MCP isolation was requested (`inherit_mcp` is false) or the sandbox must hold
  * (`allow_unsandboxed_write` is not true): the flag would launch an MCP server process the run's policy never saw. The
@@ -1393,7 +1398,7 @@ export class ClaudeAdapter implements CliAdapter {
   };
 
   mapEffort(effort: string): string {
-    return mapEffortWith(EFFORT_SYNONYMS, effort);
+    return claudeNativeEffort(effort);
   }
 
   async probe(harnessId: string, harness: HarnessConfig, options: { timeoutMs?: number } = {}): Promise<HarnessHealth> {

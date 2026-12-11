@@ -35,6 +35,18 @@ export interface LedgerBudgetUsage extends PlanBudgetUsage {
    * different payload is detected.
    */
   admitted_request_ids?: Record<string, string | AdmittedRequest>;
+  /**
+   * Who admitted each job that has not been counted as finished yet, per job ID (bounded like `admitted_job_ids`). An admission is
+   * written before the job's node reservation and before its `meta.json`; when the admitting process dies in between, this owner is
+   * the only trace that proves the place in the budget (and the `client_request_id` mapped to the job) is held by nobody, so it
+   * can be given back (`rollbackDeadPlanAdmission`). An admission written before owners were kept has none and is never given back.
+   */
+  admission_owners?: Record<string, PlanAdmissionOwner>;
+}
+
+/** The process that admitted a job against the plan budget, as `lockOwnerIsDead` judges it, and when. */
+export interface PlanAdmissionOwner extends NodeReservationOwner {
+  admitted_at: string;
 }
 
 /** What a `client_request_id` was admitted as: the job, and (when the caller supplied one) a fingerprint of the request payload. */
@@ -93,7 +105,11 @@ export interface NodeReservation extends NodeReservationOwner {
   job_id: string;
   kind: "admission" | "reroute";
   reserved_at: string;
-  /** The node's state from before the reservation (never carrying a reservation of its own). */
+  /**
+   * The node's state from before the reservation (never carrying a reservation of its own). An attempt that was still running
+   * then keeps its `active_attempt` owner here, and its outcome is written here when it finishes while the node is still queued
+   * on this reservation (`settleSupersededAttempt`), so giving the reservation back restores what that attempt really is by then.
+   */
   previous_state: PlanNodeState;
   /** The node's saved route from before a caller reroute rewrote it. */
   previous_route?: Pick<PersistedPlanNode, "harness" | "model" | "effort" | "selection_source">;
@@ -479,6 +495,13 @@ const selectionSourceSchema = z.enum(["override", "route", "pool", "reroute", "p
 const savedRouteSchema = z.object({
   harness: z.string(), model: z.string(), effort: z.string(), selection_source: selectionSourceSchema.optional(),
 });
+const activeAttemptSchema = z.object({
+  job_id: z.string(),
+  pid: z.number().int(),
+  host_id: z.string(),
+  thread_id: z.number().optional(),
+  process_origin: z.number().optional(),
+});
 const stateSchema = settledStateSchema.extend({
   reservation: z.object({
     job_id: z.string(),
@@ -488,16 +511,12 @@ const stateSchema = settledStateSchema.extend({
     thread_id: z.number().optional(),
     process_origin: z.number().optional(),
     reserved_at: z.string(),
-    previous_state: settledStateSchema,
+    // The owner of an attempt that was still running when the reservation replaced it stays with the state to restore; a
+    // reservation written before that was kept simply carries none.
+    previous_state: settledStateSchema.extend({ active_attempt: activeAttemptSchema.optional() }),
     previous_route: savedRouteSchema.optional(),
   }).optional(),
-  active_attempt: z.object({
-    job_id: z.string(),
-    pid: z.number().int(),
-    host_id: z.string(),
-    thread_id: z.number().optional(),
-    process_origin: z.number().optional(),
-  }).optional(),
+  active_attempt: activeAttemptSchema.optional(),
 });
 
 /** Strict on values so a damaged `requires` fails the load instead of silently dropping a capability requirement. */
@@ -569,6 +588,13 @@ const budgetUsageSchema = z.object({
   first_admitted_job_id: z.string().optional(),
   admitted_timestamps: keyedSchema(z.string()).optional(),
   admitted_request_ids: keyedSchema(z.union([z.string(), z.object({ job_id: z.string(), fingerprint: z.string().optional() })])).optional(),
+  admission_owners: keyedSchema(z.object({
+    pid: z.number().int(),
+    host_id: z.string(),
+    thread_id: z.number().optional(),
+    process_origin: z.number().optional(),
+    admitted_at: z.string(),
+  })).optional(),
   admitted_jobs: nonNegativeNumber,
   admitted_job_ids: stringList,
   counted_job_ids: stringList,
@@ -755,22 +781,25 @@ function sanitizePlan(record: PersistedPlanRecord, extraSecrets: string[]): Pers
     if (node.approach_angle !== undefined) node.approach_angle = redact(node.approach_angle);
     if (node.acceptance !== undefined) node.acceptance = node.acceptance.map(redact);
     if (node.scope !== undefined) node.scope = node.scope.map(redact);
-    if (node.state.blocked_reason !== undefined) node.state.blocked_reason = redact(node.state.blocked_reason);
-    if (node.state.skip_reason !== undefined) {
-      node.state.skip_reason = truncateUtf8(redact(node.state.skip_reason), MAX_SKIP_REASON_BYTES).text;
-    }
-    if (node.state.touched_paths !== undefined) {
-      node.state.touched_paths = node.state.touched_paths.slice(0, MAX_NODE_TOUCHED_PATHS).map(redact);
-    }
-    if (node.state.shared_diff_excerpt !== undefined) {
-      node.state.shared_diff_excerpt = truncateUtf8(redact(node.state.shared_diff_excerpt), MAX_SHARED_DIFF_EXCERPT_BYTES).text;
-    }
+    sanitizeNodeState(node.state, redact);
+    // The state a reservation keeps to restore follows a replaced attempt that finishes meanwhile: it is redacted like the node's own.
+    if (node.state.reservation !== undefined) sanitizeNodeState(node.state.reservation.previous_state, redact);
   }
   for (const entry of plan.integrations ?? []) {
     if (entry.path !== undefined) entry.path = redact(entry.path);
     if (entry.verification?.summary !== undefined) entry.verification.summary = redact(entry.verification.summary);
   }
   return plan;
+}
+
+/** Redacts and bounds the free-text fields of one node state in place. */
+function sanitizeNodeState(state: PlanNodeState, redact: (text: string) => string): void {
+  if (state.blocked_reason !== undefined) state.blocked_reason = redact(state.blocked_reason);
+  if (state.skip_reason !== undefined) state.skip_reason = truncateUtf8(redact(state.skip_reason), MAX_SKIP_REASON_BYTES).text;
+  if (state.touched_paths !== undefined) state.touched_paths = state.touched_paths.slice(0, MAX_NODE_TOUCHED_PATHS).map(redact);
+  if (state.shared_diff_excerpt !== undefined) {
+    state.shared_diff_excerpt = truncateUtf8(redact(state.shared_diff_excerpt), MAX_SHARED_DIFF_EXCERPT_BYTES).text;
+  }
 }
 
 function sameFileVersion(a: Stats, b: Stats): boolean {
@@ -1123,63 +1152,129 @@ async function releaseReclaimGuard(guardPath: string, guard: { dev: number; ino:
   if (sameIdentity(onDisk, guard) && onDisk?.owner?.token === token) await unlink(guardPath).catch(() => undefined);
 }
 
-/** Deletes the lock only while it still is our file holding our token, never a lock another process took over. */
-async function releasePlanLock(lock: FileHandle, path: string, token: string): Promise<void> {
+/** The file a holder published at a lock path: with the holder's token, what proves the lock is still its own. */
+interface PublishedLockFile { dev: number; ino: number }
+
+/** Test seam of `withLedgerFileLock`: runs once the lock file was published, right before the holder verifies it still owns it. */
+export interface LockPublicationTestHooks { afterPublish?: () => Promise<void> }
+
+/** Whether the file at `path` is still the exact one this holder published, holding its token. */
+async function holdsPublishedLock(path: string, published: PublishedLockFile, token: string): Promise<boolean> {
+  const onDisk = await readPlanLock(path);
+  return sameIdentity(onDisk, published) && onDisk?.owner?.token === token;
+}
+
+/**
+ * Fallback publication for a filesystem without hard links: an exclusive create, then the owner record. The lock is owner-less
+ * between the two, which is safe only because such a filesystem cannot reclaim a lock at all (`publishReclaimGuard` fails closed
+ * there), and because the holder verifies the file is still its own before it enters. Returns undefined when the lock exists.
+ */
+async function createPlanLockInPlace(path: string, token: string): Promise<PublishedLockFile | undefined> {
+  let handle: FileHandle;
   try {
-    const [onDisk, mine] = await Promise.all([readPlanLock(path), lock.stat()]);
-    if (sameIdentity(onDisk, mine) && onDisk?.owner?.token === token) {
-      await unlink(path).catch(() => undefined);
+    handle = await open(path, "wx", 0o600);
+  } catch (error) {
+    if (hasCode(error, "EEXIST")) return undefined;
+    throw error;
+  }
+  try {
+    const info = await handle.stat();
+    const created = { dev: info.dev, ino: info.ino };
+    try {
+      await handle.writeFile(lockOwnerRecord(token));
+    } catch (writeError) {
+      // Only the file created here is removed: never a lock that replaced it meanwhile.
+      if (sameIdentity(await readPlanLock(path), created)) await unlink(path).catch(() => undefined);
+      throw writeError;
     }
+    return created;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Publishes the lock file atomically with its complete owner record already inside: the record is written to a private temporary
+ * file, which is then hard-linked into place (`link` fails with `EEXIST` while the lock exists). No contender ever sees an
+ * owner-less lock it could judge stale by age while its holder is merely paused between the create and the write. The record is
+ * not fsynced: a lock means nothing after the host restarts, and an empty one left by a power loss is reclaimed by age. Returns
+ * the published file's identity, or undefined when the lock exists.
+ */
+async function publishPlanLock(path: string, token: string): Promise<PublishedLockFile | undefined> {
+  const tempPath = `${path}.tmp.${process.pid}.${randomUUID()}`;
+  try {
+    const temp = await open(tempPath, "wx", 0o600);
+    let published: PublishedLockFile;
+    try {
+      await temp.writeFile(lockOwnerRecord(token));
+      const info = await temp.stat();
+      published = { dev: info.dev, ino: info.ino };
+    } finally {
+      await temp.close();
+    }
+    try {
+      await link(tempPath, path);
+      return published;
+    } catch (error) {
+      if (hasCode(error, "EEXIST")) return undefined;
+      if (!LINK_UNSUPPORTED_CODES.some((code) => hasCode(error, code))) throw error;
+    }
+  } finally {
+    await unlink(tempPath).catch(() => undefined);
+  }
+  return createPlanLockInPlace(path, token);
+}
+
+/** Deletes the lock only while it still is the file this holder published, holding its token: never a lock another process took over. */
+async function releasePlanLock(path: string, published: PublishedLockFile, token: string): Promise<void> {
+  try {
+    if (await holdsPublishedLock(path, published, token)) await unlink(path).catch(() => undefined);
   } catch {
     // The lock is already gone or was replaced; nothing of ours is left to delete.
-  } finally {
-    await lock.close().catch(() => undefined);
   }
 }
 
 /**
- * Creates the lock file exclusively, reclaiming stale locks and backing off (with jitter) until `deadline`. On timeout it
- * throws `Timed out waiting for the <lockDescription>.`.
+ * Publishes the lock file (see `publishPlanLock`), reclaiming stale locks and backing off (with jitter) until `deadline`. The
+ * lock is held only once the published file is verified to still be this holder's: a holder whose lock was taken over before it
+ * entered never enters (and never deletes the replacement); it contends again. On timeout it throws
+ * `Timed out waiting for the <lockDescription>.`.
  */
-async function acquirePlanLock(path: string, token: string, deadline: number, lockDescription: string): Promise<FileHandle> {
+async function acquirePlanLock(
+  path: string, token: string, deadline: number, lockDescription: string, hooks: LockPublicationTestHooks,
+): Promise<PublishedLockFile> {
   let delay = LOCK_BACKOFF_MIN_MS;
   for (;;) {
-    try {
-      const lock = await open(path, "wx", 0o600);
-      try {
-        await lock.writeFile(lockOwnerRecord(token));
-      } catch (writeError) {
-        await lock.close();
-        await unlink(path).catch(() => undefined);
-        throw writeError;
-      }
-      return lock;
-    } catch (error) {
-      if (!hasCode(error, "EEXIST")) throw error;
+    const published = await publishPlanLock(path, token);
+    if (published !== undefined) {
+      await hooks.afterPublish?.();
+      if (await holdsPublishedLock(path, published, token)) return published;
+    } else {
       const stale = staleLockIdentity(await readPlanLock(path));
       if (stale && await reclaimStalePlanLock(path, stale)) continue;
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new Error(`Timed out waiting for the ${lockDescription}.`);
-      await sleep(Math.min(remaining, delay * (0.5 + Math.random() / 2)));
-      delay = Math.min(LOCK_BACKOFF_MAX_MS, delay * 2);
     }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new Error(`Timed out waiting for the ${lockDescription}.`);
+    await sleep(Math.min(remaining, delay * (0.5 + Math.random() / 2)));
+    delay = Math.min(LOCK_BACKOFF_MAX_MS, delay * 2);
   }
 }
 
 /**
- * Runs `action` while holding the interprocess lock file `lockPath` (exclusive `wx` create, owner PID and token inside,
- * stale-lock reclaim, jittered backoff). The caller creates the lock directory and queues in-process writers itself. On
- * timeout after `waitMs` it throws `Timed out waiting for the <lockDescription>.`.
+ * Runs `action` while holding the interprocess lock file `lockPath` (published atomically with the owner PID and token inside,
+ * ownership verified before `action` runs and again before the lock is deleted, stale-lock reclaim, jittered backoff). The
+ * caller creates the lock directory and queues in-process writers itself. On timeout after `waitMs` it throws
+ * `Timed out waiting for the <lockDescription>.`.
  */
 export async function withLedgerFileLock<T>(
-  lockPath: string, waitMs: number, lockDescription: string, action: () => Promise<T>,
+  lockPath: string, waitMs: number, lockDescription: string, action: () => Promise<T>, hooks: LockPublicationTestHooks = {},
 ): Promise<T> {
   const token = randomUUID();
-  const lock = await acquirePlanLock(lockPath, token, performance.now() + waitMs, lockDescription);
+  const published = await acquirePlanLock(lockPath, token, performance.now() + waitMs, lockDescription, hooks);
   try {
     return await action();
   } finally {
-    await releasePlanLock(lock, lockPath, token);
+    await releasePlanLock(lockPath, published, token);
   }
 }
 
@@ -1382,6 +1477,9 @@ function boundAdmissionBookkeeping(usage: LedgerBudgetUsage): void {
   if (usage.admitted_timestamps !== undefined) {
     for (const key of Object.keys(usage.admitted_timestamps)) if (!admitted.has(key)) delete usage.admitted_timestamps[key];
   }
+  if (usage.admission_owners !== undefined) {
+    for (const key of Object.keys(usage.admission_owners)) if (!admitted.has(key)) delete usage.admission_owners[key];
+  }
   if (usage.admitted_request_ids !== undefined) {
     const recent = new Set(usage.admitted_job_ids.slice(-MAX_BUDGET_REQUEST_IDS));
     for (const key of Object.keys(usage.admitted_request_ids)) {
@@ -1408,6 +1506,7 @@ function releaseBudgetAdmission(plan: PersistedPlanRecord, jobId: string): PlanA
   usage.admitted_job_ids = usage.admitted_job_ids.filter((id) => id !== jobId);
   usage.admitted_jobs = Math.max(0, usage.admitted_jobs - 1);
   if (timestamps !== undefined) delete timestamps[jobId];
+  if (usage.admission_owners !== undefined) delete usage.admission_owners[jobId];
   const requestIds = usage.admitted_request_ids;
   if (requestIds !== undefined) {
     for (const key of Object.keys(requestIds)) if (admittedRequestOf(requestIds[key])?.job_id === jobId) delete requestIds[key];
@@ -1581,10 +1680,44 @@ export function currentReservationOwner(): NodeReservationOwner {
   return { pid: process.pid, host_id: currentHostId(), thread_id: threadId, process_origin: PROCESS_ORIGIN };
 }
 
-/** A node's state without its reservation or active-attempt marker: what a reservation keeps to restore, and what a settled node carries. */
-function withoutReservation(state: PlanNodeState): PlanNodeState {
-  const { reservation: _reservation, active_attempt: _active, ...settled } = state;
-  return settled;
+/**
+ * What a reservation keeps to restore: the node's state without a reservation of its own. The owner of an attempt that is still
+ * running stays with it (a stale marker of any other state is dropped), so a restored running attempt holds the node exactly as
+ * it did before the reservation replaced it.
+ */
+function reservedPreviousState(state: PlanNodeState): PlanNodeState {
+  const { reservation: _reservation, active_attempt: active, ...settled } = state;
+  return state.status === "running" && active !== undefined && active.job_id === state.latest_job_id
+    ? { ...settled, active_attempt: active } : settled;
+}
+
+/**
+ * The state a given-back reservation restores. The reservation's own `previous_state` is authoritative while the node is still
+ * queued on it: unlike the caller's `snapshot` (taken when the node was reserved), it follows the replaced attempt, which may
+ * have finished since. Only the snapshot still carries a dead owner's reservation the given-back one had replaced; that comes
+ * back with the state while the node is still queued on it, so it can still be rolled back. Without a reservation (a node saved
+ * before reservations existed) the snapshot is all there is.
+ */
+function releasedReservationState(state: PlanNodeState, jobId: string, snapshot: PlanNodeState): PlanNodeState {
+  const reservation = liveReservation(state);
+  if (reservation === undefined || reservation.job_id !== jobId) return snapshot;
+  const previous = reservation.previous_state;
+  const replaced = snapshot.reservation;
+  return replaced !== undefined && previous.status === "queued" && previous.latest_job_id === replaced.job_id
+    ? { ...previous, reservation: replaced } : previous;
+}
+
+/**
+ * Settles an attempt that a queued reservation replaced as the node's latest: `update` (the finished job's own transition, which
+ * answers only for the attempt it belongs to) is applied to the state the reservation keeps to restore, so a rollback of the
+ * reservation never resurrects a finished attempt as `running`. Returns whether the kept state changed.
+ */
+function settleSupersededAttempt(state: PlanNodeState, update: (state: PlanNodeState) => PlanNodeState | undefined): boolean {
+  const reservation = liveReservation(state);
+  const next = reservation && update(reservation.previous_state);
+  if (!reservation || !next) return false;
+  reservation.previous_state = reservedPreviousState({ ...next, updated_at: new Date().toISOString() });
+  return true;
 }
 
 /**
@@ -1657,9 +1790,12 @@ function nodeReservation(
   kind: NodeReservation["kind"], jobId: string, owner: NodeReservationOwner | undefined, previous: PlanNodeState,
   previousRoute?: NodeReservation["previous_route"],
 ): NodeReservation {
+  // A holder that confirms its own reservation keeps what that reservation replaced, never its own queued state.
+  const confirmed = liveReservation(previous);
+  const replaced = confirmed?.job_id === jobId ? confirmed.previous_state : reservedPreviousState(previous);
   return {
     job_id: jobId, kind, ...(owner ?? currentReservationOwner()), reserved_at: new Date().toISOString(),
-    previous_state: structuredClone(withoutReservation(previous)),
+    previous_state: structuredClone(replaced),
     ...(previousRoute !== undefined ? { previous_route: previousRoute } : {}),
   };
 }
@@ -1757,8 +1893,16 @@ export interface PlanAdmissionOptions {
    * with `idempotency_conflict` instead of being counted as the same request.
    */
   requestFingerprint?: string;
+  /** Who admits; defaults to this process. */
+  owner?: NodeReservationOwner;
   /** Test clock; by default the time is sampled inside the ledger lock. */
   nowMs?: number;
+}
+
+/** Outcome of `rollbackDeadPlanAdmission`; the halt fields say what giving the dead admission back lifted. */
+export interface DeadAdmissionRollbackResult extends PlanAdmissionRollbackResult {
+  /** The dead owner's place in the plan budget (and every `client_request_id` mapped to its job) was given back. */
+  released: boolean;
 }
 
 /** Result of `rollbackPlanAdmission`: what the rollback lifted. Callers that only need the rollback may ignore it. */
@@ -2301,7 +2445,7 @@ export class PlanLedger {
     await this.editPlanLocked<void>(planId, undefined, (plan) => {
       const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
       if (!node || node.state.latest_job_id !== jobId || node.state.status !== "queued") return { result: undefined, changed: false };
-      restoreReservedNode(node, snapshot.state, snapshot.route);
+      restoreReservedNode(node, releasedReservationState(node.state, jobId, snapshot.state), snapshot.route);
       return { result: undefined, changed: true };
     });
   }
@@ -2354,12 +2498,16 @@ export class PlanLedger {
     });
   }
 
-  /** Gives a node admission back when the run was refused before its job was queued; a no-op once another attempt owns the node. */
+  /**
+   * Gives a node admission back when the run was refused before its job was queued; a no-op once another attempt owns the node.
+   * What comes back is the replaced attempt as it is NOW (`releasedReservationState`): a running attempt a `fresh` start replaced
+   * returns with its owner, and one that finished meanwhile returns finished, never as the `running` it was when `snapshot` was taken.
+   */
   async releaseNodeAdmission(planId: string, subtaskId: string, jobId: string, snapshot: PlanNodeState): Promise<void> {
     await this.editPlanLocked<void>(planId, undefined, (plan) => {
       const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
       if (!node || node.state.latest_job_id !== jobId || node.state.status !== "queued") return { result: undefined, changed: false };
-      restoreReservedNode(node, snapshot, undefined);
+      restoreReservedNode(node, releasedReservationState(node.state, jobId, snapshot), undefined);
       return { result: undefined, changed: true };
     });
   }
@@ -2571,6 +2719,11 @@ export class PlanLedger {
       usage.admitted_jobs += 1;
       usage.admitted_job_ids = appendBounded(usage.admitted_job_ids, opts.jobId, MAX_BUDGET_JOB_IDS);
       setOwn(usage.admitted_timestamps ??= Object.create(null) as Record<string, string>, opts.jobId, admittedAt);
+      // Written with the count itself: neither a node reservation nor a job record exists yet, so this is what lets the next
+      // admission give the place back when this process dies before either is written.
+      setOwn(usage.admission_owners ??= Object.create(null) as Record<string, PlanAdmissionOwner>, opts.jobId, {
+        ...(opts.owner ?? currentReservationOwner()), admitted_at: admittedAt,
+      });
       if (requestId !== undefined) {
         const entry: AdmittedRequest = { job_id: opts.jobId, ...(opts.requestFingerprint !== undefined ? { fingerprint: opts.requestFingerprint } : {}) };
         setOwn(usage.admitted_request_ids ??= Object.create(null) as Record<string, string | AdmittedRequest>, requestId, entry);
@@ -2619,6 +2772,28 @@ export class PlanLedger {
   }
 
   /**
+   * Gives back the budget admission of `jobId` when the process that admitted it is proven gone (`lockOwnerIsDead`) and the job
+   * never came to exist (the caller verified that it has no `meta.json`): the admission is written before the node reservation and
+   * before the job record, so a process that dies right after it leaves a counted job nobody will ever run, and every retry of its
+   * `client_request_id` answered with a job that does not exist. Judged under the plan lock. Left alone: an admission without a
+   * recorded owner (written before owners were kept), a live or remote owner's, one already counted as finished, and one a node is
+   * still queued or running on (the node's own recovery, `rollbackDeadNodeReservation`, gives that one back with the node).
+   */
+  async rollbackDeadPlanAdmission(planId: string, jobId: string): Promise<DeadAdmissionRollbackResult> {
+    const untouched: DeadAdmissionRollbackResult = { released: false, cleared_halt: false, restored_auto_advance: false };
+    return this.editPlanLocked<DeadAdmissionRollbackResult>(planId, untouched, (plan) => {
+      const usage = plan.budget_usage;
+      const owners = usage?.admission_owners;
+      const owner = owners !== undefined && Object.hasOwn(owners, jobId) ? owners[jobId] : undefined;
+      if (!usage || !owner || !lockOwnerIsDead(owner) || usage.counted_job_ids.includes(jobId)) return { result: untouched, changed: false };
+      const heldByNode = Object.values(plan.nodes).some(({ state }) =>
+        latestJobId(state) === jobId && (state.status === "queued" || state.status === "running"));
+      const released = heldByNode ? undefined : releaseBudgetAdmission(plan, jobId);
+      return released ? { result: { released: true, ...released }, changed: true } : { result: untouched, changed: false };
+    });
+  }
+
+  /**
    * Records what a terminal job used, once per job ID, and runs the circuit breaker: `kill_after_consecutive_failures` failures in
    * a row (a failed or timed-out job whose error is not a throttle; a completed job resets the count; a cancelled job changes
    * nothing) halt the plan, as does a budget that reached 100%. Cost is best effort: a job without a reported cost is counted in
@@ -2647,6 +2822,8 @@ export class PlanLedger {
       const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
       const next = node && node.state.status !== "skipped" ? update(node.state) : undefined;
       if (node && next) node.state = { ...next, updated_at: new Date().toISOString() };
+      // A newer attempt is queued on the node: the finished one settles in the state that attempt's reservation would restore.
+      else if (node) settleSupersededAttempt(node.state, update);
       settled = { node_updated: Boolean(node && next), usage: this.applyTerminalUsage(plan, usage).result };
     }, extraSecrets, interrupted !== undefined);
     return stored ? settled : undefined;
@@ -2668,6 +2845,8 @@ export class PlanLedger {
       const usage = plan.budget_usage ??= emptyBudgetUsage();
       if (usage.counted_job_ids.includes(opts.jobId)) return { result: current(), changed: false };
       usage.counted_job_ids = appendBounded(usage.counted_job_ids, opts.jobId, MAX_BUDGET_JOB_IDS);
+      // A counted job ran: its admission is spent for good, and nothing is left for an owner to prove.
+      if (usage.admission_owners !== undefined) delete usage.admission_owners[opts.jobId];
       if (typeof opts.outputTokens === "number" && Number.isFinite(opts.outputTokens) && opts.outputTokens >= 0) {
         usage.output_tokens = addOutputTokens(usage.output_tokens, opts.outputTokens);
         usage.jobs_with_output_tokens = (usage.jobs_with_output_tokens ?? 0) + 1;
@@ -2921,8 +3100,14 @@ function applyInterruptedJobReconcile(
   const node = subtaskId !== undefined && Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
   if (!node) return false;
   // F9 (R2): a newer attempt replacing the node's latest job never traps the interrupted job's review holds: they are given
-  // back before the latest-attempt check (the node itself is left alone).
-  if (latestJobId(node.state) !== record.job_id) return releaseJobReviewHolds(plan, record.job_id, maxRounds);
+  // back before the latest-attempt check (the node itself is left alone). While that newer attempt is only queued on its
+  // reservation, the interrupted one fails in the state the reservation would restore, so a rollback never revives it as active.
+  if (latestJobId(node.state) !== record.job_id) {
+    const superseded = settleSupersededAttempt(node.state, (previous) =>
+      latestJobId(previous) === record.job_id && (previous.status === "queued" || previous.status === "running")
+        ? { ...previous, status: "failed" } : undefined);
+    return releaseJobReviewHolds(plan, record.job_id, maxRounds) || superseded;
+  }
   if (node.state.status !== undefined && node.state.status !== "queued" && node.state.status !== "running") return false;
   node.state = { ...node.state, status: "failed", updated_at: record.finished_at ?? new Date().toISOString() };
   releaseJobReviewHolds(plan, record.job_id, maxRounds);

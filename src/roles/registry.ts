@@ -24,10 +24,7 @@ export interface RoleDefinition {
 
 /** Roles that deliver a verdict or audit: a weak or rushed model there silently passes defects. */
 const VERDICT_FLOOR: RoleQualityFloor = { minTier: "deep", minEffort: "medium", checkAvoidFor: true };
-/**
- * Advisory deep roles: only a model whose card says to avoid the role is flagged. No tier or effort floor, so cheap or fast
- * presets that route these roles to lighter models for diversity stay quiet.
- */
+/** Advisory deep roles: only a model whose card says to avoid the role is flagged. No tier or effort floor applies. */
 const ADVISORY_FLOOR: RoleQualityFloor = { checkAvoidFor: true };
 
 const definitions = {

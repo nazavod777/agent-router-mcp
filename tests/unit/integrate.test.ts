@@ -2,11 +2,16 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { threadId } from "node:worker_threads";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { classifiedFailure } from "../../src/adapters/probe-utils.js";
 import type { CliAdapter } from "../../src/adapters/types.js";
 import { ConfigManager } from "../../src/config/resolver.js";
+import * as quarantineStore from "../../src/runtime/checkout-quarantine.js";
+import { acquireCheckoutLease, QUARANTINE_FILE_NAME, releaseCheckoutLease } from "../../src/runtime/checkout-quarantine.js";
+// (the namespace import above is only for spying on the store's reads)
 import { isolatedGitEnvironment } from "../../src/runtime/guard.js";
+import { currentHostId } from "../../src/runtime/job-store.js";
 import {
   applyIntegration, buildBlindJudgeBundle, checkIntegration, discardCandidates, stageIntegration,
   type IntegrationCandidate,
@@ -354,6 +359,87 @@ describe("candidate integration", () => {
       .rejects.toMatchObject({ code: "TARGET_DIRTY" });
     expect(await readFile(join(repo, "alpha.txt"), "utf8")).toBe("local alpha\n");
     expect(await readFile(join(staged.path, "alpha.txt"), "utf8")).toBe("candidate alpha\n");
+  });
+
+  it("judges the target only inside the caller's claim, so a write that ended right before the claim was granted is never applied over", async () => {
+    const alpha = await editCandidate("alpha-job", "alpha.txt", "candidate alpha\n");
+    const staged = await stage([alpha]);
+    const head = git(repo, "rev-parse", "HEAD");
+    const order: string[] = [];
+    // The claim is the caller's exclusive hold on the target. `beforeWork` is a writer that finished while the apply waited for it.
+    const applyAfter = (beforeWork: () => Promise<void>) => applyIntegration({
+      ...targetOptions(), stagedWorktree: staged.worktree, allowApply: true, requireVerifiedBase: true,
+      guardTarget: async (work) => {
+        order.push("claimed");
+        await beforeWork();
+        try {
+          return await work({ unconfirmed: () => order.push("unconfirmed") });
+        } finally {
+          order.push("released");
+        }
+      },
+    });
+
+    // An edit at a staged path: the working-state check runs inside the claim and sees it.
+    await expect(applyAfter(() => writeFile(join(repo, "alpha.txt"), "written before the claim\n"))).rejects.toMatchObject({ code: "TARGET_DIRTY" });
+    expect(await readFile(join(repo, "alpha.txt"), "utf8")).toBe("written before the claim\n");
+    await writeFile(join(repo, "alpha.txt"), "base alpha\n");
+    // A moved HEAD: the verified-base check runs inside the claim too.
+    await expect(applyAfter(async () => { git(repo, "commit", "--no-gpg-sign", "--allow-empty", "-qm", "Moved"); }))
+      .rejects.toMatchObject({ code: "VERIFICATION_REQUIRED" });
+    expect(await readFile(join(repo, "alpha.txt"), "utf8")).toBe("base alpha\n");
+    expect(order).toEqual(["claimed", "released", "claimed", "released"]);
+
+    // Negative control: an untouched target is applied, and the claim is given back after Git wrote, with nothing unconfirmed.
+    git(repo, "reset", "-q", "--soft", head);
+    order.length = 0;
+    await expect(applyAfter(async () => {})).resolves.toMatchObject({ applied: true, changed_files: ["alpha.txt"] });
+    expect(order).toEqual(["claimed", "released"]);
+    expect(await readFile(join(repo, "alpha.txt"), "utf8")).toBe("candidate alpha\n");
+  });
+
+  it("never looks at or writes the target when the caller's claim on it is refused", async () => {
+    const alpha = await editCandidate("alpha-job", "alpha.txt", "candidate alpha\n");
+    const staged = await stage([alpha]);
+    const work = vi.fn();
+    await expect(applyIntegration({
+      ...targetOptions(), stagedWorktree: staged.worktree, allowApply: true,
+      guardTarget: async () => {
+        work();
+        throw Object.assign(new Error("fixture: the target is held"), { code: "CHECKOUT_QUARANTINED" });
+      },
+    })).rejects.toMatchObject({ code: "CHECKOUT_QUARANTINED" });
+    expect(work).toHaveBeenCalledTimes(1);
+    expect(await readFile(join(repo, "alpha.txt"), "utf8")).toBe("base alpha\n");
+  });
+
+  it("keeps a worktree whose removal claim is refused, on discard and on apply with cleanup, and still removes the others", async () => {
+    const alpha = await editCandidate("alpha-job", "alpha.txt", "candidate alpha\n");
+    const beta = await editCandidate("beta-job", "beta.txt", "candidate beta\n");
+    const refusal = "fixture: held by a live writer lease";
+    const claimed: string[] = [];
+    // The claim on alpha's worktree is refused (a writer of another runner holds it); every other claim is granted.
+    const guardRemoval = async <T>(candidate: IntegrationCandidate, remove: () => Promise<T>): Promise<T> => {
+      if (candidate.job_id === alpha.job_id) throw new Error(refusal);
+      claimed.push(candidate.job_id);
+      return remove();
+    };
+
+    await expect(discardCandidates({ gitCommonDir, worktreesDir, locksDir, candidates: [alpha, beta], guardRemoval })).resolves.toEqual({
+      results: [{ job_id: alpha.job_id, removed: false, reason: refusal }, { job_id: beta.job_id, removed: true }],
+    });
+    expect(claimed).toEqual([beta.job_id]);
+    expect(await readFile(join(alpha.worktree.path, "alpha.txt"), "utf8")).toBe("candidate alpha\n");
+    await expect(stat(beta.worktree.path)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const staged = await stage([alpha]);
+    const applied = await applyIntegration({
+      ...targetOptions(), stagedWorktree: staged.worktree, sourceCandidates: [alpha], allowApply: true, cleanup: true, guardRemoval,
+    });
+    expect(applied).toMatchObject({ applied: true, cleaned_job_ids: [staged.integration_id], cleanup_warnings: [`${alpha.job_id}: ${refusal}`] });
+    expect(await readFile(join(repo, "alpha.txt"), "utf8")).toBe("candidate alpha\n");
+    expect(await readFile(join(alpha.worktree.path, "alpha.txt"), "utf8")).toBe("candidate alpha\n");
+    await expect(stat(staged.path)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("refuses to apply when writes to the target are disabled", async () => {
@@ -1062,6 +1148,53 @@ describe("integration gates and tournament winners (runner)", () => {
       ...GATE_BLOCKED, details: { job_id: elsewhere.job_id, inherited_gate: true, origin_job_id: author.job_id, missing_gate: "review", reason: "gate_node_missing" },
     });
     await expect(stat(join(repo, "feature.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+  }, RUNNER_TEST_MS);
+
+  it("judges a source worktree's quarantine and peer lease from one settled snapshot, whether the peer's owner is live or dead", async () => {
+    runner.savePlan(reviewedPlan("peer-lease"));
+    const docs = await runner.run({ plan_id: "peer-lease", subtask_id: "docs" });
+    const key = await realpath(docs.worktree!.path);
+    const claim = { key, git: true, job_id: "job-peer" };
+    const settledReads = vi.spyOn(quarantineStore, "readSettledCheckoutState");
+    const separateReads = [
+      vi.spyOn(quarantineStore, "listCheckoutQuarantines"), vi.spyOn(quarantineStore, "findConflictingLease"),
+      vi.spyOn(quarantineStore, "listCheckoutLeases"),
+    ];
+    const storeFile = join(root, QUARANTINE_FILE_NAME);
+    const check = () => runner.integrate({ action: "check", job_ids: [docs.job_id] });
+    // Negative control: nothing holds the worktree.
+    expect(await check()).toMatchObject({ check: { ok: true } });
+
+    // A peer runner that is alive holds a lease on it: refused as leased, and not as a quarantine.
+    await acquireCheckoutLease(root, claim);
+    settledReads.mockClear();
+    const leased = { code: "CHECKOUT_QUARANTINED", retryable: true, details: { writer_lease_held: true, live_writer_job_id: "job-peer" } };
+    await expect(check()).rejects.toMatchObject(leased);
+    await expect(runner.integrate({ action: "stage", job_ids: [docs.job_id] })).rejects.toMatchObject(leased);
+    expect(settledReads).toHaveBeenCalledTimes(2);
+
+    // The same peer dies: its lease is read as a quarantine in that same snapshot, never as neither.
+    await releaseCheckoutLease(root, key, "job-peer");
+    await acquireCheckoutLease(root, claim, { owner: { pid: process.pid, host_id: currentHostId(), thread_id: threadId, process_origin: 1 } });
+    const quarantined = { code: "CHECKOUT_QUARANTINED", retryable: false, details: { quarantined_job_id: "job-peer", checkout_key: key } };
+    await expect(check()).rejects.toMatchObject(quarantined);
+    expect(JSON.parse(await readFile(storeFile, "utf8"))).toMatchObject({ entries: [{ job_id: "job-peer", key }], leases: [] });
+    // It stays refused (and as a quarantine) for every action, until the operator clears it.
+    await expect(runner.integrate({ action: "stage", job_ids: [docs.job_id] })).rejects.toMatchObject(quarantined);
+    await expect(check()).rejects.toMatchObject(quarantined);
+    // Each admission read the store once through the settled snapshot, and through nothing else.
+    expect(settledReads).toHaveBeenCalledTimes(5);
+    for (const read of separateReads) expect(read).not.toHaveBeenCalled();
+
+    // A dead owner's lease the store never promoted before is refused by the integration itself.
+    await rm(storeFile);
+    await writeFile(storeFile, JSON.stringify({
+      version: 1, entries: [], leases: [{
+        ...claim, pid: process.pid, host_id: currentHostId(), thread_id: threadId, process_origin: 1, acquired_at: "2001-01-01T00:00:00.000Z",
+      }],
+    }));
+    await expect(runner.integrate({ action: "stage", job_ids: [docs.job_id] })).rejects.toMatchObject(quarantined);
+    expect(JSON.parse(await readFile(storeFile, "utf8"))).toMatchObject({ entries: [{ job_id: "job-peer" }], leases: [] });
   }, RUNNER_TEST_MS);
 
   it("fails closed when the provenance of a continuation cannot be read, and rebuilds it for a record saved without it", async () => {

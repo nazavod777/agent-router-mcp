@@ -1773,6 +1773,44 @@ describe("route admission on the effort an Antigravity model name pins", () => {
     expect(explicitPinned).not.toHaveProperty("launchable");
   });
 
+  it("judges the adapter's effort aliases natively: `maximum` is max (Antigravity, Claude) and `off` is low (Antigravity)", async () => {
+    const architecture = { id: "a", title: "Design", task_type: "architecture" } as const;
+    const withEfforts = async (modelId: string, efforts: string[], defaults = ""): Promise<ConfigSnapshot> => {
+      const config = await pinnedConfig("medium", defaults);
+      config.models[NEON] = { ...config.models[NEON], cli_model: "gemini-4-neon", efforts: ["medium"], default_effort: "medium" };
+      config.models[modelId] = { ...config.models[modelId], efforts, default_effort: efforts[0] };
+      return onlyEnabled(config, modelId);
+    };
+    for (const modelId of [NEON, "claude-opus-5-5"]) {
+      // Held to defaults.max_effort as the max it runs at, and reported as the native effort.
+      const [capped] = buildPlanPreview({
+        config: await withEfforts(modelId, ["maximum", "medium"], 'max_effort = "medium"'),
+        subtasks: [{ ...architecture, model: modelId, effort: "maximum" }],
+      }).items;
+      expect(capped, modelId).toMatchObject({
+        effort: "maximum", native_effort: "max", launchable: false, blocked_reason: "CAPABILITY_MISMATCH", missing_capabilities: ["policy:max_effort"],
+      });
+      // Never an implicit pick: a card whose only effort is `maximum` is blocked, not launched at max...
+      const [implicit] = buildPlanPreview({ config: await withEfforts(modelId, ["maximum"]), subtasks: [architecture] }).items;
+      expect(implicit, modelId).toMatchObject({
+        model: modelId, native_effort: "max", selection_source: "pool", launchable: false, missing_capabilities: ["implicit_effort:max"],
+      });
+      // ...while the caller's own explicit choice of that effort still works.
+      const [explicit] = buildPlanPreview({
+        config: await withEfforts(modelId, ["maximum"]), subtasks: [{ ...architecture, model: modelId, effort: "maximum" }],
+      }).items;
+      expect(explicit, modelId).toMatchObject({ native_effort: "max", selection_source: "override" });
+      expect(explicit).not.toHaveProperty("launchable");
+    }
+    // `off` on Antigravity runs at low, so a verdict role's medium floor is judged on low.
+    const [off] = buildPlanPreview({
+      config: await withEfforts(NEON, ["off", "medium"]), subtasks: [{ id: "a", title: "Audit", task_type: "review", model: NEON, effort: "off" }],
+    }).items;
+    expect(off).toMatchObject({
+      effort: "off", native_effort: "low", launchable: false, missing_capabilities: [expect.stringContaining("role_floor: effort low below medium")],
+    });
+  });
+
   it("refuses a pinned low suffix on a verdict role below its medium floor, whatever effort the row names", async () => {
     const config = await pinnedConfig("low");
     const [row] = buildPlanPreview({ config, subtasks: [{ id: "a", title: "Audit", task_type: "review", model: NEON, effort: "high" }] }).items;

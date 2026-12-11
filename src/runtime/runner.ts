@@ -29,7 +29,7 @@ import {
   type ArtifactInputEdge,
   type PlanPreviewResult, type PlanTournamentGroup,
 } from "../planner/preview.js";
-import { admitRoute, nativeRouteEffort, policyCappedEffort } from "../planner/admission.js";
+import { admitRoute, IMPLICIT_MAX_CAPABILITY, isMaxEffort, nativeRouteEffort } from "../planner/admission.js";
 import { activeDegradation, resolvePoolEffort, selectFromPool } from "../planner/pool.js";
 import {
   buildAccessRemediation, envelopeSatisfiesRequirements, normalizeRequirements, requirementsMatchSaved, resolveExecutionEnvelope,
@@ -55,9 +55,10 @@ import {
   formatCheckpointForHandoff, MAX_DIFF_EXCERPT_BYTES, MAX_LIVE_TARGET_BYTES, MAX_TARGET_BYTES, neutralizeTags, sanitizeCheckpoint, sanitizeProgressStep,
 } from "./checkpoint.js";
 import {
-  acquireCheckoutLease, CheckoutLeaseConflictError, CheckoutQuarantineConflictError, checkoutKeysConflict, listCheckoutQuarantines, noteCheckoutLeaseWriter,
-  promoteLeaseToQuarantine, recordCheckoutQuarantine, releaseCheckoutLease, withCheckoutGuard, type CheckoutLockKind,
-  type CheckoutLease, type CheckoutQuarantineEntry, type CheckoutRef,
+  acquireCheckoutLease, CheckoutLeaseConflictError, CheckoutQuarantineConflictError, checkoutKeysConflict,
+  listCheckoutQuarantines, noteCheckoutLeaseWriter, promoteLeaseToQuarantine, readSettledCheckoutState, recordCheckoutQuarantine,
+  releaseCheckoutLease, withCheckoutGuard, type CheckoutLease, type CheckoutLeasePurpose, type CheckoutLockKind, type CheckoutQuarantineEntry,
+  type CheckoutRef, type SettledCheckoutState,
 } from "./checkout-quarantine.js";
 import {
   buildContractRepairPrompt, buildContractSystemContext, canonicalFindingId, contractJsonSchema, extractAndValidateContract, JUDGE_NO_WINNER,
@@ -71,15 +72,15 @@ import {
   type IntegrationCandidateRef, type LineageReservationRefusal, type LineageContextInput, type LineageEntry, type LineageOwner,
 } from "./lineage-ledger.js";
 import {
-  applyIntegration, buildBlindJudgeBundle, checkIntegration, discardCandidates, stageIntegration, type IntegrationApplyResult,
-  type IntegrationCandidate, type IntegrationCheckResult, type IntegrationStageResult,
+  applyIntegration, buildBlindJudgeBundle, checkIntegration, discardCandidates, stageIntegration, type CheckoutClaim,
+  type IntegrationApplyResult, type IntegrationCandidate, type IntegrationCheckResult, type IntegrationStageResult,
 } from "./integrate.js";
 import {
   buildPersistedPlanRecord, computePlanProgress, DEFAULT_MAX_REVIEW_ROUNDS, evaluateEvidencePrerequisite, evaluateNodePrerequisite, fingerprintSchemeKey,
   deriveIntegrationGates, effectiveIntegrationGates, isEvidenceOnlyEdge, isJudgeNode, isReviewNode, judgedCandidatesOf, staleGatingAncestor,
-  coherenceSetVersionKey, evaluatePlanBudget, logicalArtifactId, MAX_SKIP_REASON_BYTES, nodeRerouteReplay, PlanLedger, reviewedWriteProducers,
+  coherenceSetVersionKey, evaluatePlanBudget, lockOwnerIsDead, logicalArtifactId, MAX_SKIP_REASON_BYTES, nodeRerouteReplay, PlanLedger, reviewedWriteProducers,
   syncDirectory, tournamentModelClash, validateSerializedPlanSize, withLedgerFileLock,
-  type DeadReservationRollbackResult, type FailedRoute, type NodeAdmissionReservation, type NodeMcpRecord, type NodeRerouteReservation, type NodeRerouteSnapshot, type NodeSkipResult,
+  type DeadAdmissionRollbackResult, type DeadReservationRollbackResult, type FailedRoute, type PlanAdmissionOwner, type NodeAdmissionReservation, type NodeMcpRecord, type NodeRerouteReservation, type NodeRerouteSnapshot, type NodeSkipResult,
   type PersistedMcpTightening, type PersistedPlanNode, type PersistedPlanRecord, type PersistedRefusal, type PlanAdmissionResult, type PlanNodeState,
   type PlanProgressSummary, type PlanTerminalUsageResult, type ReviewedUpstream, type WriterIntegrationGates,
 } from "./plan-ledger.js";
@@ -186,7 +187,8 @@ const MAX_CHECKPOINT_FILES = 100;
 /** What a quarantined checkout refuses; names the blocked operation in the CHECKOUT_QUARANTINED message. */
 type QuarantinedOperation =
   | "shared write" | "continuation of a shared write" | "integration apply"
-  | "continuation in a worktree" | "write in a worktree" | "readonly inspection of a worktree" | "integration of a worktree result";
+  | "continuation in a worktree" | "write in a worktree" | "readonly inspection of a worktree" | "integration of a worktree result"
+  | "removal of a worktree";
 /** Why a tournament candidate is not integrated (`details.reason` of TOURNAMENT_NOT_WINNER). */
 type TournamentRefusalReason =
   | "unjudged" | "judge_unresolved" | "no_winner" | "label_unmapped" | "stale_candidate" | "not_winner" | "judges_disagree";
@@ -2346,6 +2348,8 @@ interface JobState {
    * checkout is a reused worktree.
    */
   checkoutLease?: CheckoutRef & { worktreePath?: string };
+  /** The one settlement of what this job durably holds on its checkouts (see `settleCheckoutWriterOnce`); never rejects. */
+  checkoutSettlement?: Promise<void>;
   /** Settles once the spawned CLI's PID was noted on the lease (never rejects); awaited before the lease is settled. */
   leaseWriterNote?: Promise<void>;
   /** The process tree could not be inspected after a clean exit; reported, and (for a leased writer) quarantined like a failed termination. */
@@ -3649,21 +3653,28 @@ function checkoutQuarantinedError(
 }
 
 /**
- * The refusal of `operation` in a checkout another job's live writer lease overlaps. Nothing is quarantined: the writer may simply
- * still be running (in this runner or another process), so the refusal ends once its lease is released.
+ * The refusal of `operation` in a checkout another live lease overlaps. Nothing is quarantined: a writer may simply still be
+ * running there, or a runner is applying into the checkout or removing it (in this runner or another process), so the refusal
+ * ends once that lease is released.
  */
 function checkoutLeasedError(
-  lease: Pick<CheckoutLease, "key" | "job_id" | "pid" | "acquired_at">, operation: QuarantinedOperation,
+  lease: Pick<CheckoutLease, "key" | "job_id" | "pid" | "acquired_at" | "purpose">, operation: QuarantinedOperation,
 ): StructuredError {
+  const holder = lease.purpose === "apply" ? `apply lease of integration ${lease.job_id}`
+    : lease.purpose === "cleanup" ? `cleanup lease for the worktree of job ${lease.job_id}`
+    : `writer lease of job ${lease.job_id}`;
   return {
     code: "CHECKOUT_QUARANTINED",
-    message: `The ${operation} is refused: checkout ${lease.key} is held by the live writer lease of job ${lease.job_id} ` +
-      `(runner process ${lease.pid}, since ${lease.acquired_at}), so a second writer or an apply there would race it. ` +
-      "Wait for that job to finish, then retry; no quarantine was recorded.",
+    message: `The ${operation} is refused: checkout ${lease.key} is held by the live ${holder} ` +
+      `(runner process ${lease.pid}, since ${lease.acquired_at}), so a second writer, an apply or a cleanup there would race it. ` +
+      "Wait for it to finish, then retry; no quarantine was recorded.",
     retryable: true,
     failure_scope: "job",
     safe_to_reroute: false,
-    details: { live_writer_job_id: lease.job_id, checkout_key: lease.key, writer_lease_held: true },
+    details: {
+      live_writer_job_id: lease.job_id, checkout_key: lease.key, writer_lease_held: true,
+      ...(lease.purpose !== undefined ? { lease_purpose: lease.purpose } : {}),
+    },
   };
 }
 
@@ -5729,12 +5740,31 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const unpinnedEffort = normalizedInput.effort === undefined && plannedItem?.effort_pinned !== true;
     // F10a: a `delta_review` item the planner right-sized keeps its routed effort while any held lineage is still on round 1;
     // GLM F4: and when no lineage resolved at all (nothing to diff against, so it is a full review).
-    // The admitted effort is never raised past the operator's effort ceiling: a round-one effort above `defaults.max_effort` stays right-sized.
+    // An effort this step changes is judged by the shared admission gate on the effort the CLI really runs at (a native `max` is
+    // never restored implicitly; `defaults.max_effort`, the role floors and the other operator policy apply as they do for the
+    // routed effort), never by the policy ceiling alone: a change the gate refuses stays on the routed effort.
+    const admissionSourceFor = (candidate: string): RouteAdmissionSource => admissionSourceOf({
+      selectionSource,
+      // A legacy preset's role-floor exemption applies only when both the route and the effort stay unchanged.
+      unchangedPreset: unchangedPreset && candidate === effort,
+      reroute: rerouting,
+    });
+    const admitsEffort = (candidate: string): boolean => admitRoute({
+      config, role: runRole, candidate: { modelId, model, harness }, effort: candidate, selectionSource: admissionSourceFor(candidate),
+    }).ok;
     const baseEffort = plannedItem?.base_effort;
     const restoredEffort = !deltaHold && unpinnedEffort && baseEffort !== undefined &&
-      baseEffort !== effort && model.efforts.includes(baseEffort) && policyCappedEffort(config, model, baseEffort) === baseEffort
+      baseEffort !== effort && model.efforts.includes(baseEffort) && !isMaxEffort(nativeRouteEffort(harness, model, baseEffort)) &&
+      admitsEffort(baseEffort)
       ? baseEffort : undefined;
-    const runEffort = deltaHold && unpinnedEffort ? rightSizedDeltaEffort(effort, model.efforts) : restoredEffort ?? effort;
+    const deltaEffort = deltaHold && unpinnedEffort ? rightSizedDeltaEffort(effort, model.efforts) : undefined;
+    const runEffort = deltaEffort !== undefined && (deltaEffort === effort || admitsEffort(deltaEffort))
+      ? deltaEffort : restoredEffort ?? effort;
+    if (runEffort !== effort) {
+      assertRouteAdmission({
+        config, role: runRole, harnessId, harness, modelId, model, effort: runEffort, selectionSource: admissionSourceFor(runEffort),
+      });
+    }
     // The effort the CLI really runs at (an Antigravity `<model>-high` name pins it), as the admission gate judged it; recorded
     // only when it differs from the routed one, like the preview row's `native_effort`.
     const pinnedNativeEffort = nativeRouteEffort(harness, model, runEffort);
@@ -7850,7 +7880,21 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           : `Route ${harnessId}/${modelId} would run two candidates of tournament ${JSON.stringify(node.tournament_group)} on the same model.`,
         { ...details, reason: issue });
       }
-      return { harness: harnessId, model: modelId, effort: request.effort ?? resolvePoolEffort(node.task_type, model, undefined, config.defaults.max_effort) ?? model.default_effort };
+      // The ceiling and the `max` rule judge the effort the CLI really runs at (Claude's `maximum` is native `max`), as the pool does.
+      const namedHarness = Object.hasOwn(config.harnesses, harnessId) ? config.harnesses[harnessId] : undefined;
+      const nativeOf = namedHarness ? (value: string): string => nativeRouteEffort(namedHarness, model, value) : undefined;
+      const pickedEffort = request.effort ?? resolvePoolEffort(node.task_type, model, undefined, config.defaults.max_effort, nativeOf);
+      if (pickedEffort === undefined) {
+        const fallbackNative = nativeOf ? nativeOf(model.default_effort) : model.default_effort;
+        if (isMaxEffort(fallbackNative)) {
+          throw rerouteCapabilityMismatch(
+            `Route ${harnessId}/${modelId} has no eligible effort below max for subtask ${JSON.stringify(node.id)}; ` +
+              `effort "max" is never picked implicitly on a reroute — pass effort explicitly (for example effort: ${JSON.stringify(model.default_effort)}) to use it.`,
+            { ...details, reason: "implicit_effort_max", missing_capabilities: [IMPLICIT_MAX_CAPABILITY], harness: harnessId, model: modelId },
+          );
+        }
+      }
+      return { harness: harnessId, model: modelId, effort: pickedEffort ?? model.default_effort };
     }
     const cached = this.cachedHealth(config);
     const health = Object.keys(cached).length > 0 ? cached : undefined;
@@ -8343,6 +8387,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       }
       await this.emitPlanEvent(planId, {
         kind: "job_finished", job_id: record.job_id, harness: record.harness, model: record.model, effort: record.effort, mode: record.mode,
+        ...(record.native_effort !== undefined && record.native_effort !== record.effort ? { native_effort: record.native_effort } : {}),
         status: record.status,
         ...(record.subtask_id !== undefined ? { subtask_id: record.subtask_id } : {}),
         ...(record.error?.code !== undefined ? { error_code: record.error.code, detail: record.error.message } : {}),
@@ -8403,9 +8448,13 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       if (live && !isTerminal(live.record)) continue;
       const record = live?.record ?? await this.storedJob(jobId);
       if (!record) {
+        if (this.reservedJobIds.has(jobId)) continue;
+        // The process that admitted the job died before the job came to exist: its place in the budget is given back here, before
+        // the budget is judged, so it never strands a slot or answers its client_request_id with a job that will never be readable.
+        if (await this.refundDeadPlanAdmission(planId, jobId, usage.admission_owners)) continue;
         // No job directory at all: the admission was reserved but its job never started here (another process still initializing it),
         // so there is no usage to lose. A directory whose meta.json cannot be read fails closed even if the ledger still shows a stale active status.
-        if (this.reservedJobIds.has(jobId) || !(await this.jobDirectoryExists(jobId))) continue;
+        if (!(await this.jobDirectoryExists(jobId))) continue;
         throw failure("INTERNAL_ERROR", `The terminal metadata of admitted job ${jobId} is missing or unreadable; ` +
           "the plan budget cannot be judged until it is repaired.", false);
       }
@@ -8420,6 +8469,36 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         await this.emitPlanEvent(planId, { kind: "plan_halted", reason: outcome.usage.halt_state?.reason, detail: outcome.usage.halt_state?.message });
       }
     }
+  }
+
+  /**
+   * Gives back the budget admission of a job whose admitting process is proven dead and whose `meta.json` was never written: that
+   * process died between counting the job and reserving its node (or writing its record), so nothing else will ever settle it. A
+   * reservation the dead process did leave on a node is rolled back first, by the node's own recovery, which returns the admission
+   * with it. A live initializer, another host's, and an admission without a recorded owner are left alone. Returns whether the
+   * admission is gone.
+   */
+  private async refundDeadPlanAdmission(
+    planId: string, jobId: string, owners: Readonly<Record<string, PlanAdmissionOwner>> | undefined,
+  ): Promise<boolean> {
+    const owner = owners !== undefined && Object.hasOwn(owners, jobId) ? owners[jobId] : undefined;
+    if (!owner || !lockOwnerIsDead(owner) || !(await this.jobMetaNeverWritten(jobId))) return false;
+    await this.recoverDeadNodeReservations(planId);
+    const outcome: { rollback?: DeadAdmissionRollbackResult } = {};
+    await this.writeLedger(planId, async () => {
+      outcome.rollback = await this.planLedger.rollbackDeadPlanAdmission(planId, jobId);
+    });
+    if (outcome.rollback?.released !== true) {
+      // Not given back by this write: gone all the same when the node's rollback above already returned it.
+      return (await this.planLedger.loadPlanStrict(planId))?.budget_usage?.admitted_job_ids.includes(jobId) !== true;
+    }
+    if (outcome.rollback.restored_auto_advance) {
+      const cached = this.plans.get(planId);
+      if (cached) cached.auto_advance_paused = false;
+    }
+    logger.warn("Gave back a plan budget admission whose owner died before its job was queued.", { planId, jobId });
+    await this.emitPlanEvent(planId, { kind: "admission_denied", job_id: jobId, reason: "admission_owner_dead" });
+    return true;
   }
 
   private recordNodeStarted(record: JobRecord): void {
@@ -8536,7 +8615,13 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   ): Promise<LaunchReadyResult> {
     // No launch judges a plan's budget or halt before startup recovery settled what a dead process left unaccounted.
     await this.recoveryReady;
-    const plan = await this.getPersistedPlan(planId);
+    let plan = await this.getPersistedPlan(planId);
+    if (!plan) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
+    // What a dead peer left behind (an admission with no job, a node reservation) is given back first, so the exhausted-budget,
+    // halt and wind-down judgments below see the reconciled plan.
+    await this.recoverDeadNodeReservations(planId);
+    await this.settleUnsettledTerminals(planId);
+    plan = await this.getPersistedPlan(planId);
     if (!plan) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
     const launched: JobRecord[] = [];
     const skipped: LaunchReadyResult["skipped"] = [];
@@ -8771,6 +8856,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const generation = this.planCancelGen.get(planId) ?? 0;
     // The durable pause or halt is read after the job's ledger settlement (`written`), where `autoAdvance` checks it again.
     const step = written.then(async () => {
+      const initial = await this.getPersistedPlan(planId);
+      if (!initial || initial.auto_advance !== true) return;
+      // A dead peer's orphaned admission or reservation is given back before the pause, the halt and the budget are judged, so a
+      // wave never stalls on usage that no process will ever settle.
+      await this.recoverDeadNodeReservations(planId);
+      await this.settleUnsettledTerminals(planId);
       if (await this.isAdvancePaused(planId)) return;
       await this.autoAdvance(job, generation, remembered, carriedMcp);
     })
@@ -9736,7 +9827,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (!commonDir) throw failure("WORKTREE_ERROR", "The candidates' Git repository is unknown.");
     const release = this.reserveCleanup(targets.map(({ worktree }) => worktree.path));
     try {
-      response.discard = await discardCandidates({ ...storage, gitCommonDir: commonDir, candidates: targets });
+      response.discard = await discardCandidates({
+        ...storage, gitCommonDir: commonDir, candidates: targets,
+        guardRemoval: (candidate, remove) => this.withWorktreeCleanupClaim(candidate.worktree.path, candidate.job_id, remove),
+      });
       const removed = new Set(response.discard.results.filter(({ removed }) => removed).map(({ job_id }) => job_id));
       for (const target of targets) {
         if (removed.has(target.job_id)) this.markWorktreeRemoved(target.worktree.path);
@@ -9915,10 +10009,13 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         // under the repository lock (VERIFICATION_REQUIRED).
         requireVerifiedBase: config.defaults.require_verified_apply === true,
         ...(stagedEntry.base_snapshot_tree !== undefined ? { baseSnapshotTree: stagedEntry.base_snapshot_tree } : {}),
-        // Judged again under the repository lock, right before Git writes, and under the quarantine store lock, which is held
-        // until Git finished: a quarantine recorded while this apply waited for the repository lock (by this runner or another
-        // process) still refuses it, and one published later waits until the write is done.
-        guardTargetWrite: (write) => this.withCheckoutWriteGuard(target.gitTopLevel, { git: true }, "integration apply", write),
+        // Judged again under the repository lock, before the target is looked at: a quarantine recorded while this apply waited
+        // for the repository lock (by this runner or another process) still refuses it, and so does a writer that took the
+        // target meanwhile. The apply lease then holds the target from its HEAD and working-state checks until Git has written,
+        // so no writer of any runner starts there in between.
+        guardTarget: (work) => this.withCheckoutClaim(
+          { key: target.gitTopLevel, git: true, job_id: stageId!, purpose: "apply" }, "integration apply", work),
+        guardRemoval: (candidate, remove) => this.withWorktreeCleanupClaim(candidate.worktree.path, candidate.job_id, remove),
       });
       response.apply = apply;
       warnings.push(...apply.cleanup_warnings);
@@ -10857,11 +10954,25 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         if (action === "discard") continue;
         throw invalidInputError(`Job ${jobId}'s worktree has been removed.`);
       }
-      // The durable half of the poison check above: a worktree quarantined before a restart, or by another runner.
-      await this.assertWorktreeNotQuarantined(worktree.path, "integration of a worktree result");
+      // The durable half of the poison check above: a worktree quarantined before a restart, or by another runner. The quarantines
+      // and the live leases come from ONE settled snapshot, judged with no await in between, so a lease whose owner dies meanwhile
+      // cannot be seen as neither a quarantine nor a lease.
+      const worktreeKey = await canonicalWorktreePath(worktree.path);
+      const integrationOperation: QuarantinedOperation = "integration of a worktree result";
+      let settled: SettledCheckoutState;
+      try {
+        settled = await readSettledCheckoutState(this.stateDir);
+      } catch (cause) {
+        throw this.quarantineRefusal(cause, worktreeKey, integrationOperation);
+      }
+      this.refuseQuarantined(settled.entries, worktreeKey, { git: true }, integrationOperation);
       if (this.activeWorktrees.has(worktree.path) || this.deletingWorktrees.has(worktree.path) || this.hasSharedWriteInside(worktree.path)) {
         throw failure("CONCURRENCY_LIMIT", `Job ${jobId}'s worktree is in use by an active job; retry when it is free.`, true);
       }
+      // The durable half of the in-use check above: a writer of another runner process (a continuation in this worktree, say)
+      // may still be changing the result, and a runner may be removing the worktree. Its lease refuses the candidate until it ends.
+      const heldLease = settled.leases.find((lease) => checkoutKeysConflict(lease.key, lease, worktreeKey, { git: true }));
+      if (heldLease) throw checkoutLeasedError(heldLease, integrationOperation);
       if (action === "discard" && this.hasReaders(worktree.path)) {
         throw failure("CONCURRENCY_LIMIT", `Job ${jobId}'s worktree is being inspected by an active readonly job (cwd_from).`, true);
       }
@@ -11518,11 +11629,13 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       return; // In use by an active job or another cleanup right now.
     }
     try {
-      const outcome = await removeWorktree({ path, branch: manifest.branch, base_commit: manifest.baseCommit }, {
-        gitCommonDir: manifest.gitCommonDir, worktreesDir: this.options.worktreesDir, locksDir: this.options.locksDir,
-        allowCapturedCommit: integrated,
-        ...(integrated && manifest.resultCommit ? { integratedCommit: manifest.resultCommit } : {}),
-      });
+      // The reservation above only knows this process: the cleanup lease also refuses a worktree another runner's writer holds.
+      const outcome = await this.withWorktreeCleanupClaim(path, manifest.jobId, () =>
+        removeWorktree({ path, branch: manifest.branch, base_commit: manifest.baseCommit }, {
+          gitCommonDir: manifest.gitCommonDir, worktreesDir: this.options.worktreesDir, locksDir: this.options.locksDir,
+          allowCapturedCommit: integrated,
+          ...(integrated && manifest.resultCommit ? { integratedCommit: manifest.resultCommit } : {}),
+        }));
       if (outcome.removed) this.markWorktreeRemoved(path);
     } catch (cause) {
       logger.warn("Could not remove an inactive worktree.", { jobId: manifest.jobId, error: asStructuredError(cause, []) });
@@ -12469,11 +12582,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       };
       try {
         await this.settleLineageReservations(state, failed);
+        await this.settleCheckoutWriterOnce(state, failed);
         await this.store.persistJobMeta(failed);
       } catch (writeError) {
         logger.error("Could not persist the failed job metadata.", { jobId: failed.job_id, error: asStructuredError(writeError, []) });
       } finally {
-        await this.settleCheckoutWriter(state, failed);
+        await this.settleCheckoutWriterOnce(state, failed);
         this.settleTerminal(state, failed);
       }
     } finally {
@@ -14233,6 +14347,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         await writePrivateJson(await this.privatePlanDirectory(".judge-maps"),
           terminal.job_id, state.judgeLabelMap, MAX_JUDGE_MAP_BYTES);
       }
+      // The checkout is settled BEFORE the terminal record is published: from the moment another runner can read this job as
+      // finished (and take its worktree result), its writer lease is either released or already a quarantine, never still open.
+      await this.settleCheckoutWriterOnce(state, terminal);
       await this.store.persistJobMeta(terminal);
     } catch (cause) {
       const error = asStructuredError(cause, []);
@@ -14248,11 +14365,20 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         terminal.status = "failed";
         terminal.error = { ...error, failure_scope: "job", safe_to_reroute: false };
       }
+      await this.settleCheckoutWriterOnce(state, terminal);
       await this.store.persistJobMeta(terminal).catch(() => undefined);
     } finally {
-      await this.settleCheckoutWriter(state, terminal);
+      await this.settleCheckoutWriterOnce(state, terminal);
       this.settleTerminal(state, terminal);
     }
+  }
+
+  /**
+   * `settleCheckoutWriter`, run at most once per job. Every path that ends a job calls it before the terminal record is written
+   * and again before the in-memory lock is released, so the checkout is settled first whichever step failed in between.
+   */
+  private settleCheckoutWriterOnce(state: JobState, terminal: JobRecord): Promise<void> {
+    return state.checkoutSettlement ??= this.settleCheckoutWriter(state, terminal);
   }
 
   /**
@@ -14322,7 +14448,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   /**
-   * Settles what this job durably holds on its checkouts, BEFORE `settleTerminal` releases the job's in-memory lock.
+   * Settles what this job durably holds on its checkouts, BEFORE its terminal record is published and BEFORE `settleTerminal`
+   * releases the job's in-memory lock.
    *
    * Process tree proven stopped (or never spawned): the writer lease is released. Otherwise (a failed termination, or a clean exit
    * whose tree was never verified, see `unconfirmedTermination`) the lease becomes a quarantine entry
@@ -14449,23 +14576,43 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   /**
-   * Runs `write` (this process writing into the checkout `key`) while holding the checkout quarantine store lock, after judging
-   * the quarantine under that lock. A quarantine published concurrently (by this runner or another process) therefore lands
-   * either before the judgment, which then refuses with CHECKOUT_QUARANTINED and nothing written, or after `write` settled.
+   * Runs `work` (this process changing the checkout `claim.key` itself: an integration apply, the removal of a worktree) under a
+   * durable lease of that checkout. The lease is granted under the store lock that judges the quarantine, before `work` looks at
+   * the checkout: a quarantined checkout, or one another live lease holds, refuses with CHECKOUT_QUARANTINED and nothing done.
+   * Until `work` settles the lease keeps every writer, apply and cleanup of any runner out; a runner that dies meanwhile leaves
+   * it behind as a quarantine.
    */
-  private async withCheckoutWriteGuard<T>(
-    key: string, lock: CheckoutLockKind, operation: QuarantinedOperation, write: () => Promise<T>,
+  private async withCheckoutClaim<T>(
+    claim: CheckoutRef & { job_id: string; purpose: CheckoutLeasePurpose }, operation: QuarantinedOperation,
+    work: (claim: CheckoutClaim) => Promise<T>,
   ): Promise<T> {
-    let writing = false;
+    const { key, git } = claim;
+    let working = false;
     try {
-      return await withCheckoutGuard(this.stateDir, { key, ...lock }, () => {
-        writing = true;
-        return write();
-      }, { inspect: (stored) => this.refuseQuarantined(stored, key, lock, operation) });
+      return await withCheckoutGuard(this.stateDir, claim, (guard) => {
+        working = true;
+        return work({ unconfirmed: (reason) => guard.unconfirmed(redactSecrets(reason, this.envSecrets())) });
+      }, {
+        inspect: (stored) => this.refuseQuarantined(stored, key, { git }, operation),
+        onUnsettled: (cause) => {
+          logger.error("Could not settle a checkout lease; the checkout reads as quarantined once this runner exits.", {
+            checkout: key, leaseJobId: claim.job_id, purpose: claim.purpose, error: asStructuredError(cause, this.envSecrets()),
+          });
+        },
+      });
     } catch (cause) {
-      // Once `write` was called the failure is its own; before that, nothing was written and the guard refused.
-      throw writing ? cause : this.quarantineRefusal(cause, key, operation);
+      // Once `work` was called the failure is its own; before that, nothing was done and the claim was refused.
+      throw working ? cause : this.quarantineRefusal(cause, key, operation);
     }
+  }
+
+  /**
+   * The durable half of `reserveCleanup`: removes the worktree of `jobId` only under a cleanup lease of it, so a worktree that a
+   * writer of another runner process holds, or that is quarantined, is never deleted under it.
+   */
+  private async withWorktreeCleanupClaim<T>(worktreePath: string, jobId: string, remove: () => Promise<T>): Promise<T> {
+    const key = await canonicalWorktreePath(worktreePath);
+    return this.withCheckoutClaim({ key, git: true, job_id: jobId, purpose: "cleanup" }, "removal of a worktree", () => remove());
   }
 
   private settleTerminal(state: JobState, terminal: JobRecord): void {
@@ -14623,11 +14770,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       result = worktree.result_commit !== undefined && worktree.integrated !== true && !force
         ? { removed: false, reason: "Worktree holds captured tracked or untracked changes (result commit " +
           `${worktree.result_commit.slice(0, 12)}) that were not integrated; pass force_cleanup to discard them.` }
-        : await removeWorktree(worktree, {
+        // Under a cleanup lease: a continuation that another runner process runs in this worktree, or a quarantine of it, keeps it.
+        : await this.withWorktreeCleanupClaim(worktree.path, state.record.job_id, () => removeWorktree(worktree, {
           gitCommonDir, force, locksDir: this.options.locksDir, worktreesDir: this.options.worktreesDir,
           // Only this job's integrated commit may go: a continuation may have captured newer work in the same checkout.
           ...(worktree.integrated === true ? { allowCapturedCommit: true, integratedCommit: worktree.result_commit } : {}),
-        });
+        })).catch((cause: unknown) => ({ removed: false, reason: asStructuredError(cause, this.envSecrets()).message }));
       if (result.removed) this.markWorktreeRemoved(worktree.path);
     } finally {
       this.deletingWorktrees.delete(worktree.path);

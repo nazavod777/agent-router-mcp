@@ -11,9 +11,10 @@ import { runCli, runQuarantineCommand } from "../../src/cli/main.js";
 import { ConfigManager } from "../../src/config/resolver.js";
 import * as quarantineStore from "../../src/runtime/checkout-quarantine.js";
 import {
-  acquireCheckoutLease, checkoutKeysConflict, CheckoutLeaseConflictError, CheckoutQuarantineConflictError, CheckoutQuarantineStoreError, clearCheckoutQuarantine,
-  findConflictingQuarantine, listCheckoutLeases, listCheckoutQuarantines, noteCheckoutLeaseWriter, promoteLeaseToQuarantine,
-  QUARANTINE_FILE_NAME, recordCheckoutQuarantine, releaseCheckoutLease, withCheckoutGuard, type CheckoutLease,
+  acquireCheckoutLease, checkoutKeysConflict, CheckoutLeaseConflictError, CheckoutQuarantineCapacityError, CheckoutQuarantineConflictError,
+  CheckoutQuarantineStoreError, clearCheckoutQuarantine, findConflictingQuarantine, listCheckoutLeases, listCheckoutQuarantines,
+  MAX_CHECKOUT_LEASES, MAX_QUARANTINE_ENTRIES, noteCheckoutLeaseWriter, promoteLeaseToQuarantine,
+  QUARANTINE_FILE_NAME, readSettledCheckoutState, recordCheckoutQuarantine, releaseCheckoutLease, withCheckoutGuard, type CheckoutLease,
 } from "../../src/runtime/checkout-quarantine.js";
 import * as integration from "../../src/runtime/integrate.js";
 import { currentHostId } from "../../src/runtime/job-store.js";
@@ -30,7 +31,7 @@ const writeFileCode = (file: string, content: string) =>
 const EXITS_AFTER_TIMEOUT = "setTimeout(() => {}, 1_300)";
 const QUARANTINED = { code: "CHECKOUT_QUARANTINED", retryable: false, safe_to_reroute: false } as const;
 const SLOW_TEST_MS = 20_000;
-/** How long a store operation is watched to prove it waits for the store lock (the lock is retried every few milliseconds). */
+/** How long an operation is watched to prove it waits for the holder of a checkout (the wait is retried every few milliseconds). */
 const LOCK_WAIT_PROBE_MS = 300;
 /**
  * A runner process that is proven gone: an earlier process that had this test process's PID (same host and thread, another start
@@ -73,6 +74,31 @@ describe("durable checkout quarantine", () => {
   describe("store", () => {
     const entry = (key: string, extra: Partial<{ git: boolean; job_id: string; pid: number }> = {}) =>
       ({ key, git: true, job_id: "job-a", reason: "process still running", ...extra });
+    /** The claim of an integration apply into the Git checkout `key`. */
+    const applyOf = (key: string, integrationId = "integration-1") =>
+      ({ key, git: true, job_id: integrationId, purpose: "apply" as const });
+    const storeFile = () => join(root, QUARANTINE_FILE_NAME);
+    /** A store as an earlier run left it on disk, written without going through the store's own checks. */
+    const writeStoreFile = (entries: unknown[], leases: unknown[] = []) =>
+      writeFile(storeFile(), JSON.stringify({ version: 1, entries, leases }));
+    const storedEntry = (index: number, key = `/w/repo-${index}`) =>
+      ({ key, git: true, job_id: `job-${index}`, quarantined_at: "2026-01-01T00:00:00.000Z", reason: "process still running" });
+    /** Most entries and leases the store grows to, counted together. */
+    const STORE_CAPACITY = MAX_QUARANTINE_ENTRIES + MAX_CHECKOUT_LEASES;
+    /** The store's size limit, and the size of a store in the format the store itself writes. */
+    const STORE_BYTES = 1024 * 1024;
+    const storeBytes = (entries: unknown[], leases: unknown[]) =>
+      Buffer.byteLength(JSON.stringify({ version: 1, entries, leases }, null, 2) + "\n");
+    /** Entries with long checkout paths that, next to what is `beside` them, leave exactly `free` bytes of the size limit. */
+    function entriesLeaving(free: number, beside: { entries: unknown[]; leases: unknown[] } = { entries: [], leases: [] }) {
+      const entries: ReturnType<typeof storedEntry>[] = [];
+      const room = () => STORE_BYTES - free - storeBytes([...beside.entries, ...entries], beside.leases);
+      for (let index = 1; room() > 2600; index += 1) entries.push(storedEntry(index, `/w/${"k".repeat(2000)}-${index}`));
+      const padding = storedEntry(0, "/w/padding-");
+      entries.unshift(padding);
+      padding.key += "p".repeat(room());
+      return entries;
+    }
 
     it("persists entries privately, atomically and idempotently per job and checkout", async () => {
       const first = await recordCheckoutQuarantine(root, entry("/work/repo", { pid: 4242 }));
@@ -209,20 +235,40 @@ describe("durable checkout quarantine", () => {
       // It refuses a new lease and a guarded write of that checkout, without running the write.
       await expect(acquireCheckoutLease(root, { key: "/w/repo", git: true, job_id: "job-next" })).rejects.toBeInstanceOf(CheckoutQuarantineConflictError);
       const write = vi.fn(async () => "written");
-      await expect(withCheckoutGuard(root, { key: "/w/repo", git: true }, write)).rejects.toBeInstanceOf(CheckoutQuarantineConflictError);
+      await expect(withCheckoutGuard(root, applyOf("/w/repo"), write)).rejects.toBeInstanceOf(CheckoutQuarantineConflictError);
       expect(write).not.toHaveBeenCalled();
       // Neither a live runner's lease nor another host's (not provably dead) is a quarantine, but both still hold their checkout:
       // a second writer or a guarded write there is refused as a lease conflict, never run.
-      await expect(withCheckoutGuard(root, { key: "/w/live", git: true }, write)).rejects.toMatchObject({ lease: { job_id: "job-live" } });
+      await expect(withCheckoutGuard(root, applyOf("/w/live"), write)).rejects.toMatchObject({ lease: { job_id: "job-live" } });
       await expect(acquireCheckoutLease(root, { key: "/w/remote", git: true, job_id: "job-next" })).rejects.toMatchObject({ lease: { job_id: "job-remote" } });
       expect(write).not.toHaveBeenCalled();
       // Negative control: a checkout nobody holds takes both.
-      expect(await withCheckoutGuard(root, { key: "/w/free", git: true }, write)).toBe("written");
+      expect(await withCheckoutGuard(root, applyOf("/w/free"), write)).toBe("written");
 
       // Only the operator lifts it; then the checkout is leased again.
       expect(await clearCheckoutQuarantine(root, { key: "/w/repo", expectJobId: "job-crashed", isProcessAlive: () => false }))
         .toMatchObject({ cleared: [{ job_id: "job-crashed" }], remaining: [] });
       await acquireCheckoutLease(root, { key: "/w/repo", git: true, job_id: "job-next" });
+    });
+
+    it("reads the entries and the leases of ONE settled snapshot: a dead runner's lease is an entry and no longer a lease", async () => {
+      const acquired_at = "2001-01-01T00:00:00.000Z";
+      const crashed = { key: "/w/repo", git: true, job_id: "job-crashed", ...deadRunner(), writer_pid: 4242, acquired_at };
+      const live = { key: "/w/live", git: true, job_id: "job-live", ...deadRunner(), process_origin: performance.timeOrigin, acquired_at };
+      const file = join(root, QUARANTINE_FILE_NAME);
+      await writeFile(file, JSON.stringify({ version: 1, entries: [], leases: [crashed, live] }));
+
+      const settled = await readSettledCheckoutState(root);
+      expect(settled.entries).toEqual([expect.objectContaining({ key: "/w/repo", job_id: "job-crashed", pid: 4242 })]);
+      expect(settled.leases.map((lease) => lease.job_id)).toEqual(["job-live"]);
+      // Persisted, so the very next snapshot agrees with the first one.
+      expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({ entries: [{ job_id: "job-crashed" }], leases: [{ job_id: "job-live" }] });
+      expect(await readSettledCheckoutState(root)).toEqual(settled);
+      // The list of quarantines is the entries half of that same snapshot.
+      expect(await listCheckoutQuarantines(root)).toEqual(settled.entries);
+      // Negative control: a store without a dead owner is returned as it is.
+      await writeFile(file, JSON.stringify({ version: 1, entries: [], leases: [live] }));
+      expect(await readSettledCheckoutState(root)).toEqual({ entries: [], leases: [expect.objectContaining({ job_id: "job-live" })] });
     });
 
     it("a dead runner's lease that was never read before is quarantined by the very operation that would use the checkout", async () => {
@@ -237,32 +283,137 @@ describe("durable checkout quarantine", () => {
       expect(await clearCheckoutQuarantine(root, { key: "/w/other" })).toMatchObject({ cleared: [{ job_id: "job-crashed-2" }] });
     });
 
-    it("holds the store lock over a guarded write, so a quarantine published or a lease taken meanwhile waits for the write to end", async () => {
-      const order: string[] = [];
-      let publication: Promise<unknown> | undefined;
-      let lease: Promise<unknown> | undefined;
-      const result = await withCheckoutGuard(root, { key: "/w/repo", git: true }, async () => {
-        // The judgment passed (nothing is quarantined) and the write is under way when another runner publishes a quarantine of
-        // this checkout and a third one asks for a lease elsewhere.
-        publication = recordCheckoutQuarantine(root, entry("/w/repo")).then(() => order.push("published"));
-        lease = acquireCheckoutLease(root, { key: "/w/other", git: true, job_id: "job-b" }).then(() => order.push("leased"));
-        await sleep(LOCK_WAIT_PROBE_MS);
-        expect(order).toEqual([]);
-        expect(await listCheckoutQuarantines(root)).toEqual([]);
-        order.push("written");
+    it("holds a durable lease over guarded work instead of the store lock, and settles the lease when the work ends", async () => {
+      let heldDuringWork: CheckoutLease[] = [];
+      const result = await withCheckoutGuard(root, applyOf("/w/repo"), async () => {
+        // The claim is a lease on disk, owned by this runner, from before the work looks at the checkout.
+        heldDuringWork = await listCheckoutLeases(root);
+        // The store lock is free while the work runs: another checkout is leased and a quarantine recorded without waiting.
+        await acquireCheckoutLease(root, { key: "/w/other", git: true, job_id: "job-b" });
+        await recordCheckoutQuarantine(root, entry("/w/third"));
+        // Whoever asks for THIS checkout is refused by the lease: a writer whose wait is over, a second apply, a cleanup, and
+        // even a second call for the same integration.
+        await expect(acquireCheckoutLease(root, { key: "/w/repo", git: true, job_id: "job-late" }, { transientWaitMs: 0 }))
+          .rejects.toMatchObject({ lease: { job_id: "integration-1", purpose: "apply" } });
+        for (const claim of [applyOf("/w/repo", "integration-2"), { ...applyOf("/w/repo", "job-x"), purpose: "cleanup" as const }, applyOf("/w/repo")]) {
+          await expect(withCheckoutGuard(root, claim, async () => "raced")).rejects.toBeInstanceOf(CheckoutLeaseConflictError);
+        }
         return "done";
       });
       expect(result).toBe("done");
-      await Promise.all([publication, lease]);
-      expect(order[0]).toBe("written");
-      expect([...order].sort()).toEqual(["leased", "published", "written"]);
-      expect(await listCheckoutQuarantines(root)).toEqual([expect.objectContaining({ key: "/w/repo", job_id: "job-a" })]);
-      // A failed write releases the lock as well, and its own error is what the caller sees.
-      await expect(withCheckoutGuard(root, { key: "/w/free", git: true }, async () => { throw new Error("fixture: git failed"); }))
+      expect(heldDuringWork).toEqual([expect.objectContaining({
+        key: "/w/repo", git: true, job_id: "integration-1", purpose: "apply", pid: process.pid, host_id: currentHostId(),
+      })]);
+      // Work that ended gives the lease back, and so does work that failed: its own error is what the caller sees.
+      expect((await listCheckoutLeases(root)).map((stored) => stored.job_id)).toEqual(["job-b"]);
+      await expect(withCheckoutGuard(root, applyOf("/w/free"), async () => { throw new Error("fixture: git failed"); }))
         .rejects.toThrow("fixture: git failed");
-      // The lease taken during the write is now held (the guard of its checkout refuses) until it is released.
-      await expect(withCheckoutGuard(root, { key: "/w/other", git: true }, async () => "x")).rejects.toBeInstanceOf(CheckoutLeaseConflictError);
+      expect((await listCheckoutLeases(root)).map((stored) => stored.job_id)).toEqual(["job-b"]);
+      expect(await findConflictingQuarantine(root, "/w/free", { git: true })).toBeUndefined();
+      // Work that could not confirm its Git child ended: the lease becomes the quarantine of the checkout, in one write.
+      await expect(withCheckoutGuard(root, applyOf("/w/killed", "integration-3"), async (guard) => {
+        guard.unconfirmed("fixture: git apply was killed");
+        throw new Error("fixture: apply failed");
+      })).rejects.toThrow("fixture: apply failed");
+      expect(await findConflictingQuarantine(root, "/w/killed", { git: true }))
+        .toMatchObject({ job_id: "integration-3", reason: "fixture: git apply was killed" });
+      expect((await listCheckoutLeases(root)).map((stored) => stored.job_id)).toEqual(["job-b"]);
+      // The lease taken during the work is still held (the guard of its checkout refuses) until it is released.
+      await expect(withCheckoutGuard(root, applyOf("/w/other"), async () => "x")).rejects.toBeInstanceOf(CheckoutLeaseConflictError);
       expect(await releaseCheckoutLease(root, "/w/other", "job-b")).toBe(true);
+    });
+
+    it("reads the apply or cleanup lease of a runner that died as a quarantine of the checkout it was changing", async () => {
+      const acquired_at = "2001-01-01T00:00:00.000Z";
+      await writeStoreFile([], [
+        { ...applyOf("/w/target", "integration-crashed"), ...deadRunner(), acquired_at },
+        { key: "/w/worktree", git: true, job_id: "job-removed", purpose: "cleanup", ...deadRunner(), acquired_at },
+        // Negative control: the same lease of a runner that is alive (this process) is no quarantine and still holds its checkout.
+        { ...applyOf("/w/live", "integration-live"), ...deadRunner(), process_origin: performance.timeOrigin, acquired_at },
+      ]);
+      expect(await listCheckoutQuarantines(root)).toEqual([
+        expect.objectContaining({ key: "/w/target", job_id: "integration-crashed", reason: expect.stringContaining("applying this integration") }),
+        expect.objectContaining({ key: "/w/worktree", job_id: "job-removed", reason: expect.stringContaining("removing this worktree") }),
+      ]);
+      expect((await listCheckoutLeases(root)).map((stored) => stored.job_id)).toEqual(["integration-live"]);
+      // A writer and a new apply are both refused in the checkout the dead runner was applying into; only the operator lifts it.
+      await expect(acquireCheckoutLease(root, { key: "/w/target", git: true, job_id: "job-next" })).rejects.toBeInstanceOf(CheckoutQuarantineConflictError);
+      await expect(withCheckoutGuard(root, applyOf("/w/target"), async () => "applied")).rejects.toBeInstanceOf(CheckoutQuarantineConflictError);
+      expect(await clearCheckoutQuarantine(root, { key: "/w/target", expectJobId: "integration-crashed" })).toMatchObject({ cleared: [{ job_id: "integration-crashed" }] });
+      expect(await withCheckoutGuard(root, applyOf("/w/target"), async () => "applied")).toBe("applied");
+      // A lease kind this code does not know is not guessed at: the store is refused as a whole.
+      await writeStoreFile([], [{ ...applyOf("/w/x"), purpose: "rebase", ...deadRunner(), acquired_at }]);
+      await expect(listCheckoutQuarantines(root)).rejects.toBeInstanceOf(CheckoutQuarantineStoreError);
+    });
+
+    it("grants a lease only while its own quarantine entry still has a place, so a full store stays readable", async () => {
+      // One slot short of what the store may grow to (entries and leases together).
+      await writeStoreFile(Array.from({ length: STORE_CAPACITY - 1 }, (_, index) => storedEntry(index)));
+      await acquireCheckoutLease(root, { key: "/w/last", git: true, job_id: "job-last" });
+      // The store is full now: one more lease would have no place left for its entry, and a direct entry has none either.
+      const stored = await readFile(storeFile(), "utf8");
+      await expect(acquireCheckoutLease(root, { key: "/w/over", git: true, job_id: "job-over" })).rejects.toBeInstanceOf(CheckoutQuarantineCapacityError);
+      await expect(recordCheckoutQuarantine(root, entry("/w/direct"))).rejects.toBeInstanceOf(CheckoutQuarantineCapacityError);
+      expect(await readFile(storeFile(), "utf8")).toBe(stored);
+
+      // The lease that was granted still becomes its quarantine, and the store at its limit is read by everyone.
+      await promoteLeaseToQuarantine(root, { key: "/w/last", git: true, job_id: "job-last", reason: "process still running" });
+      const full = await listCheckoutQuarantines(root);
+      expect(full).toHaveLength(STORE_CAPACITY);
+      expect(full.at(-1)).toMatchObject({ key: "/w/last", job_id: "job-last" });
+      expect(await listCheckoutLeases(root)).toEqual([]);
+      await expect(acquireCheckoutLease(root, { key: "/w/over", git: true, job_id: "job-over" })).rejects.toBeInstanceOf(CheckoutQuarantineCapacityError);
+      // The operator clears a resolved entry, and the store takes a lease again.
+      expect(await clearCheckoutQuarantine(root, { key: "/w/repo-0" })).toMatchObject({ cleared: [{ job_id: "job-0" }] });
+      await acquireCheckoutLease(root, { key: "/w/over", git: true, job_id: "job-over" });
+    });
+
+    it("still reads, enforces and lets the operator clear a store that already holds more than it may grow to", async () => {
+      // What a runner without the reservation could leave behind: more entries than the limit, and a dead runner's lease on top.
+      const crashed = { key: "/w/crashed", git: true, job_id: "job-crashed", ...deadRunner(), acquired_at: "2001-01-01T00:00:00.000Z" };
+      await writeStoreFile(Array.from({ length: STORE_CAPACITY + 1 }, (_, index) => storedEntry(index)), [crashed]);
+
+      expect(await listCheckoutQuarantines(root)).toHaveLength(STORE_CAPACITY + 2);
+      expect(await findConflictingQuarantine(root, "/w/repo-7", { git: true })).toMatchObject({ job_id: "job-7" });
+      expect(await findConflictingQuarantine(root, "/w/crashed", { git: true })).toMatchObject({ job_id: "job-crashed" });
+      // It takes nothing new, in any checkout, until the operator made room.
+      await expect(acquireCheckoutLease(root, { key: "/w/free", git: true, job_id: "job-next" })).rejects.toBeInstanceOf(CheckoutQuarantineCapacityError);
+      expect(await clearCheckoutQuarantine(root, { key: "/w/repo-7" })).toMatchObject({ cleared: [{ job_id: "job-7" }], remaining: [] });
+      expect(await clearCheckoutQuarantine(root, { key: "/w/crashed" })).toMatchObject({ cleared: [{ job_id: "job-crashed" }], remaining: [] });
+      expect(await clearCheckoutQuarantine(root, { key: "/w/repo-8" })).toMatchObject({ cleared: [{ job_id: "job-8" }], remaining: [] });
+      expect(await listCheckoutQuarantines(root)).toHaveLength(STORE_CAPACITY - 1);
+      await acquireCheckoutLease(root, { key: "/w/free", git: true, job_id: "job-next" });
+    });
+
+    it("refuses a lease whose quarantine entry would not fit the size limit, and never leaves a store the operator cannot clear", async () => {
+      // A store with less room left than the entry a lease may become (its key, a PID and a full-length reason).
+      const nearlyFull = entriesLeaving(800);
+      await writeStoreFile(nearlyFull);
+      await expect(acquireCheckoutLease(root, { key: "/w/new", git: true, job_id: "job-new" })).rejects.toBeInstanceOf(CheckoutQuarantineCapacityError);
+      expect(await listCheckoutLeases(root)).toEqual([]);
+      // Negative control: with room for that entry the same lease is granted, and it becomes a quarantine with its longest reason.
+      expect(await clearCheckoutQuarantine(root, { key: nearlyFull[1].key })).toMatchObject({ cleared: [{ job_id: "job-1" }] });
+      await acquireCheckoutLease(root, { key: "/w/new", git: true, job_id: "job-new" });
+      await promoteLeaseToQuarantine(root, { key: "/w/new", git: true, job_id: "job-new", pid: 4242, reason: "\u0000".repeat(5000) });
+      expect(await findConflictingQuarantine(root, "/w/new", { git: true })).toMatchObject({ job_id: "job-new", pid: 4242 });
+
+      // A store filled before leases kept that room free: dead runners' leases whose entries no longer fit the file.
+      const acquired_at = "2001-01-01T00:00:00.000Z";
+      const crashed = Array.from({ length: 40 }, (_, index) =>
+        ({ key: `/w/crashed-${index}`, git: true, job_id: `job-crashed-${index}`, ...deadRunner(), acquired_at }));
+      const tiny = storedEntry(9000, "/w/tiny");
+      await writeStoreFile([tiny, ...entriesLeaving(20, { entries: [tiny], leases: crashed })], crashed);
+      // Everything it names still holds, and nothing new starts (fail closed) ...
+      expect(await findConflictingQuarantine(root, "/w/crashed-3", { git: true })).toMatchObject({ job_id: "job-crashed-3" });
+      await expect(acquireCheckoutLease(root, { key: "/w/free", git: true, job_id: "job-next" })).rejects.toBeInstanceOf(CheckoutQuarantineCapacityError);
+      // ... but the operator can always clear: an entry, and the quarantine a dead lease stands for. The other leases stay on disk.
+      expect(await clearCheckoutQuarantine(root, { key: "/w/tiny" })).toMatchObject({ cleared: [{ job_id: "job-9000" }] });
+      expect(await clearCheckoutQuarantine(root, { key: "/w/crashed-3" })).toMatchObject({ cleared: [{ job_id: "job-crashed-3" }], remaining: [] });
+      expect((await listCheckoutLeases(root)).map((stored) => stored.job_id)).not.toContain("job-crashed-3");
+      expect(await listCheckoutLeases(root)).toHaveLength(crashed.length - 1);
+      expect(await findConflictingQuarantine(root, "/w/tiny", { git: true })).toBeUndefined();
+      expect(await findConflictingQuarantine(root, "/w/crashed-3", { git: true })).toBeUndefined();
+      expect(await findConflictingQuarantine(root, "/w/crashed-4", { git: true })).toMatchObject({ job_id: "job-crashed-4" });
     });
 
     it("refuses a second writer lease on an overlapping checkout while the first one is live, and grants it once that one is released", async () => {
@@ -290,21 +441,23 @@ describe("durable checkout quarantine", () => {
       // Order 1: a writer already holds its live lease, then the apply arrives. It is refused and the write never runs.
       await acquireCheckoutLease(root, { key: "/w/repo", git: true, job_id: "job-writer" });
       const write = vi.fn(async () => "applied");
-      await expect(withCheckoutGuard(root, { key: "/w/repo", git: true }, write)).rejects.toBeInstanceOf(CheckoutLeaseConflictError);
+      await expect(withCheckoutGuard(root, applyOf("/w/repo"), write)).rejects.toBeInstanceOf(CheckoutLeaseConflictError);
       expect(write).not.toHaveBeenCalled();
       // Negative control: another checkout is applied, and so is this one once the writer's tree is proven stopped.
-      expect(await withCheckoutGuard(root, { key: "/w/elsewhere", git: true }, write)).toBe("applied");
+      expect(await withCheckoutGuard(root, applyOf("/w/elsewhere"), write)).toBe("applied");
       expect(await releaseCheckoutLease(root, "/w/repo", "job-writer")).toBe(true);
-      expect(await withCheckoutGuard(root, { key: "/w/repo", git: true }, write)).toBe("applied");
+      expect(await withCheckoutGuard(root, applyOf("/w/repo"), write)).toBe("applied");
 
-      // Order 2: the apply holds the store lock, and a writer asks for its lease on the same checkout meanwhile. The lease waits
-      // for the write to end, so the writer is never spawned into a checkout that is being written.
+      // Order 2: the apply holds its lease, and a writer asks for its own lease on the same checkout meanwhile. An apply ends by
+      // itself, so the writer waits for it (up to its bound) and is never spawned into a checkout that is being written.
       const order: string[] = [];
       let leasing: Promise<unknown> | undefined;
-      await withCheckoutGuard(root, { key: "/w/repo", git: true }, async () => {
+      await withCheckoutGuard(root, applyOf("/w/repo"), async () => {
         leasing = acquireCheckoutLease(root, { key: "/w/repo", git: true, job_id: "job-late" }).then(() => order.push("leased"));
-        await sleep(LOCK_WAIT_PROBE_MS);
-        expect(await listCheckoutLeases(root)).toEqual([]);
+        // A writer whose wait runs out while the apply still holds the checkout is refused, with nothing stored for it.
+        await expect(acquireCheckoutLease(root, { key: "/w/repo", git: true, job_id: "job-impatient" }, { transientWaitMs: LOCK_WAIT_PROBE_MS }))
+          .rejects.toMatchObject({ lease: { job_id: "integration-1", purpose: "apply" } });
+        expect((await listCheckoutLeases(root)).map((stored) => stored.job_id)).toEqual(["integration-1"]);
         order.push("written");
       });
       await leasing;
@@ -786,38 +939,186 @@ describe("durable checkout quarantine", () => {
       expect(await listCheckoutLeases(root)).toEqual([]);
     }, SLOW_TEST_MS);
 
-    it("keeps the store lock from the apply's quarantine judgment until Git has written, so a quarantine published meanwhile cannot slip in between", async () => {
+    it("holds a durable apply lease on the target from before its state is judged until Git has written", async () => {
       const runner = await makeRunner();
       const job = await runner.run(worktreeWrite());
       const staged = await runner.integrate({ action: "stage", job_ids: [job.job_id] });
       expect(staged.stage).toMatchObject({ ok: true });
 
       const guard = quarantineStore.withCheckoutGuard;
-      let publication: Promise<unknown> | undefined;
-      let publicationDuringWrite: string | undefined;
-      let storedAfterWrite: unknown;
-      const guarded = vi.spyOn(quarantineStore, "withCheckoutGuard").mockImplementationOnce((stateDir, checkout, write, options) =>
-        guard(stateDir, checkout, async () => {
-          // The apply's judgment under the lock has passed and Git is about to write when another runner publishes a quarantine
-          // of the target. It must wait: the apply is never a write into a checkout that is already recorded as quarantined.
-          publication = recordCheckoutQuarantine(root, { key: repo, git: true, job_id: "escaped-job", pid: process.pid, reason: "process still running" });
-          publicationDuringWrite = await Promise.race([publication.then(() => "published"), sleep(LOCK_WAIT_PROBE_MS).then(() => "waiting")]);
-          const result = await write();
-          storedAfterWrite = { quarantines: await listCheckoutQuarantines(root), applied: await readFile(join(repo, "feature.txt"), "utf8") };
-          return result;
+      let leasesDuringWork: CheckoutLease[] = [];
+      // A writer that ended right before the apply's lease was granted left a file at a staged path. Whatever the apply checked
+      // about the target before it held the lease would be stale now.
+      const guarded = vi.spyOn(quarantineStore, "withCheckoutGuard").mockImplementationOnce((stateDir, claim, work, options) =>
+        guard(stateDir, claim, async (handle) => {
+          leasesDuringWork = await listCheckoutLeases(root);
+          await writeFile(join(repo, "feature.txt"), "written before the lease\n");
+          return work(handle);
         }, options));
-
-      const applied = await runner.integrate({ action: "apply", integration_id: staged.integration_id });
+      // The target is judged under the lease, so the apply sees that write and refuses instead of writing over a stale check.
+      await expect(runner.integrate({ action: "apply", integration_id: staged.integration_id })).rejects.toMatchObject({ code: "TARGET_DIRTY" });
       expect(guarded).toHaveBeenCalledTimes(1);
-      expect(guarded.mock.calls[0][1]).toEqual({ key: repo, git: true });
-      expect(applied.apply).toMatchObject({ applied: true, changed_files: ["feature.txt"] });
-      expect(publicationDuringWrite).toBe("waiting");
-      expect(storedAfterWrite).toEqual({ quarantines: [], applied: "integrated\n" });
+      expect(guarded.mock.calls[0][1]).toEqual({ key: repo, git: true, job_id: staged.integration_id, purpose: "apply" });
+      expect(leasesDuringWork).toEqual([expect.objectContaining({ key: repo, job_id: staged.integration_id, purpose: "apply", pid: process.pid })]);
+      expect(await readFile(join(repo, "feature.txt"), "utf8")).toBe("written before the lease\n");
+      // A refused apply gives the lease back and quarantines nothing.
+      expect(await listCheckoutLeases(root)).toEqual([]);
+      expect(await listCheckoutQuarantines(root)).toEqual([]);
 
-      // The publication lands as soon as the write is done, and from then on the checkout is refused.
-      await publication;
-      expect((await listCheckoutQuarantines(root)).map((stored) => stored.job_id)).toEqual(["escaped-job"]);
-      await expect(runner.run(sharedWrite(repo))).rejects.toMatchObject({ ...QUARANTINED, details: { quarantined_job_id: "escaped-job" } });
+      // Negative control: with the target as it was staged, the same integration applies, and the lease is gone afterwards.
+      await rm(join(repo, "feature.txt"));
+      const applied = await runner.integrate({ action: "apply", integration_id: staged.integration_id });
+      expect(applied.apply).toMatchObject({ applied: true, changed_files: ["feature.txt"] });
+      expect(await readFile(join(repo, "feature.txt"), "utf8")).toBe("integrated\n");
+      expect(await listCheckoutLeases(root)).toEqual([]);
+    }, SLOW_TEST_MS);
+
+    it("refuses a second apply while a live apply lease holds the target, and quarantines the target of an apply whose runner died", async () => {
+      const runner = await makeRunner();
+      const job = await runner.run(worktreeWrite());
+      const staged = await runner.integrate({ action: "stage", job_ids: [job.job_id] });
+      expect(staged.stage).toMatchObject({ ok: true });
+      const apply = () => runner.integrate({ action: "apply", integration_id: staged.integration_id });
+
+      // Another runner (this process stands for it) is applying into the target: a second apply is refused, retryably, with
+      // nothing written and nothing quarantined.
+      await withCheckoutGuard(root, { key: repo, git: true, job_id: "peer-integration", purpose: "apply" }, async () => {
+        await expect(apply()).rejects.toMatchObject({
+          code: "CHECKOUT_QUARANTINED", retryable: true, message: expect.stringContaining("integration apply"),
+          details: { live_writer_job_id: "peer-integration", checkout_key: repo, writer_lease_held: true, lease_purpose: "apply" },
+        });
+        await expect(stat(join(repo, "feature.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+      });
+      expect(await listCheckoutQuarantines(root)).toEqual([]);
+
+      // Another runner died in the middle of its apply into the target: its apply lease is all it left behind.
+      await writeFile(join(root, QUARANTINE_FILE_NAME), JSON.stringify({
+        version: 1, entries: [],
+        leases: [{ key: repo, git: true, job_id: "crashed-integration", purpose: "apply", ...deadRunner(), acquired_at: "2001-01-01T00:00:00.000Z" }],
+      }));
+      const expected = { ...QUARANTINED, details: { quarantined_job_id: "crashed-integration", checkout_key: repo } };
+      await expect(apply()).rejects.toMatchObject({ ...expected, message: expect.stringContaining("integration apply") });
+      await expect(stat(join(repo, "feature.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(runner.run(sharedWrite(repo, { prompt: script(writeFileCode("tracked.txt", "two\n") + say("ok")) }))).rejects.toMatchObject(expected);
+      expect(await readFile(join(repo, "tracked.txt"), "utf8")).toBe("one\n");
+      expect(await listCheckoutQuarantines(root)).toEqual([expect.objectContaining({
+        key: repo, git: true, job_id: "crashed-integration", reason: expect.stringContaining("applying this integration"),
+      })]);
+      expect(await listCheckoutLeases(root)).toEqual([]);
+
+      // Only the operator lifts it; then the same staged integration applies.
+      expect(await cli("clear", "--cwd", repo, "--expect-job", "crashed-integration")).toMatchObject({ code: 0 });
+      expect((await apply()).apply).toMatchObject({ applied: true, changed_files: ["feature.txt"] });
+      expect(await readFile(join(repo, "feature.txt"), "utf8")).toBe("integrated\n");
+    }, SLOW_TEST_MS);
+
+    it("refuses to check, stage, apply or discard a worktree result while a live writer lease of another runner holds that worktree", async () => {
+      const runner = await makeRunner();
+      const job = await runner.run(worktreeWrite());
+      expect(job).toMatchObject({ status: "completed" });
+      const worktreeKey = await realpath(job.worktree!.path);
+      const held = {
+        code: "CHECKOUT_QUARANTINED", retryable: true, message: expect.stringContaining("integration of a worktree result"),
+        details: { live_writer_job_id: "peer-continuation", checkout_key: worktreeKey, writer_lease_held: true },
+      };
+
+      // A continuation that another runner process runs in this worktree may still be changing the result the job captured.
+      await acquireCheckoutLease(root, { key: worktreeKey, git: true, job_id: "peer-continuation" });
+      for (const action of ["check", "stage", "discard"] as const) {
+        await expect(runner.integrate({ action, job_ids: [job.job_id] })).rejects.toMatchObject(held);
+      }
+      expect(await readFile(join(job.worktree!.path, "feature.txt"), "utf8")).toBe("integrated\n");
+      expect(await listCheckoutQuarantines(root)).toEqual([]);
+
+      // Once that writer's tree is proven stopped the result is staged; a lease taken again before the apply refuses the apply.
+      expect(await releaseCheckoutLease(root, worktreeKey, "peer-continuation")).toBe(true);
+      const staged = await runner.integrate({ action: "stage", job_ids: [job.job_id] });
+      expect(staged.stage).toMatchObject({ ok: true });
+      await acquireCheckoutLease(root, { key: worktreeKey, git: true, job_id: "peer-continuation" });
+      await expect(runner.integrate({ action: "apply", integration_id: staged.integration_id })).rejects.toMatchObject(held);
+      await expect(stat(join(repo, "feature.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await releaseCheckoutLease(root, worktreeKey, "peer-continuation")).toBe(true);
+      expect((await runner.integrate({ action: "apply", integration_id: staged.integration_id })).apply).toMatchObject({ applied: true });
+    }, SLOW_TEST_MS);
+
+    it("never removes a worktree that a live writer lease of another runner holds, on discard and on apply with cleanup", async () => {
+      const runner = await makeRunner();
+      const applied = await runner.run(worktreeWrite());
+      const discarded = await runner.run(worktreeWrite({ prompt: script(writeFileCode("second.txt", "second\n") + say("ok")) }));
+      const staged = await runner.integrate({ action: "stage", job_ids: [applied.job_id] });
+      expect(staged.stage).toMatchObject({ ok: true });
+      const heldBy = (jobId: string) => expect.stringContaining(`live writer lease of job ${jobId}`);
+
+      // In both cases the peer's writer takes the worktree after the request was admitted, right before the removal: the
+      // in-memory reservation of this runner knows nothing of it, so only the durable cleanup lease can still refuse.
+      const discard = integration.discardCandidates;
+      vi.spyOn(integration, "discardCandidates").mockImplementationOnce(async (options) => {
+        await acquireCheckoutLease(root, { key: await realpath(discarded.worktree!.path), git: true, job_id: "peer-continuation" });
+        return discard(options);
+      });
+      expect((await runner.integrate({ action: "discard", job_ids: [discarded.job_id] })).discard?.results)
+        .toEqual([{ job_id: discarded.job_id, removed: false, reason: heldBy("peer-continuation") }]);
+      expect(await readFile(join(discarded.worktree!.path, "second.txt"), "utf8")).toBe("second\n");
+
+      const apply = integration.applyIntegration;
+      vi.spyOn(integration, "applyIntegration").mockImplementationOnce(async (options) => {
+        await acquireCheckoutLease(root, { key: await realpath(applied.worktree!.path), git: true, job_id: "peer-writer" });
+        return apply(options);
+      });
+      const result = await runner.integrate({ action: "apply", integration_id: staged.integration_id, cleanup: true });
+      // The apply itself landed; of the two worktrees to clean up only the stage, which nobody holds, was removed.
+      expect(result.apply).toMatchObject({ applied: true, cleaned_job_ids: [staged.integration_id], cleanup_warnings: [heldBy("peer-writer")] });
+      expect(await readFile(join(repo, "feature.txt"), "utf8")).toBe("integrated\n");
+      expect(await readFile(join(applied.worktree!.path, "feature.txt"), "utf8")).toBe("integrated\n");
+      // Every cleanup lease was given back: only the peers' writer leases are left, and nothing was quarantined.
+      expect((await listCheckoutLeases(root)).map((stored) => stored.job_id).sort()).toEqual(["peer-continuation", "peer-writer"]);
+      expect(await listCheckoutQuarantines(root)).toEqual([]);
+
+      // Negative control: once the peer's writer is proven stopped the same discard removes the worktree.
+      expect(await releaseCheckoutLease(root, await realpath(discarded.worktree!.path), "peer-continuation")).toBe(true);
+      expect((await runner.integrate({ action: "discard", job_ids: [discarded.job_id] })).discard?.results)
+        .toEqual([{ job_id: discarded.job_id, removed: true }]);
+      await expect(stat(discarded.worktree!.path)).rejects.toMatchObject({ code: "ENOENT" });
+    }, SLOW_TEST_MS);
+
+    it("publishes a job's terminal record only after its checkout was settled, so a finished job is never readable ahead of its quarantine", async () => {
+      const runner = await makeRunner();
+      const statusOnDisk = async (jobId: string) =>
+        (JSON.parse(await readFile(join(root, "runs", jobId, "meta.json"), "utf8")) as JobRecord).status;
+      const settledWhile: Record<"promoted" | "released", string[]> = { promoted: [], released: [] };
+      const promote = quarantineStore.promoteLeaseToQuarantine;
+      vi.spyOn(quarantineStore, "promoteLeaseToQuarantine").mockImplementation(async (stateDir, entry) => {
+        settledWhile.promoted.push(await statusOnDisk(entry.job_id));
+        return promote(stateDir, entry);
+      });
+      const release = quarantineStore.releaseCheckoutLease;
+      vi.spyOn(quarantineStore, "releaseCheckoutLease").mockImplementation(async (stateDir, key, jobId) => {
+        settledWhile.released.push(await statusOnDisk(jobId));
+        return release(stateDir, key, jobId);
+      });
+
+      // A clean exit whose process tree was never verified: the writer lease becomes a quarantine of the worktree.
+      const terminate = vi.spyOn(processTree, "terminateProcessTree").mockResolvedValue({
+        signalSent: "SIGTERM", terminated: false, reason: "fixture: the process table could not be read", processTableUnavailable: true,
+      });
+      let unverified: JobRecord;
+      try {
+        unverified = await runner.run(worktreeWrite());
+      } finally {
+        terminate.mockRestore();
+      }
+      expect(unverified).toMatchObject({ status: "completed", worktree: { result_commit: expect.any(String) } });
+      // While the lease was turned into the quarantine, the record on disk was not terminal yet: no other runner could have read
+      // the job as completed (and taken its worktree result) before the quarantine named the worktree.
+      expect(settledWhile).toEqual({ promoted: ["running"], released: [] });
+      expect(await statusOnDisk(unverified.job_id)).toBe("completed");
+      expect((await listCheckoutQuarantines(root)).map((stored) => stored.job_id)).toEqual([unverified.job_id]);
+
+      // The same order for a writer whose tree was proven stopped: its lease is released first, then the record is published.
+      const verified = await runner.run(worktreeWrite());
+      expect(verified).toMatchObject({ status: "completed" });
+      expect(settledWhile).toEqual({ promoted: ["running"], released: ["running"] });
+      expect(await listCheckoutLeases(root)).toEqual([]);
     }, SLOW_TEST_MS);
 
     it("turns the lease of a fresh worktree whose runner died into a durable quarantine of that worktree", async () => {
@@ -904,23 +1205,23 @@ describe("durable checkout quarantine", () => {
       // Once that writer's tree is proven stopped the same staged integration applies.
       expect(await releaseCheckoutLease(root, repo, "live-writer")).toBe(true);
 
-      // Order 2: the apply is under way and a writer asks for its lease on the same checkout. It waits for the store lock, so it
-      // is never spawned into a checkout that is being written.
+      // Order 2: the apply is under way and a writer asks for its lease on the same checkout. It waits for the apply's lease, so
+      // it is never spawned into a checkout that is being written.
       const guard = quarantineStore.withCheckoutGuard;
       let writer: Promise<JobRecord> | undefined;
       let writerDuringApply: string | undefined;
       let leasesDuringApply: CheckoutLease[] | undefined;
-      vi.spyOn(quarantineStore, "withCheckoutGuard").mockImplementationOnce((stateDir, checkout, write, options) =>
-        guard(stateDir, checkout, async () => {
+      vi.spyOn(quarantineStore, "withCheckoutGuard").mockImplementationOnce((stateDir, claim, work, options) =>
+        guard(stateDir, claim, async (handle) => {
           writer = runner.run(sharedWrite(repo, { prompt: script(writeFileCode("tracked.txt", "two\n") + say("ok")) }));
           writerDuringApply = await Promise.race([writer.then(() => "finished"), sleep(LOCK_WAIT_PROBE_MS).then(() => "waiting")]);
           leasesDuringApply = await listCheckoutLeases(root);
-          return write();
+          return work(handle);
         }, options));
       const applied = await runner.integrate({ action: "apply", integration_id: staged.integration_id });
       expect(applied.apply).toMatchObject({ applied: true, changed_files: ["feature.txt"] });
       expect(writerDuringApply).toBe("waiting");
-      expect(leasesDuringApply).toEqual([]);
+      expect(leasesDuringApply).toEqual([expect.objectContaining({ key: repo, job_id: staged.integration_id, purpose: "apply" })]);
       // After the apply the writer takes its lease, runs, and releases it.
       expect(await writer).toMatchObject({ status: "completed" });
       expect(await readFile(join(repo, "feature.txt"), "utf8")).toBe("integrated\n");

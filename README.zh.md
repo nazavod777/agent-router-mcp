@@ -3,7 +3,7 @@
 <img src="assets/hero.svg" width="800" alt="终端演示：agrmcp doctor 检查 CLI，orch_plan_preview 生成经过校验的路由表，智能体立即并行发起 3 个 orch_run，orch_status 报告 3/3 completed"><br><br>
 
 <img src="assets/b-harnesses.svg" height="28" alt="18 个 CLI Harness"> <img src="assets/b-clients.svg" height="28" alt="适配任意 IDE 与独立 CLI"> <img src="assets/b-claude.svg" height="28" alt="Claude Code"> <img src="assets/b-codex.svg" height="28" alt="Codex CLI"> <img src="assets/b-dsh.svg" height="28" alt="DSH"> <img src="assets/b-pi.svg" height="28" alt="Pi"><br>
-<img src="assets/b-nodejs.svg" height="28" alt="Node.js 22+"> <img src="assets/b-mcp.svg" height="28" alt="MCP stdio"> <img src="assets/b-worktree.svg" height="28" alt="git worktree"> <img src="assets/b-webui.svg" height="28" alt="local Web UI"> <img src="assets/b-license.svg" height="28" alt="MIT"><br><br>
+<img src="assets/b-nodejs.svg" height="28" alt="Node.js 22.12+"> <img src="assets/b-mcp.svg" height="28" alt="MCP stdio"> <img src="assets/b-worktree.svg" height="28" alt="git worktree"> <img src="assets/b-webui.svg" height="28" alt="local Web UI"> <img src="assets/b-license.svg" height="28" alt="MIT"><br><br>
 
 <a href="README.md">🇬🇧 English</a> · <a href="README.ru.md">🇷🇺 Русский</a> · <a href="README.zh.md">🇨🇳 中文</a>
 
@@ -56,7 +56,7 @@
 | 🧠 **反炒作默认目录** | 12 家实验室 45 款模型与 25 个角色，写明真实短板、跨厂商评审机制、未安装 CLI 自动回退并避开 `max` 陷阱 |
 | 🎛️ **Technical Ledger 本地设置界面** | 零依赖本地 Web 编辑器（`agrmcp settings`），提供运维表格、实时 harness 健康状态与委派就绪情况、旧版预设键弃用提示横幅（预设标签页已移除）、按组展示的 `[defaults]` 编辑器（路由策略、计划预算、角色人设以及 v0.4.0 的 CLI-only 默认项 `max_review_rounds`、`dirty_worktree_snapshot`、`worktree_seed`、`require_verified_apply` 不在编辑器中：请通过 `agrmcp config set` 或 `models.toml` 配置）、模型发现审查抽屉、感知驱动的 harness 与模型字段、自定义主题下拉菜单、带状态的常驻保存栏、保存规则提示、favicon 图标、`/` 搜索、只读的 **Runs & Plans** 标签页及严格的离线 nonce CSP |
 | 🛡️ **受控安全执行** | 纯 argv 启动（无 shell）、`ORCH_DEPTH` 防递归、二进制身份校验（`fx`/`agent`）、严格 `readonly` 校验、进程组与孙进程回收、密钥脱敏以及输出上限保护 |
-| 🧪 **全离线测试套件** | 104 个测试文件共 6,768 项测试，覆盖全部 18 个驱动、Windows 进程树 / 沙箱 / 环境变量大小写 / T3 Code 配置档案、模拟 CLI 集成、无预设模型池排序 / 统一路由准入 / 角色质量下限 / 旧版预设兼容垫片、节点级重选与可选跳过、持久化工作区隔离、集成闸门清单与锦标赛胜者校验、计划 DAG / 工作流模板 / 输出契约 / Best-of-N / 死循环检测 / Worktree integration、持久化谱系收敛账本与增量审查数据包、`agrmcp setup` / `agrmcp mcp` 配置编辑器、按会话并发与基于活动的超时、Web UI 安全与运行面板、目录字节预算、文档 TOML 示例、`agrmcp wait` / `runs` / `stats` / `worktrees`、CLI 限制发现、模型发现、配置隔离、检查点、宽松的 MCP 入参校验、`CONTENT_REFUSAL` 改道、审查模式与等级、脏工作树快照、法定数等待、计划预算 / 熔断器 / 验证证据 / 计划时间线与真实 `stdio` MCP 冒烟检查 |
+| 🧪 **全离线测试套件** | 104 个测试文件共 6,812 项测试，覆盖全部 18 个驱动、Windows 进程树 / 沙箱 / 环境变量大小写 / T3 Code 配置档案、模拟 CLI 集成、无预设模型池排序 / 统一路由准入 / 角色质量下限 / 旧版预设兼容垫片、节点级重选与可选跳过、持久化工作区隔离、集成闸门清单与锦标赛胜者校验、计划 DAG / 工作流模板 / 输出契约 / Best-of-N / 死循环检测 / Worktree integration、持久化谱系收敛账本与增量审查数据包、`agrmcp setup` / `agrmcp mcp` 配置编辑器、按会话并发与基于活动的超时、Web UI 安全与运行面板、目录字节预算、文档 TOML 示例、`agrmcp wait` / `runs` / `stats` / `worktrees`、CLI 限制发现、模型发现、配置隔离、检查点、宽松的 MCP 入参校验、`CONTENT_REFUSAL` 改道、审查模式与等级、脏工作树快照、法定数等待、计划预算 / 熔断器 / 验证证据 / 计划时间线与真实 `stdio` MCP 冒烟检查 |
 
 ## 🎯 解决什么问题
 
@@ -476,7 +476,7 @@ agrmcp models discover --apply --all-new --revision <rev>   # 所有新模型，
 | `orch_catalog`（简要） | 以 `pool: { cols, rows }` 加共享 `dict` 返回完整的就绪模型池，另含 `harnesses`、`available_roles` 与 `role_floors`；`roles` + `top` 保留每个角色的最佳模型，`models` / `detail: "full"` 返回丰富卡片 |
 | 路由选择 | 每个子任务的 `model` / `harness` / `effort`、计划级 `routes: { <role>: { model, harness?, effort? } }`（`workflow.deliverables` 的同级交付物共用一条路由）、锦标赛的 `candidate_routes` |
 | 模型池排序 | 编排器未指定的部分按 `role_fit`、`[roles.<role>].prefer_models`、厂商独立性、新鲜度、成本、速度与 `effort_profile` 确定性选取；绝不隐式选择 `max` 或 `avoid` 的 effort |
-| 准入网关 | 角色下限（`defaults.enforce_role_floors`，默认 `true`，裁决类角色需经核实的 `medium`+ effort）、`avoid_roles`，以及运维方上限 `max_cost_tier`、`max_effort`、`allowed_models`、`allowed_vendors`，对任何路由来源都生效 |
+| 准入网关 | 角色下限（`defaults.enforce_role_floors`，默认 `true`，裁决类角色需经核实的 `medium`+ effort）、`avoid_roles`，以及运维方上限 `max_cost_tier`、`max_effort`、`allowed_models`、`allowed_vendors`，对任何路由来源都生效（仅 0.6.0 之前已保存计划中未改动的旧版预设路由仍免于角色下限） |
 | 节点控制 | `reroute: true`（受 `max_node_reroutes` 约束）、带 `skip: true` 的可选叶子节点、持久检出隔离、`integration_gates` 与锦标赛胜者核验 |
 
 裁决类角色（`review`、`spec_review`、`security`、`judge`）有质量下限（`orch_catalog` 中的 `role_floors`）：低于下限的路由，或指向 `[models.<id>].avoid_roles` 列出该角色的模型的路由，会以 `CAPABILITY_MISMATCH` 被拒绝：预览时如此，运行时在启动任何进程之前再次如此（带角色的 `orch_run`、已保存的路由、`auto_advance` 与每一次改道）；设置 `defaults.enforce_role_floors = false` 则仅发出警告。服务器无法排序的 effort（例如 `"default"`）无法通过裁决类下限，除非卡片通过 `effort_profile.<effort>.rank` 做了映射。简要 `orch_catalog` 行显示每个模型的厂商、`avoid` 角色与可用 effort。若 `design_consult` 没有已就绪且满足下限的独立替代，厂商警告附带 `alternatives: []`，并保留更强的路由。示例：[`docs/examples/pool-routing.toml`](docs/examples/pool-routing.toml)（卡片元数据、运维方策略、角色 `prefer_models`、人格）。
@@ -513,7 +513,7 @@ agrmcp models discover --apply --all-new --revision <rev>   # 所有新模型，
 | `agrmcp doctor [--json]` | 探测全部 18 个 harness（最多 4 并发），输出版本、登录态、契约、沙箱等级、从各 CLI 自身配置发现的并行/深度限制与配置健康度（感知驱动的 `config_diagnostics`、自定义包装器警告，以及未配置模型的离线 `discovery_hints` 计数）；还会输出 `MCP client registrations` 表（`--json` 中为 `mcp_clients[]`），并在出现不一致时告警，例如某 CLI 已安装技能但其 MCP 条目缺失、被禁用或已过期 |
 | `agrmcp models discover [--harness <id>] [--offline] [--all] [--json]` | 预览 CLI 报告的或保存在其自身配置中的模型（不写入任何内容）；添加 `--apply --select <key>[,<key>...]` 或 `--apply --all-new`（每次调用最多 50 个）以及 `--revision <rev>` 即可导入 |
 | `agrmcp wait --job <id> [--job <id> ...] [--until any\|all\|quorum] [--timeout <sec>] [--settle-ms <ms>] [--state-dir <path>]` | 使用内核 `fs.watch` 事件等待，并每 5 秒安全检查一次；支持位置参数 ID 或逗号分隔的 `--job`；`quorum`（仅限 readonly 任务；`--min-completed`、`--straggler-grace-sec`、`--vendor`、`--host-vendor`）会继续等待仍在运行的任务，直到落后者宽限期结束，并在以最新读取确认法定数后以退出码 `0` 退出，且绝不取消落后者；默认使用 `any`，超时为 1800 秒（上限 7200 秒），合并窗口为 1500 毫秒；退出码 `0` 表示已到终态（`any`、`all` 或已确认的 `quorum`），`2` 表示超时，`130` 表示被取消（SIGINT/SIGTERM） |
-| `agrmcp config path\|show\|get\|set\|reset` | 在终端查看、修改或重置稀疏用户配置；点分路径可用引号包裹 ID（`models."<id>".tier`），或使用 `--section <defaults\|harnesses\|models\|aliases\|roles> --id <id> [--field <field>]`；`reset` 支持 `aliases`、`aliases.<id>`、`models.<id>.<field>`、`harnesses.<id>.<field>` 与 `legacy-presets`（删除旧配置遗留的失效 `[presets.*]`、`default_preset` 与 `auto_presets`） |
+| `agrmcp config path\|show\|get\|set\|reset` | 在终端查看、修改或重置稀疏用户配置；点分路径可用引号包裹 ID（`models."<id>".tier`），或使用 `--section <defaults\|harnesses\|models\|aliases\|roles> --id <id> [--field <field>]`；`reset` 支持 `aliases`、`aliases.<id>`、`models.<id>.<field>`、`harnesses.<id>.<field>`、`roles.<role>` 与 `legacy-presets`（删除旧配置遗留的失效 `[presets.*]`、`default_preset` 与 `auto_presets`） |
 | `agrmcp skill print\|path\|install [--target <cli>\|all] [--dir <路径>]` | 打印或将 `skills/orchestrate/SKILL.md` 安装到受支持的 CLI 技能目录 |
 | `agrmcp runs [--plan <id>] [--active] [--plans] [--limit <N>] [--json]` | 列出近期运行（最新在前，默认 20 条）；加 `--plans` 则列出计划 DAG 摘要（批次、进度、未合入工作、成本） |
 | `agrmcp runs timeline <plan_id> [--limit <N>] [--json]` | 单个计划按顺序排列的控制决策（准入、完成、拒绝、改派、收尾、停止、验证、集成），附带上报的成本与 `cost_coverage`；从有上限的 `0600` 事件日志读取，旧计划则从计划与任务记录重建 |
@@ -577,24 +577,24 @@ npm run build && npm run typecheck && npm test
 | 🔒 **设置界面安全** | `Host` 防重绑定、一次性令牌换 cookie、`Origin`/CSRF/`Content-Type`/体积限制、409 冲突、动态 `supported_drivers`、重置备份、模型发现预览与导入（含 409 冲突和 410 过期的恢复） |
 | 📡 **MCP stdio 冒烟** | 真实启动 JSON-RPC `stdio` 服务器、`tools/list`、18 harness 目录在 24 KB 预算内完整分页、`orch_plan_preview`、`orch_run` → `orch_status` |
 
-离线套件包含 **104 个文件中的 6,768 项测试**，涵盖 Windows 进程树、沙箱、环境变量大小写与 T3 Code 配置档案。
+离线套件包含 **104 个文件中的 6,812 项测试**，涵盖 Windows 进程树、沙箱、环境变量大小写与 T3 Code 配置档案。
 
 ## 🗂️ 目录结构
 
 | | 路径 | 内容 |
 |:---:|---|---|
 | 🔌 | `src/drivers.ts` | 全部 18 个 `DRIVER_KINDS` 与元数据的唯一权威来源 |
-| 📚 | `defaults/catalog.toml` | 内置目录：18 个 harness、45 款模型、24 个别名（旧版 `[presets.*]` 块会被路由忽略） |
+| 📚 | `defaults/catalog.toml` | 内置目录：18 个 harness、45 款模型、24 个别名 |
 | 🧭 | `skills/orchestrate/SKILL.md` | 跨 CLI 快速自主编排协议 |
 | 🧩 | `src/adapters/` | 18 个 CLI 适配器（`claude`、`codex`、`dsh`、`pi`、`antigravity`、`opencode`、`gemini`/`qwen`、带 `bwrap`/Landlock/Seatbelt/WSL2 沙箱与凭据租约的 `freehand`、`vendor-clis`、`ecosystem`）、公共解析器与有界探测池 |
 | ⚙️ | `src/config/` | 稀疏 TOML 解析器（按对象隔离）、Zod 校验、共享的对象 ID 策略（`ids.ts`）、带锁原子写入、跨平台 CLI 限制发现 |
 | 🔍 | `src/discovery/` | 模型发现：离线本地读取器、零 token 的 CLI 列表探测、净化器、富化为可审查候选项、预览/应用服务 |
-| 🗺️ | `src/planner/` 与 `src/roles/` | 25 角色注册表、5 个声明式工作流模板、模型池排序、统一的路由准入网关、跨厂商评审保护与计划 DAG 预览生成器 |
-| 🛡️ | `src/runtime/` | 运行器、worktree 管理、任务存储、并发解析器、检查点、输出契约、计划账本、谱系收敛账本、增量审查数据包、`orch_integrate` 集成流程、卡死循环检测、运行遥测、进程树回收与脱敏 |
+| 🗺️ | `src/planner/` 与 `src/roles/` | 25 角色注册表、6 个声明式工作流模板、模型池排序、统一的路由准入网关、跨厂商评审保护与计划 DAG 预览生成器 |
+| 🛡️ | `src/runtime/` | 运行器、worktree 管理、任务存储、并发解析器、检查点、输出契约、计划账本、谱系收敛账本、增量审查数据包、`orch_integrate` Worktree 集成、卡死循环检测、运行遥测、进程树回收与脱敏 |
 | <img src="assets/c-mcp.svg" height="20" align="absmiddle" alt="MCP"> | `src/mcp/` 与 `src/cli/` | `stdio` MCP 服务器、7 个工具处理器与 统一的 `agrmcp` CLI、`agrmcp setup` / `agrmcp mcp` 安装器、`agrmcp models discover`、`agrmcp runs` / `stats` / `worktrees`、宽松入参校验 |
 | 🎛️ | `src/settings-ui/` | 加固本地 HTTP 服务器与零依赖 HTML/JS 可视化编辑器，含只读的 Runs & Plans 标签页 |
 | 🎨 | [`DESIGN.md`](DESIGN.md) | 设置界面的视觉设计规范、布局与交互约定 |
-| 🧪 | `tests/` | 104 个文件 6,768 项离线测试（单元测试、DAG/模板/契约/谱系收敛/增量数据包/integration/死循环检测、`agrmcp wait`/`runs`/`stats`/`worktrees`、TOML 示例、多驱动适配、模型发现、UI 安全与运行面板、MCP 冒烟） |
+| 🧪 | `tests/` | 104 个文件 6,812 项离线测试（单元测试、DAG/模板/契约/谱系收敛/增量数据包/integration/死循环检测、`agrmcp wait`/`runs`/`stats`/`worktrees`、TOML 示例、多驱动适配、模型发现、UI 安全与运行面板、MCP 冒烟） |
 | 🎨 | `assets/` | README 用的 SVG |
 | 🤖 | `AGENTS.md` | 面向 AI 编程智能体的简明说明：任务分支、硬性约束与快速操作手册 |
 | 🤖 | `CLAUDE.md` | 引导 Claude Code 读取 `AGENTS.md` |

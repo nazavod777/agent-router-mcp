@@ -4,7 +4,8 @@
  * preview did not apply, and the reverse. It judges two things: the operator's routing policy (`[defaults]` allowlists and
  * ceilings) and the role's quality floor.
  */
-import { antigravityPinnedEffort } from "../adapters/antigravity.js";
+import { antigravityNativeEffort } from "../adapters/antigravity.js";
+import { claudeNativeEffort } from "../adapters/claude.js";
 import type { ConfigSnapshot, ResolvedHarness, ResolvedModel } from "../config/resolver.js";
 import { resolveModelAlias } from "../config/resolver.js";
 import { EFFORT_RANK, type EffortLadderLevel } from "../config/schema.js";
@@ -323,14 +324,17 @@ export function suggestedRouteEffort(
 const FLOOR_EXEMPT_SOURCE: RouteAdmissionSource = "preset";
 
 /**
- * The effort a route really runs at. An Antigravity model name may pin its own effort (`<model>-high`), which the CLI honours over
- * the catalog effort, so the routing policy and the role floor judge that one. Every consumer of the admission gate (the preview,
- * the pool, a reroute and the runtime) goes through this, so none of them can disagree on a pinned suffix model.
+ * The effort a route really runs at, the very value the adapter puts on the CLI's argv. An Antigravity model name may pin its
+ * own effort (`<model>-high`), which the CLI honours over the catalog effort; otherwise Antigravity maps `maximum` to `max` and
+ * `off` to `low`, and Claude maps `maximum` to `max`. The routing policy, the role floor and the implicit-`max` ban judge this
+ * one, and every consumer of the admission gate (the preview, the pool, a reroute and the runtime) goes through it, so none
+ * of them can disagree with the adapter on an alias or a pinned suffix model.
  */
 export function nativeRouteEffort(
   harness: Pick<ResolvedHarness, "driver">, model: Pick<ResolvedModel, "cli_model">, effort: string,
 ): string {
-  return harness.driver === "antigravity" ? antigravityPinnedEffort(model.cli_model) ?? effort : effort;
+  if (harness.driver === "antigravity") return antigravityNativeEffort(model.cli_model, effort);
+  return harness.driver === "claude" ? claudeNativeEffort(effort) : effort;
 }
 
 /** The `missing_capabilities` tag and the reason of a pool pick that would run at `max`. */

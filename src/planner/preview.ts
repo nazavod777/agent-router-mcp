@@ -1355,7 +1355,8 @@ function selectModel(context: RoutingContext, subtask: NormalizedSubtask, mode: 
   // A model with no acceptable effort short of `max` is never picked by the pool; one named by the caller (or the last-resort
   // fallback on an empty pool) keeps the effort its own card declares, and the admission gate judges it.
   const routedEffort = routeEffort ??
-    resolvePoolEffort(roleId, base.model, complexity === "standard" ? undefined : complexity, config.defaults.max_effort) ??
+    resolvePoolEffort(roleId, base.model, complexity === "standard" ? undefined : complexity, config.defaults.max_effort,
+      (value) => nativeRouteEffort(base.harness, base.model, value)) ??
     base.model.default_effort;
   const pinned = override.effort !== undefined;
   const rightSizes = !pinned && subtask.delta_review === true && mode === "readonly";

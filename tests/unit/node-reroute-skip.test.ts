@@ -368,6 +368,90 @@ describe("node reroute and skip in the plan ledger", () => {
     expect((await stateOf(planId, "main")).active_attempt).toBeUndefined();
   });
 
+  it("rolls a fresh attempt back to the attempt it replaced as that one is NOW: finished if it finished meanwhile, never a ghost `running`", async () => {
+    const planId = await savePlan([
+      { id: "main", title: "Main", task_type: "research" },
+      { id: "solo", title: "Solo", task_type: "research", optional: true },
+    ]);
+    /** The transition a finished job writes: it answers only for the attempt it belongs to. */
+    const finish = (jobId: string, status: JobRecord["status"]) => (state: { latest_job_id?: string }) =>
+      state.latest_job_id === jobId ? { ...state, status } : undefined;
+    const dead = { pid: exitedPid(), host_id: currentHostId() };
+    const startRunning = async (id: string, jobId: string) => {
+      expect((await ledger.reserveNodeAdmission(planId, id, { jobId })).ok).toBe(true);
+      await ledger.updateNode(planId, id, { status: "running" });
+    };
+
+    // Attempt A runs. A `fresh` attempt B is queued beside it by a runner that then dies, and A finishes while B is still queued.
+    await startRunning("solo", "job-a");
+    expect((await ledger.reserveNodeAdmission(planId, "solo", { jobId: "job-b", supersedeRunning: true, owner: dead })).ok).toBe(true);
+    expect(await ledger.settlePlanNodeTerminal(planId, "solo", finish("job-a", "failed"), { jobId: "job-a", status: "failed" }))
+      .toMatchObject({ node_updated: false });
+    // B still holds the node; what its reservation would restore has followed A to its end.
+    expect(await stateOf(planId, "solo")).toMatchObject({
+      status: "queued", latest_job_id: "job-b", reservation: { job_id: "job-b", previous_state: { status: "failed", latest_job_id: "job-a" } },
+    });
+    // B's dead reservation is rolled back: the node shows A's real outcome, with no owner marker and nothing `running`.
+    expect(await ledger.rollbackDeadNodeReservation(planId, "solo", "job-b")).toMatchObject({ rolled_back: true });
+    const restored = await stateOf(planId, "solo");
+    expect(restored).toMatchObject({ status: "failed", latest_job_id: "job-a" });
+    expect(restored.active_attempt).toBeUndefined();
+    expect(restored.reservation).toBeUndefined();
+    // So an ordinary retry (no `fresh`) is admitted, instead of being refused by an attempt that no longer exists.
+    expect((await new PlanLedger(dir).reserveNodeAdmission(planId, "solo", { jobId: "job-c" })).ok).toBe(true);
+
+    // The same when B's own runner gives the reservation back with the snapshot it took while A was still running.
+    await startRunning("main", "job-a2");
+    const fresh = await ledger.reserveNodeAdmission(planId, "main", { jobId: "job-b2", supersedeRunning: true });
+    expect(fresh).toMatchObject({ ok: true, snapshot: { status: "running", latest_job_id: "job-a2" } });
+    await ledger.settlePlanNodeTerminal(planId, "main", finish("job-a2", "completed"), { jobId: "job-a2", status: "completed" });
+    if (fresh.ok) await ledger.releaseNodeAdmission(planId, "main", "job-b2", fresh.snapshot);
+    const released = await stateOf(planId, "main");
+    expect(released).toMatchObject({ status: "completed", latest_job_id: "job-a2" });
+    expect(released.active_attempt).toBeUndefined();
+  });
+
+  it("rolls a fresh attempt back to a still-running attempt together with its owner, so the node stays held by it", async () => {
+    const planId = await savePlan([
+      { id: "main", title: "Main", task_type: "research" },
+      { id: "solo", title: "Solo", task_type: "research", optional: true },
+    ]);
+    const heldBy = (jobId: string) => ({ ok: false, reason: "active", job_id: jobId });
+    const owner = { job_id: "job-a", pid: process.pid, host_id: currentHostId() };
+    const dead = { pid: exitedPid(), host_id: currentHostId() };
+
+    // Attempt A runs, owned by this (live) runner. A `fresh` attempt B is queued beside it by a runner that then dies.
+    expect((await ledger.reserveNodeAdmission(planId, "solo", { jobId: "job-a" })).ok).toBe(true);
+    await ledger.updateNode(planId, "solo", { status: "running" });
+    expect(await stateOf(planId, "solo")).toMatchObject({ status: "running", active_attempt: owner });
+    expect((await ledger.reserveNodeAdmission(planId, "solo", { jobId: "job-b", supersedeRunning: true, owner: dead })).ok).toBe(true);
+    expect((await stateOf(planId, "solo")).reservation).toMatchObject({ job_id: "job-b", previous_state: { status: "running", active_attempt: owner } });
+
+    // B is rolled back while A is still running: A comes back as `running` WITH its owner marker.
+    expect(await ledger.rollbackDeadNodeReservation(planId, "solo", "job-b")).toMatchObject({ rolled_back: true });
+    const restored = await stateOf(planId, "solo");
+    expect(restored).toMatchObject({ status: "running", latest_job_id: "job-a", active_attempt: owner });
+    expect(restored.reservation).toBeUndefined();
+    // The node is therefore still held: a third ordinary attempt, a reroute and a skip are refused while A runs.
+    const peer = new PlanLedger(dir);
+    expect(await peer.reserveNodeAdmission(planId, "solo", { jobId: "job-c" })).toEqual(heldBy("job-a"));
+    expect(await peer.reserveNodeReroute(planId, "solo", { jobId: "job-r", maxReroutes: 4, expectedLatestJobId: "job-a" }))
+      .toEqual({ ok: false, reason: "active" });
+    expect(await peer.skipNode(planId, "solo", "Not needed.")).toEqual(heldBy("job-a"));
+    // Once A settles, the next attempt is admitted.
+    await ledger.updateNode(planId, "solo", { status: "completed" });
+    expect((await peer.reserveNodeAdmission(planId, "solo", { jobId: "job-c" })).ok).toBe(true);
+
+    // A running attempt whose own runner is gone is never restored as a holder: only its state comes back.
+    expect((await ledger.reserveNodeAdmission(planId, "main", { jobId: "ghost", owner: dead })).ok).toBe(true);
+    await ledger.updateNode(planId, "main", { status: "running" });
+    const fresh = await ledger.reserveNodeAdmission(planId, "main", { jobId: "job-f", supersedeRunning: true });
+    expect(fresh.ok).toBe(true);
+    if (fresh.ok) await ledger.releaseNodeAdmission(planId, "main", "job-f", fresh.snapshot);
+    expect(await stateOf(planId, "main")).toMatchObject({ status: "running", latest_job_id: "ghost", active_attempt: { job_id: "ghost", ...dead } });
+    expect((await peer.reserveNodeAdmission(planId, "main", { jobId: "job-d" })).ok).toBe(true);
+  });
+
   it("gives a dead reservation's budget admission and client_request_id back in the write that rolls its node back", async () => {
     const record = buildPersistedPlanRecord(buildPlanPreview({
       config, subtasks: [{ id: "scan", title: "Scan", task_type: "review" }, { id: "other", title: "Other", task_type: "review" }],
@@ -818,6 +902,37 @@ describe("node-level reroute and skip in the runner", { timeout: 20_000 }, () =>
       expect(job.status).toBe("completed");
       expect(job.model).not.toBe("claude-sonnet-5-5");
       expect(await stateOf("down")).toMatchObject({ reroutes: 1, failed_routes: [{ harness: "claude", model: "claude-sonnet-5-5" }] });
+    });
+
+    it("picks the effort of a named reroute model on the effort the CLI runs at: Claude's `maximum` is native `max`, above max_effort", async () => {
+      // `maximum` is ranked `high` by the card, but Claude runs it as `max`: the effort ceiling and the `max` rule judge the native one.
+      await restart([
+        'max_effort = "high"', '[models."claude-opus-5-5"]', 'efforts = ["low", "medium", "high", "maximum", "max"]',
+        'default_effort = "maximum"', 'effort_profile = { maximum = { rank = "high" } }',
+      ].join("\n"));
+      await failedNode("native");
+      const rerouted = await reroute("native", { model: "claude-opus-5-5" });
+      expect(rerouted).toMatchObject({ status: "completed", harness: "claude", model: "claude-opus-5-5", effort: "high" });
+      expect((await persisted("native")).nodes.scan).toMatchObject({ model: "claude-opus-5-5", effort: "high" });
+      // An effort the caller names is never picked for them: it is judged as it is (here refused by the ceiling).
+      await failedNode("native-explicit");
+      await expect(reroute("native-explicit", { model: "claude-opus-5-5", effort: "maximum" })).rejects.toMatchObject({ code: "CAPABILITY_MISMATCH" });
+    });
+
+    it("refuses a named-model reroute without effort when every supported effort maps to native max, while allowing explicit effort", async () => {
+      await restart([
+        '[models."claude-opus-5-5"]', 'efforts = ["maximum", "max"]', 'default_effort = "maximum"',
+        'effort_profile = { maximum = { rank = "high" } }',
+      ].join("\n"));
+      await failedNode("native-max-only");
+      await expect(reroute("native-max-only", { model: "claude-opus-5-5" })).rejects.toMatchObject({
+        code: "CAPABILITY_MISMATCH",
+        retryable: false,
+        details: { reason: "implicit_effort_max", missing_capabilities: ["implicit_effort:max"] },
+      });
+      // Explicit effort opts into native max when policy allows it.
+      const explicit = await reroute("native-max-only", { model: "claude-opus-5-5", effort: "maximum" });
+      expect(explicit).toMatchObject({ status: "completed", harness: "claude", model: "claude-opus-5-5", effort: "maximum", native_effort: "max" });
     });
 
     it("caps reroutes at defaults.max_node_reroutes, across a restart and whatever fresh says", async () => {

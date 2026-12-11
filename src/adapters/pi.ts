@@ -5,7 +5,7 @@ import type { HarnessConfig, ModelConfig } from "../config/schema.js";
 import { getEnvValue } from "../runtime/guard.js";
 import { redactSecrets } from "../logging.js";
 import { ProgressTracker } from "../runtime/checkpoint.js";
-import type { EcosystemEnvelope, ExecutionEnvelope, HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, UsageStats } from "../types.js";
+import type { EcosystemEnvelope, ExecutionEnvelope, HarnessHealth, LiveProgressStats, ProgressCheckpoint, RunMode, SecurityGuarantee, StructuredError, UsageStats } from "../types.js";
 import { assertNoSelectiveMcpAllowlist, isOrchestratorMcpServer, mcpPolicyViolation, mcpRunPolicy, type ConfiguredMcpServer } from "./mcp-policy.js";
 import { BoundedMessages, assertNoForbiddenReadonlyArgs, outputModeFor } from "./parsers.js";
 import {
@@ -58,6 +58,31 @@ const PI_MCP_FILE = "mcp.json";
 const MAX_PI_MCP_CONFIG_BYTES = 1024 * 1024;
 const MAX_PI_MCP_SERVERS = 64;
 const AGENT_DIR_ARG = /^--agent-dir(?:=|$)/;
+const ROUTE_FLAGS = ["--model", "--provider", "--thinking"] as const;
+
+/** Every value `extraArgs` gives `flag`, in `--flag value` and `--flag=value` spelling. */
+function flagValues(extraArgs: readonly string[], flag: string): Array<string | undefined> {
+  return extraArgs.flatMap((arg, index) =>
+    arg === flag ? [extraArgs[index + 1]] : arg.startsWith(`${flag}=`) ? [arg.slice(flag.length + 1)] : []);
+}
+
+/**
+ * The router admitted one model, provider and thinking level for the run and Pi honors the last `--model` / `--provider` /
+ * `--thinking` it is given, so an `extra_args` flag with another value would silently replace the admitted route. A flag
+ * repeating the admitted value is kept; a flag whose admitted value is undefined (none was admitted) is always refused.
+ */
+function assertExtraArgsKeepRoute(extraArgs: readonly string[], admitted: Record<(typeof ROUTE_FLAGS)[number], string | undefined>): void {
+  for (const flag of ROUTE_FLAGS) {
+    if (flagValues(extraArgs, flag).every((value) => value !== undefined && value === admitted[flag])) continue;
+    const error: StructuredError = {
+      code: "SANDBOX_POLICY_VIOLATION",
+      message: `${LABEL} extra_args contains ${JSON.stringify(flag)} with another value than this run was admitted on; extra_args may ` +
+        "not change the route. Remove the flag and select the model, provider and thinking level through the catalog instead.",
+      retryable: false,
+    };
+    throw error;
+  }
+}
 /** A project entry with one of these keys defines a server; without them it only overrides the global entry's switches. */
 const SERVER_DEFINING_KEYS = ["command", "url", "type"] as const;
 const EFFORT_SYNONYMS: Record<string, string> = {
@@ -435,6 +460,9 @@ export class PiAdapter implements CliAdapter {
     }
 
     const extraArgs = input.harness.extra_args ?? [];
+    assertExtraArgsKeepRoute(extraArgs, {
+      "--model": modelSpec, "--provider": provider, "--thinking": isExplicitEffort(nativeEffort) ? nativeEffort : undefined,
+    });
     if (input.mode === "readonly") {
       assertNoForbiddenReadonlyArgs(LABEL, extraArgs, FORBIDDEN_READONLY_ARGS);
       args.push("--tools", READONLY_TOOLS);

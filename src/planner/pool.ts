@@ -37,6 +37,10 @@ interface RankedEffort {
   rank: number;
 }
 
+/** Maps a catalog effort to the effort the route really runs at (see `nativeRouteEffort`); the identity when the driver is unknown. */
+type NativeEffortOf = (effort: string) => string;
+const IDENTITY_EFFORT: NativeEffortOf = (effort) => effort;
+
 function isAvoided(model: EffortCard, effort: string): boolean {
   const profile = model.effort_profile;
   return profile !== undefined && Object.hasOwn(profile, effort) && profile[effort].avoid === true;
@@ -46,14 +50,14 @@ function isAvoided(model: EffortCard, effort: string): boolean {
  * The efforts an automatic pick may use: supported and not avoided, never `max` unless the model supports nothing else
  * that is allowed. Ranked ones are returned weakest first (card order breaks ties); opaque ones (no known rank) come last.
  */
-function pickableEfforts(model: EffortCard): { ranked: RankedEffort[]; opaque: string[] } {
+function pickableEfforts(model: EffortCard, nativeOf: NativeEffortOf): { ranked: RankedEffort[]; opaque: string[] } {
   const allowed = model.efforts.filter((effort) => !isAvoided(model, effort));
-  const withoutMax = allowed.filter((effort) => !isMaxEffort(effort));
+  const withoutMax = allowed.filter((effort) => !isMaxEffort(nativeOf(effort)));
   const pool = withoutMax.length > 0 ? withoutMax : allowed;
   const ranked: Array<RankedEffort & { position: number }> = [];
   const opaque: string[] = [];
   pool.forEach((effort, position) => {
-    const rank = effortRank(effort, model);
+    const rank = effortRank(nativeOf(effort), model);
     if (rank === undefined) opaque.push(effort);
     else ranked.push({ effort, rank, position });
   });
@@ -82,18 +86,20 @@ function nearestRanked(ladder: readonly RankedEffort[], rank: number): RankedEff
  */
 export function resolvePoolEffort(
   roleId: string, model: EffortCard, complexity: SubtaskComplexity | undefined, maxEffort: EffortLadderLevel | undefined,
+  nativeOf: NativeEffortOf = IDENTITY_EFFORT,
 ): string | undefined {
   const canonicalRole = resolveRoleId(roleId);
-  const { ranked, opaque } = pickableEfforts(model);
+  const { ranked, opaque } = pickableEfforts(model, nativeOf);
+  const rankOf = (effort: string): number | undefined => effortRank(nativeOf(effort), model);
   const allowedNames = new Set([...ranked.map(({ effort }) => effort), ...opaque]);
-  const startRank = effortRank(model.default_effort, model);
+  const startRank = rankOf(model.default_effort);
   let effort = allowedNames.has(model.default_effort) ? model.default_effort
     : startRank !== undefined ? (nearestRanked(ranked, startRank)?.effort ?? opaque[0] ?? model.default_effort)
       : (opaque[0] ?? ranked[0]?.effort ?? model.default_effort);
   // Stepping off a `max` default must land on a strong effort: a ladder like ["off", "max"] keeps `max` instead of collapsing to "off".
-  if (isMaxEffort(model.default_effort) && effort !== model.default_effort && model.efforts.includes(model.default_effort) &&
+  if (isMaxEffort(nativeOf(model.default_effort)) && effort !== model.default_effort && model.efforts.includes(model.default_effort) &&
       !isAvoided(model, model.default_effort)) {
-    const steppedRank = effortRank(effort, model);
+    const steppedRank = rankOf(effort);
     if (steppedRank !== undefined && steppedRank < EFFORT_RANK.high) effort = model.default_effort;
   }
 
@@ -102,7 +108,7 @@ export function resolvePoolEffort(
   const withinCeiling = (rank: number | undefined): boolean =>
     maxEffort === undefined || (rank !== undefined && rank <= EFFORT_RANK[maxEffort]);
 
-  if (!meetsFloor(effortRank(effort, model))) {
+  if (!meetsFloor(rankOf(effort))) {
     effort = ranked.find(({ rank }) => meetsFloor(rank))?.effort ?? effort;
   }
 
@@ -113,10 +119,10 @@ export function resolvePoolEffort(
     if (target && meetsFloor(target.rank) && withinCeiling(target.rank)) effort = target.effort;
   }
 
-  if (maxEffort !== undefined && !withinCeiling(effortRank(effort, model))) {
+  if (maxEffort !== undefined && !withinCeiling(rankOf(effort))) {
     effort = ranked.filter(({ rank }) => withinCeiling(rank)).at(-1)?.effort ?? effort;
   }
-  return isMaxEffort(effort) ? undefined : effort;
+  return isMaxEffort(nativeOf(effort)) ? undefined : effort;
 }
 
 // ---------------------------------------------------------------------------
@@ -306,7 +312,7 @@ export function rankPoolCandidates(input: PoolSelectionInput): PoolCandidate[] {
     const readiness = readinessOf(health, model, harness);
     if (requires && (!envelopeAllows(harness, mode, probe, requires) || readiness === "unavailable")) continue;
     if (input.requireReady && readiness === "unavailable") continue;
-    const effort = resolvePoolEffort(canonicalRole, model, complexity, maxEffort);
+    const effort = resolvePoolEffort(canonicalRole, model, complexity, maxEffort, (value) => nativeRouteEffort(harness, model, value));
     // No acceptable effort short of `max`: such a card is never picked implicitly. That includes a card whose catalog effort is
     // fine but whose CLI model name pins `max` itself (an Antigravity `<model>-max`): the CLI honours the name over the effort.
     if (effort === undefined || isMaxEffort(nativeRouteEffort(harness, model, effort))) continue;

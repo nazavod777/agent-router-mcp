@@ -4,10 +4,10 @@
 
 | Version | Supported |
 |---|---|
-| 0.1.x | Yes |
-| < 0.1 | No |
+| 0.6.x | :white_check_mark: |
+| < 0.6 | :x: |
 
-Only the latest `0.1.x` release receives security fixes.
+Only the latest `0.6.x` release receives security fixes.
 
 ## Reporting a vulnerability
 

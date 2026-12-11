@@ -3340,6 +3340,66 @@ describe("P2B runner convergence: lineage wiring, P11 fingerprints, review-cap b
       expect(invocations.at(-1)!.effort).toBe("medium");
     });
 
+    describe("a restored round-one effort goes through the admission gate on the effort the CLI runs at", () => {
+      // `maximum` is ranked `high` by the card, so the policy ceiling alone lets it through; Claude runs it as native `max`.
+      const MAXIMUM_CARD = [
+        '[models."claude-opus-5-5"]', 'efforts = ["low", "medium", "high", "maximum", "max"]', 'effort_profile = { maximum = { rank = "high" } }',
+      ].join("\n");
+      const maximumRow = { role: "code_review", output: "verdict" as const, effort: "medium", base_effort: "maximum" };
+      const planWithNotes = (planId: string, row: Partial<StoredPlanItem>) => savePlan(planId, {}, [
+        readonlyItem("notes", { prompt: script(say("notes")) }), readonlyItem("review", { ...maximumRow, depends_on: ["notes"], ...row }),
+      ]);
+      const reviewOf = async (planId: string, extra: { model?: string } = {}) => {
+        expect((await runner.run({ plan_id: planId, subtask_id: "notes" })).status).toBe("completed");
+        return runner.run({ plan_id: planId, subtask_id: "review", prompt: reviewPrompt("approve"), ...extra });
+      };
+
+      it("keeps the right-sized effort when the restored one maps to a native effort above defaults.max_effort", async () => {
+        await restart(`max_effort = "high"\n${MAXIMUM_CARD}`);
+        planWithNotes("native-capped", {});
+        const review = await reviewOf("native-capped");
+        expect(review.status).toBe("completed");
+        expect(review.effort).toBe("medium");
+        expect(invocations.at(-1)!.effort).toBe("medium");
+        expect(review.warnings.some((warning) => warning.includes("effort restored"))).toBe(false);
+      });
+
+      it("never restores an unpinned base effort that maps to native max, and still restores one that does not", async () => {
+        await restart(MAXIMUM_CARD);
+        planWithNotes("native-max", {});
+        // A model- or harness-only override pins nothing: the unpinned row would otherwise run at max implicitly.
+        const review = await reviewOf("native-max", { model: "claude-opus-5-5" });
+        expect(review.effort).toBe("medium");
+        expect(invocations.at(-1)!.effort).toBe("medium");
+        // Negative control: the same row restores its base effort when that effort is an ordinary one.
+        planWithNotes("native-high", { base_effort: "high" });
+        const restored = await reviewOf("native-high");
+        expect(restored.effort).toBe("high");
+        expect(invocations.at(-1)!.effort).toBe("high");
+      });
+
+      it("drops the legacy preset floor exemption whenever restoring base_effort changes the effort", async () => {
+        await restart('enforce_role_floors = true\n[models."claude-sonnet-5-5"]\ntier = "standard"');
+        // Legacy v0.5.0 plan: unchanged saved preset effort ("medium") keeps its exemption, but changing to base_effort ("high")
+        // re-evaluates as non-preset and fails the verdict role's deep-tier floor, so the run stays on "medium".
+        planWithNotes("legacy-preset-std", {
+          model: "claude-sonnet-5-5", selection_source: "preset", effort: "medium", base_effort: "high",
+        });
+        const kept = await reviewOf("legacy-preset-std");
+        expect(kept.status).toBe("completed");
+        expect(kept.effort).toBe("medium");
+        expect(invocations.at(-1)!.effort).toBe("medium");
+        // Negative control: a deep-tier model satisfies the floor without any preset exemption, so its base_effort still restores.
+        planWithNotes("legacy-preset-deep", {
+          model: "claude-opus-5-5", selection_source: "preset", effort: "medium", base_effort: "high",
+        });
+        const restored = await reviewOf("legacy-preset-deep");
+        expect(restored.status).toBe("completed");
+        expect(restored.effort).toBe("high");
+        expect(invocations.at(-1)!.effort).toBe("high");
+      });
+    });
+
     describe("Round 2 confirmation findings (R2-F3, F4, F6, F7, F8, F10)", () => {
       /** Replaces the fake adapter's buildInvocation for prompts holding `marker`; returns the restore function. */
       function wrapBuild(marker: string, secretsOf: (pass: number) => string[], seen: string[]): () => void {

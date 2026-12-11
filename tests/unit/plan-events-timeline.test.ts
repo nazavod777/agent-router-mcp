@@ -388,11 +388,12 @@ describe("plan event journal and timeline", () => {
       });
       await addJob("job-build", {
         status: "completed", subtask_id: "build", created_at: at(10), started_at: at(11), finished_at: at(40), result: result(0.4),
+        native_effort: "high",
         verification: { status: "passed", source: "host", check_id: "unit", recorded_at: at(50) },
       });
       await addJob("job-check", {
         status: "failed", subtask_id: "check", created_at: at(20), started_at: at(21), finished_at: at(60), result: result(),
-        error: { code: "RUN_FAILED", message: "failed", retryable: false },
+        error: { code: "RUN_FAILED", message: "failed", retryable: false }, native_effort: "medium",
       });
       await addJob("job-live", { status: "running", subtask_id: "check", created_at: at(70), started_at: at(71) });
       return record.plan_id;
@@ -419,6 +420,19 @@ describe("plan event journal and timeline", () => {
       expect(timeline.events.find((event) => event.kind === "integration_staged")).toMatchObject({ integration_id: "integration-0001" });
       expect(timeline).toMatchObject({ total_cost_usd: 0.4, cost_coverage: "partial", jobs_with_cost: 1, jobs_without_cost: 1 });
       expect(await readdir(plansDir)).not.toContain(EVENTS_DIR_NAME);
+    });
+
+    it("carries the native effort into reconstructed job_admitted and job_finished events, and omits it when it equals the effort", async () => {
+      const planId = await seedLegacyPlan();
+      const { events } = await readPlanTimeline({ planId, plansDir, runsDir });
+      const of = (kind: string, jobId: string) => events.find((event) => event.kind === kind && event.job_id === jobId);
+      // `job-build` ran at effort medium but natively at high.
+      for (const kind of ["job_admitted", "job_finished"]) {
+        expect(of(kind, "job-build"), kind).toMatchObject({ effort: "medium", native_effort: "high" });
+        // Negative control: `job-check` records a native effort equal to its effort, which is never repeated.
+        expect(of(kind, "job-check"), kind).toMatchObject({ effort: "medium" });
+        expect(of(kind, "job-check"), kind).not.toHaveProperty("native_effort");
+      }
     });
 
     it("prints the reconstructed timeline through the CLI in text and JSON", async () => {

@@ -139,7 +139,7 @@ describe("write mode refuses sandbox-weakening extra_args unless allow_unsandbox
   });
 });
 
-describe("extra_args never replace the route a run was admitted on (claude, antigravity)", () => {
+describe("extra_args never replace the route a run was admitted on (claude, antigravity, pi)", () => {
   const ROUTE_REFUSED = { ...VIOLATION, retryable: false, message: expect.stringContaining("may not change the route") };
   /** The fixture request is admitted on model `demo` at effort `high`. */
   const pinnedModel = (input: BuildInvocationInput, cliModel: string): BuildInvocationInput => ({ ...input, model: { ...input.model, cli_model: cliModel } });
@@ -185,6 +185,59 @@ describe("extra_args never replace the route a run was admitted on (claude, anti
       expect(invocation.args, args.join(" ")).toEqual(expect.arrayContaining(args));
       expect(invocation.nativeEffort).toBe("high");
     }
+  });
+
+  it("pi refuses another model, provider or thinking level in every spelling, readonly and write", async () => {
+    const pi = new PiAdapter();
+    const replacing = [
+      ["--model", "other"], ["--model=other"], ["--provider", "acme"], ["--provider=acme"], ["--thinking", "off"], ["--thinking=low"],
+      ["--thinking"], ["--model", "demo", "--model=other"], ["--thinking=high", "--thinking", "low"], ["--verbose", "--provider", "acme"],
+    ];
+    for (const args of replacing) {
+      for (const mode of ["readonly", "write"] as const) {
+        await expect(build(pi, request("pi", mode, { extraArgs: args })), `${mode} ${args.join(" ")}`).rejects.toMatchObject(ROUTE_REFUSED);
+      }
+    }
+  });
+
+  it("pi keeps a flag that repeats the admitted route and ignores longer flags that merely share its prefix", async () => {
+    const pi = new PiAdapter();
+    const withProvider = (extraArgs: string[]) => {
+      const input = request("pi", "write", { extraArgs });
+      return { ...input, harness: { ...input.harness, default_upstream_provider: "acme" } };
+    };
+    for (const args of [["--model", "demo"], ["--model=demo"], ["--thinking", "high"], ["--thinking=high"], ["--verbose"]]) {
+      const invocation = await build(pi, request("pi", "write", { extraArgs: args }));
+      expect(invocation.args, args.join(" ")).toEqual(expect.arrayContaining(args));
+      expect(invocation.nativeEffort).toBe("high");
+    }
+    // With a harness default provider the admitted model is `acme/demo` and the admitted provider is `acme`.
+    for (const args of [["--model", "acme/demo"], ["--provider=acme"], ["--provider", "acme", "--thinking=high"]]) {
+      const invocation = await build(pi, withProvider(args));
+      expect(invocation.args, args.join(" ")).toEqual(expect.arrayContaining(args));
+    }
+    await expect(build(pi, withProvider(["--model", "demo"]))).rejects.toMatchObject(ROUTE_REFUSED);
+    await expect(build(pi, withProvider(["--provider", "other"]))).rejects.toMatchObject(ROUTE_REFUSED);
+    for (const args of [["--model-note"], ["--thinking-note=low"], ["--provider-note", "x"]]) {
+      const invocation = await build(pi, request("pi", "write", { extraArgs: args }));
+      expect(invocation.args, args.join(" ")).toEqual(expect.arrayContaining(args));
+    }
+  });
+
+  it("antigravity and claude run the adapter's effort aliases at their native effort (maximum is max, off is low)", async () => {
+    const antigravity = new AntigravityAdapter();
+    const maximum = await build(antigravity, { ...request("antigravity", "write"), effort: "maximum" });
+    expect(maximum.nativeEffort).toBe("max");
+    expect(maximum.args).toEqual(expect.arrayContaining(["--effort", "max"]));
+    const off = await build(antigravity, { ...request("antigravity", "write"), effort: "off" });
+    expect(off.nativeEffort).toBe("low");
+    expect(off.args).toEqual(expect.arrayContaining(["--effort", "low"]));
+    // A suffix model still wins over the alias.
+    const suffixed = await build(antigravity, { ...pinnedModel(request("antigravity", "write"), "demo-low"), effort: "maximum" });
+    expect(suffixed.nativeEffort).toBe("low");
+    const claude = await build(new ClaudeAdapter(), { ...request("claude", "write"), effort: "maximum" });
+    expect(claude.nativeEffort).toBe("max");
+    expect(claude.args).toEqual(expect.arrayContaining(["--effort", "max"]));
   });
 
   it("antigravity runs a model whose name pins an effort at that effort, and admits no --effort next to it", async () => {

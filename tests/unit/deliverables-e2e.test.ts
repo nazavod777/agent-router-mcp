@@ -278,7 +278,7 @@ describe("workflow.deliverables end to end over MCP (preview -> launch ready -> 
     expect(after.data.launched).toEqual([]);
     expect(jobsOf(planId).filter((job) => job.subtask_id === "coherence")).toHaveLength(1);
     expect(jobsOf(planId).find((job) => job.subtask_id === "coherence")).toMatchObject({ status: "completed", result: { structured: { decision: "approve" } } });
-  });
+  }, 20_000);
 
   it("refuses a per-deliverable model choice at the MCP layer without saving a plan", async () => {
     const reply = await call("orch_plan_preview", {

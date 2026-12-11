@@ -69,6 +69,19 @@ export function antigravityPinnedEffort(cliModel: string): string | undefined {
   return MODEL_EFFORT_SUFFIX.exec(cliModel)?.[1];
 }
 
+const EFFORT_SYNONYMS: Record<string, string> = {
+  minimal: "low", off: "low", none: "low", "extra-high": "xhigh", "x-high": "xhigh", maximum: "max",
+};
+
+/**
+ * The effort Antigravity really runs a route at: the model-name suffix when it has one (the CLI honours it over `--effort`),
+ * else the catalog effort through the adapter's synonym table (`maximum` is `max`, `off` is `low`). The adapter's argv and every
+ * routing decision (operator ceiling, role floor, implicit-`max` ban, reporting) use this one mapping.
+ */
+export function antigravityNativeEffort(cliModel: string, effort: string): string {
+  return antigravityPinnedEffort(cliModel) ?? mapEffortWith(EFFORT_SYNONYMS, effort);
+}
+
 const ROUTE_FLAGS = ["--model", "--effort"] as const;
 
 /** Every value `extraArgs` gives `flag`, in `--flag value` and `--flag=value` spelling. */
@@ -108,7 +121,7 @@ export class AntigravityAdapter implements CliAdapter {
   };
 
   mapEffort(effort: string): string {
-    return mapEffortWith({ minimal: "low", off: "low", none: "low", "extra-high": "xhigh", "x-high": "xhigh", maximum: "max" }, effort);
+    return mapEffortWith(EFFORT_SYNONYMS, effort);
   }
 
   async probe(harnessId: string, harness: HarnessConfig, { timeoutMs = DRIVER_METADATA.antigravity.probeTimeoutMs } = {}) {
@@ -141,7 +154,7 @@ export class AntigravityAdapter implements CliAdapter {
     const launch = requireLaunch(input.harness.binary);
     const model = input.model.cli_model;
     const pinnedEffort = antigravityPinnedEffort(model);
-    const nativeEffort = pinnedEffort ?? this.mapEffort(input.effort);
+    const nativeEffort = antigravityNativeEffort(model, input.effort);
     // With a suffix the model name alone decides the effort, so no `--effort` value is admitted next to it.
     assertExtraArgsKeepRoute(extra, {
       "--model": model, "--effort": pinnedEffort === undefined && isExplicitEffort(nativeEffort) ? nativeEffort : undefined,

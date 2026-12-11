@@ -12,7 +12,7 @@ import { buildPlanPreview, type PlanSubtaskInput } from "../../src/planner/previ
 import { JobStore, currentHostId, openRegularFile } from "../../src/runtime/job-store.js";
 import {
   MAX_PLAN_BYTES, PlanLedger, buildPersistedPlanRecord, computePlanProgress, evaluateNodePrerequisite, reclaimGuardPath,
-  reclaimStalePlanLock, reviewedWriteProducers, syncDirectory, validateSerializedPlanSize, type PersistedPlanNode,
+  reclaimStalePlanLock, reviewedWriteProducers, syncDirectory, validateSerializedPlanSize, withLedgerFileLock, type PersistedPlanNode,
   type PersistedPlanRecord, type PlanLockInstance, type PlanNodeState,
 } from "../../src/runtime/plan-ledger.js";
 import type { JobRecord } from "../../src/types.js";
@@ -518,6 +518,109 @@ describe("PlanLedger", () => {
         contender.updateNode(record.plan_id, "work", { attempts: index + 1 })));
       expect(results.every((saved) => saved !== undefined)).toBe(true);
       expect(await readdir(join(dir, ".locks"))).toEqual([]);
+    });
+
+    describe("lock publication and ownership", () => {
+      const LOCK = "test lock";
+      const TIMED_OUT = `Timed out waiting for the ${LOCK}.`;
+      const createsFile = (flags: unknown) =>
+        typeof flags === "string" ? /[wax]/.test(flags) : typeof flags === "number" && (flags & constants.O_CREAT) !== 0;
+      const foreignOwner = async (token: string) => JSON.stringify({ pid: await liveProcessId(), token, host_id: currentHostId() });
+
+      async function freeLockPath(): Promise<string> {
+        await mkdir(join(dir, ".locks"), { recursive: true });
+        return join(dir, ".locks", "publication.lock");
+      }
+
+      /** What a reclaimer leaves behind once it judged our lock stale: its own lock file under the same name. */
+      async function takeOver(path: string, owner: string): Promise<void> {
+        await rm(path);
+        await writeFile(path, owner, { mode: 0o600 });
+      }
+
+      it("publishes the lock atomically with its full owner record, never as an empty file created in place", async () => {
+        const record = plan();
+        await ledger.savePlan(record);
+        const path = lockPath(record.plan_id);
+        const published: string[] = [];
+        fsFaults.opens = [];
+        // The very first moment the lock name exists, it already holds the complete record (read without the writer's help).
+        fsFaults.onLink = async (_existing, created) => { if (created === path) published.push(await readFile(path, "utf8")); };
+        await expect(ledger.updateNode(record.plan_id, "work", { status: "completed" }))
+          .resolves.toMatchObject({ nodes: { work: { state: { status: "completed" } } } });
+        expect(published).toHaveLength(1);
+        expect(JSON.parse(published[0])).toMatchObject({
+          pid: process.pid, token: expect.any(String), host_id: currentHostId(), thread_id: threadId, process_origin: performance.timeOrigin,
+        });
+        // The lock name is only ever opened to read it back, never created in place; the record is written to a private file.
+        expect(fsFaults.opens.filter(({ path: opened, flags }) => opened === path && createsFile(flags))).toEqual([]);
+        expect(fsFaults.opens.some(({ path: opened, flags }) => opened.startsWith(`${path}.tmp.`) && createsFile(flags))).toBe(true);
+        expect(await readdir(join(dir, ".locks"))).toEqual([]);
+      });
+
+      it.each([
+        ["replaced by another holder's lock file", takeOver],
+        ["rewritten in place with another holder's record", (path: string, owner: string) => writeFile(path, owner)],
+      ])("never enters behind a lock that was %s after it was published, and never deletes it", async (_label, replace) => {
+        const path = await freeLockPath();
+        const replacement = await foreignOwner("reclaimer");
+        const publications: string[] = [];
+        let entered = false;
+        await expect(withLedgerFileLock(path, 150, LOCK, async () => { entered = true; }, {
+          afterPublish: async () => {
+            // Only the first publication is taken over; later rounds find the reclaimer's lock in place.
+            publications.push(await readFile(path, "utf8"));
+            if (publications.length === 1) await replace(path, replacement);
+          },
+        })).rejects.toThrow(TIMED_OUT);
+        expect(entered).toBe(false);
+        expect(publications).toHaveLength(1);
+        expect(await readFile(path, "utf8")).toBe(replacement);
+        expect(await readdir(join(dir, ".locks"))).toEqual([basename(path)]);
+      });
+
+      it("never deletes a lock that replaced its own while it worked", async () => {
+        const path = await freeLockPath();
+        const replacement = await foreignOwner("reclaimer");
+        await expect(withLedgerFileLock(path, 1_000, LOCK, async () => {
+          await takeOver(path, replacement);
+          return "done";
+        })).resolves.toBe("done");
+        expect(await readFile(path, "utf8")).toBe(replacement);
+        // Control: an untouched lock is released, and the next holder gets it.
+        await rm(path);
+        await expect(withLedgerFileLock(path, 1_000, LOCK, async () => readdir(join(dir, ".locks")))).resolves.toEqual([basename(path)]);
+        expect(await readdir(join(dir, ".locks"))).toEqual([]);
+      });
+
+      it.each(["ENOTSUP", "EOPNOTSUPP", "EXDEV", "EPERM", "ENOSYS"])(
+        "still locks exclusively where link() fails with %s, and verifies ownership there too",
+        async (code) => {
+          const path = await freeLockPath();
+          fsFaults.linkError = code;
+          // The lock is taken, excludes a second contender for as long as it is held, and is released with nothing left behind.
+          await expect(withLedgerFileLock(path, 1_000, LOCK, async () => {
+            expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({ pid: process.pid, host_id: currentHostId() });
+            await expect(withLedgerFileLock(path, 60, LOCK, async () => "second")).rejects.toThrow(TIMED_OUT);
+            return "first";
+          })).resolves.toBe("first");
+          expect(await readdir(join(dir, ".locks"))).toEqual([]);
+          // A lock taken over before its holder entered is neither entered nor deleted.
+          const replacement = await foreignOwner("reclaimer");
+          let entered = false;
+          let takenOver = false;
+          await expect(withLedgerFileLock(path, 150, LOCK, async () => { entered = true; }, {
+            afterPublish: async () => {
+              if (takenOver) return;
+              takenOver = true;
+              await takeOver(path, replacement);
+            },
+          })).rejects.toThrow(TIMED_OUT);
+          expect(entered).toBe(false);
+          expect(await readFile(path, "utf8")).toBe(replacement);
+          expect(await readdir(join(dir, ".locks"))).toEqual([basename(path)]);
+        },
+      );
     });
 
     describe("M28: stale reclaim guards are ownership-safe", () => {

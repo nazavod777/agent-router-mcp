@@ -50,6 +50,8 @@ export interface TelemetryRunItem {
   harness: string;
   model: string;
   effort?: string;
+  /** The effort the CLI really runs at; present only when the record carries one that differs from `effort`. */
+  native_effort?: string;
   role?: string;
   mode?: RunMode;
   isolation?: IsolationMode;
@@ -828,8 +830,10 @@ function durationOf(meta: Partial<JobRecord>): number | undefined {
 function toRunItem(stored: StoredJob, redact: Redactor): TelemetryRunItem | undefined {
   const { meta } = stored;
   if (!isStatus(meta.status)) return undefined;
+  const nativeEffort = text(meta.native_effort, redact);
   const optional = {
     effort: text(meta.effort, redact),
+    native_effort: nativeEffort !== undefined && nativeEffort !== text(meta.effort, redact) ? nativeEffort : undefined,
     role: text(meta.role, redact),
     mode: meta.mode === "readonly" || meta.mode === "write" ? meta.mode : undefined,
     isolation: meta.isolation === "shared" || meta.isolation === "worktree" ? meta.isolation : undefined,

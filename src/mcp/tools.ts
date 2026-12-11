@@ -1951,6 +1951,32 @@ function withAlternatives(error: StructuredError, selection: FailedSelection, co
 }
 
 /**
+ * Waits for `work` but never past an abort of `signal`: the moment it fires, `onAbort` runs (so the caller can learn the host's
+ * limit at that very time, not whenever a slow lookup finishes) and the wait rejects with the abort reason. The abandoned work
+ * runs to completion unobserved; its late failure is swallowed. The abort listener is removed on every exit path.
+ */
+async function raceAbort<T>(work: Promise<T>, signal: AbortSignal, onAbort: () => void): Promise<T> {
+  work.catch(() => undefined);
+  if (signal.aborted) {
+    onAbort();
+    signal.throwIfAborted();
+  }
+  let listener: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    listener = () => {
+      onAbort();
+      reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    };
+    signal.addEventListener("abort", listener, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    if (listener) signal.removeEventListener("abort", listener);
+  }
+}
+
+/**
  * The `requires` of the saved plan subtask a run targets; `found` is false when there is no such plan item to hydrate from.
  * Covers explicit `plan_id`, bare continuations (including parents that carry both `plan_id` and `context_id`), and
  * single-subtask `require_plan_id` plans — matching the runner's exact lookup rule.
@@ -2868,10 +2894,11 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     };
     // The saved subtask's requires are part of the call, so they are hydrated before the fingerprint: an explicit copy
     // (including non-canonical forms like duplicate paths) and an omitted one deduplicate alike. A host that drops the call
-    // during this lookup taught us its limit just like one that drops it later.
+    // during this lookup taught us its limit just like one that drops it later: the lookup is raced against the drop, so the
+    // limit is learned and the call ends at the moment the host gives up, not whenever a slow lookup finally returns.
     let savedRequires: Awaited<ReturnType<typeof savedSubtaskRequires>>;
     try {
-      savedRequires = await savedSubtaskRequires(runner, request, config.defaults.require_plan_id);
+      savedRequires = await raceAbort(savedSubtaskRequires(runner, request, config.defaults.require_plan_id), extra.signal, learnFromAbort);
     } catch (cause) {
       learnFromAbort();
       throw cause;
@@ -2933,7 +2960,7 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       }
       let plan = request.plan_id === undefined ? undefined : runner.getPlan(request.plan_id);
       if (request.plan_id !== undefined && plan === undefined) {
-        const persisted = await runner.getPersistedPlan?.(request.plan_id);
+        const persisted = await raceAbort(Promise.resolve(runner.getPersistedPlan?.(request.plan_id)), extra.signal, learnFromAbort);
         if (persisted && request.cwd_from !== undefined) plan = runner.getPlan(request.plan_id);
       }
       if (request.cwd_from !== undefined) {

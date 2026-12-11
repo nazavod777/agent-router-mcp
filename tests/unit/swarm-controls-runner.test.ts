@@ -1741,18 +1741,181 @@ describe("swarm controls wired into the runner", () => {
         expect((await persisted("breaker-replay")).budget_usage).toMatchObject({ admitted_jobs: 1, admitted_job_ids: [first.job_id] });
       });
 
+      const ledgerOf = (target: OrchestratorRunner) => (target as unknown as { planLedger: PlanLedger }).planLedger;
+      const stillInitializing = { code: "CONCURRENCY_LIMIT", retryable: true, message: expect.stringContaining("still initializing") };
+
+      /** A process on this host that stays alive until the test ends it. */
+      async function withLiveProcess<T>(work: (pid: number) => Promise<T>): Promise<T> {
+        const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60_000)"], { stdio: "ignore" });
+        await once(child, "spawn");
+        try {
+          return await work(child.pid!);
+        } finally {
+          child.kill();
+          await once(child, "exit");
+        }
+      }
+
+      async function exitedPid(): Promise<number> {
+        const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+        await once(child, "exit");
+        return child.pid!;
+      }
+
       it("answers a durable replay of a job that is not yet readable with a retryable CONCURRENCY_LIMIT, never a duplicate spawn", async () => {
         savePlan(breakerPlan("breaker-init"));
         await persisted("breaker-init");
-        const ledger = (runner as unknown as { planLedger: import("../../src/runtime/plan-ledger.js").PlanLedger }).planLedger;
         // Another process admitted the request; its job's meta.json does not exist yet.
-        await ledger.reservePlanAdmission("breaker-init", { jobId: "ghost-job", clientRequestId: "req-ghost" });
+        await ledgerOf(runner).reservePlanAdmission("breaker-init", { jobId: "ghost-job", clientRequestId: "req-ghost" });
         const other = await makeRunner();
-        await expect(other.run({ plan_id: "breaker-init", subtask_id: "a", client_request_id: "req-ghost" })).rejects.toMatchObject({
-          code: "CONCURRENCY_LIMIT", retryable: true, message: expect.stringContaining("still initializing"),
-        });
+        await expect(other.run({ plan_id: "breaker-init", subtask_id: "a", client_request_id: "req-ghost" })).rejects.toMatchObject(stillInitializing);
         expect(other.listJobs({ planId: "breaker-init" })).toEqual([]);
         expect((await persisted("breaker-init")).budget_usage).toMatchObject({ admitted_jobs: 1, admitted_job_ids: ["ghost-job"] });
+      });
+
+      it("gives back the admission of an initializer that died before its job existed, so neither its request nor its budget slot is stranded", async () => {
+        // One job is all this plan may ever admit: a stranded admission would close it for good.
+        savePlan({ ...breakerPlan("breaker-dead"), budget_policy: { max_jobs: 1, wind_down_ratio: 0.9 } });
+        await persisted("breaker-dead");
+        const owner = { pid: await exitedPid(), host_id: currentHostId() };
+        // Another process admitted the request and died before the job's node reservation or meta.json existed.
+        await ledgerOf(runner).reservePlanAdmission("breaker-dead", { jobId: "ghost-job", clientRequestId: "req-ghost", owner });
+        expect((await persisted("breaker-dead")).budget_usage).toMatchObject({
+          admitted_jobs: 1, admitted_job_ids: ["ghost-job"], admission_owners: { "ghost-job": { ...owner, admitted_at: expect.any(String) } },
+        });
+
+        const other = await makeRunner();
+        const job = await other.run({ plan_id: "breaker-dead", subtask_id: "a", client_request_id: "req-ghost" });
+        expect(job).toMatchObject({ status: "completed", plan_id: "breaker-dead", subtask_id: "a" });
+        expect(job.job_id).not.toBe("ghost-job");
+        // The dead admission is gone from every list; the request now names the job that really ran (read once the runner
+        // that ran it has landed its ledger writes).
+        const usage = (await other.getPersistedPlan("breaker-dead"))?.budget_usage;
+        expect(usage).toMatchObject({ admitted_jobs: 1, admitted_job_ids: [job.job_id], counted_job_ids: [job.job_id] });
+        expect(usage?.admitted_request_ids?.["req-ghost"]).toMatchObject({ job_id: job.job_id });
+        expect(usage?.admission_owners ?? {}).toEqual({});
+        expect(await timelineKinds("breaker-dead")).toContain("admission_denied");
+        // A replay of the same request is answered with that job, never with a third one.
+        expect((await other.run({ plan_id: "breaker-dead", subtask_id: "a", client_request_id: "req-ghost" })).job_id).toBe(job.job_id);
+      });
+
+      /** A dead peer's admission of `jobId`: counted in the plan's budget, with no node reservation and no meta.json. */
+      async function admitAsDeadPeer(planId: string, jobId: string): Promise<void> {
+        const owner = { pid: await exitedPid(), host_id: currentHostId() };
+        await ledgerOf(runner).reservePlanAdmission(planId, { jobId, clientRequestId: `req-${jobId}`, owner });
+      }
+
+      it("launch: ready recovers a dead peer's orphaned admission of the last max_jobs slot before it judges the budget", async () => {
+        savePlan({ ...breakerPlan("ready-exhausted"), budget_policy: { max_jobs: 1, wind_down_ratio: 0.9 } });
+        await persisted("ready-exhausted");
+        await admitAsDeadPeer("ready-exhausted", "ghost-job");
+        expect((await persisted("ready-exhausted")).budget_usage).toMatchObject({ admitted_jobs: 1, admitted_job_ids: ["ghost-job"] });
+
+        const other = await makeRunner();
+        const batch = await other.launchReady("ready-exhausted");
+        expect(batch.skipped).toEqual([]);
+        expect(batch.launched.map((job) => job.subtask_id)).toEqual(["a"]);
+        await waitFor(async () => (await other.getJob(batch.launched[0].job_id))?.status === "completed" || undefined, "the launched node");
+        const usage = (await other.getPersistedPlan("ready-exhausted"))?.budget_usage;
+        expect(usage).toMatchObject({ admitted_jobs: 1, admitted_job_ids: [batch.launched[0].job_id] });
+        expect(usage?.admitted_job_ids).not.toContain("ghost-job");
+        expect(await timelineKinds("ready-exhausted")).toContain("admission_denied");
+      });
+
+      it("launch: ready recovers a dead peer's orphaned admission that crossed wind_down_ratio, and starts the new node", async () => {
+        // One orphaned admission is 50% of two jobs: past the 40% wind-down ratio, so a new node would be skipped for wind-down.
+        savePlan({ ...breakerPlan("ready-wind"), budget_policy: { max_jobs: 2, wind_down_ratio: 0.4 } });
+        await persisted("ready-wind");
+        await admitAsDeadPeer("ready-wind", "ghost-job");
+        expect((await persisted("ready-wind")).budget_usage).toMatchObject({ admitted_jobs: 1 });
+
+        const other = await makeRunner();
+        const batch = await other.launchReady("ready-wind");
+        expect(batch.skipped).toEqual([]);
+        expect(batch.launched.map((job) => job.subtask_id)).toEqual(["a"]);
+        await waitFor(async () => (await other.getJob(batch.launched[0].job_id))?.status === "completed" || undefined, "the launched node");
+        expect((await other.getPersistedPlan("ready-wind"))?.budget_usage?.admitted_job_ids).toEqual([batch.launched[0].job_id]);
+      });
+
+      it("auto_advance recovers a dead peer's orphaned admission and its budget_exhausted halt, then launches the dependent node", async () => {
+        const gate = join(root, "auto-dead.gate");
+        savePlan({
+          plan_id: "auto-dead", cwd: repo, auto_advance: true, budget_policy: { max_jobs: 2, wind_down_ratio: 0.9 },
+          items: [
+            readonlyItem("a", {
+              prompt: script(`const fs = require("fs"); while (!fs.existsSync(${JSON.stringify(gate)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);` + say("a done")),
+            }),
+            readonlyItem("b", { depends_on: ["a"], prompt: script(say("b done")) }),
+          ],
+        });
+        const first = await runner.run({ plan_id: "auto-dead", subtask_id: "a", async: true });
+        await waitFor(() => runner.getJob(first.job_id)?.status === "running" || undefined, "node a running");
+
+        // Dead peer consumes the 2nd (last) slot and a subsequent admission attempt halts the plan with paused_by_halt.
+        await admitAsDeadPeer("auto-dead", "ghost-job");
+        expect(await ledgerOf(runner).reservePlanAdmission("auto-dead", { jobId: "probe-halt" }))
+          .toMatchObject({ allowed: false, reason: "budget_exhausted" });
+        expect(await persisted("auto-dead")).toMatchObject({
+          auto_advance_paused: true, paused_by_halt: true, halt_state: { reason: "budget_exhausted" },
+        });
+
+        await writeFile(gate, "go\n");
+        const second = await waitFor(
+          () => runner.listJobs({ planId: "auto-dead" }).find((job) => job.subtask_id === "b" && job.status === "completed"),
+          "auto_advance launching and completing node b after dead-peer recovery",
+        );
+        const after = await runner.getPersistedPlan("auto-dead");
+        // Node b was launched and completed only because the dead peer's slot and its halt were cleared before auto_advance ran;
+        // once b finishes, real usage reaches 2 of 2 (with ghost-job gone).
+        expect(after?.budget_usage?.admitted_job_ids).toEqual([first.job_id, second.job_id]);
+        expect(after?.budget_usage?.admitted_job_ids).not.toContain("ghost-job");
+        expect(after?.budget_usage?.admitted_jobs).toBe(2);
+        expect(await timelineKinds("auto-dead")).toContain("admission_denied");
+      });
+
+      it("keeps refusing launch: ready while a LIVE peer's admission holds the last max_jobs slot", async () => {
+        savePlan({ ...breakerPlan("ready-live"), budget_policy: { max_jobs: 1, wind_down_ratio: 0.9 } });
+        await persisted("ready-live");
+        await withLiveProcess(async (pid) => {
+          await ledgerOf(runner).reservePlanAdmission("ready-live", { jobId: "ghost-job", clientRequestId: "req-ghost", owner: { pid, host_id: currentHostId() } });
+          const other = await makeRunner();
+          await expect(other.launchReady("ready-live")).rejects.toMatchObject({ code: "BUDGET_EXHAUSTED" });
+        });
+        expect((await persisted("ready-live")).budget_usage).toMatchObject({ admitted_jobs: 1, admitted_job_ids: ["ghost-job"] });
+      });
+
+      it("never gives back the admission of an initializer that is alive, on another host, or recorded without an owner", async () => {
+        const replay = async (planId: string) => {
+          const other = await makeRunner();
+          await expect(other.run({ plan_id: planId, subtask_id: "a", client_request_id: "req-ghost" })).rejects.toMatchObject(stillInitializing);
+          expect(other.listJobs({ planId })).toEqual([]);
+          expect((await persisted(planId)).budget_usage).toMatchObject({ admitted_jobs: 1, admitted_job_ids: ["ghost-job"] });
+        };
+        const admitted = async (planId: string, owner: { pid: number; host_id: string }) => {
+          savePlan({ ...breakerPlan(planId), budget_policy: { max_jobs: 1, wind_down_ratio: 0.9 } });
+          await persisted(planId);
+          await ledgerOf(runner).reservePlanAdmission(planId, { jobId: "ghost-job", clientRequestId: "req-ghost", owner });
+        };
+
+        // A live initializer in another process on this host.
+        await withLiveProcess(async (pid) => {
+          await admitted("breaker-live", { pid, host_id: currentHostId() });
+          await replay("breaker-live");
+        });
+        // A PID that is gone here proves nothing about a process on another host.
+        await admitted("breaker-remote", { pid: await exitedPid(), host_id: "another-host" });
+        await replay("breaker-remote");
+        // A plan written before owners were recorded: nothing proves its initializer dead.
+        await admitted("breaker-legacy", { pid: await exitedPid(), host_id: currentHostId() });
+        await editPlanFile("breaker-legacy", (plan) => { delete plan.budget_usage.admission_owners; });
+        await replay("breaker-legacy");
+        // A dead initializer whose job record does exist is settled from that record, never refunded as if it had not run.
+        await admitted("breaker-started", { pid: await exitedPid(), host_id: currentHostId() });
+        await mkdir(join(root, "runs", "ghost-job"), { recursive: true });
+        await writeFile(join(root, "runs", "ghost-job", "meta.json"), "{ not a job record");
+        const other = await makeRunner();
+        await expect(other.run({ plan_id: "breaker-started", subtask_id: "a", client_request_id: "req-ghost" })).rejects.toThrow();
+        expect((await persisted("breaker-started")).budget_usage).toMatchObject({ admitted_jobs: 1, admitted_job_ids: ["ghost-job"] });
       });
     });
 

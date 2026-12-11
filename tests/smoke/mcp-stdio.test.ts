@@ -277,9 +277,17 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     }, { timeout: 3_000 });
   }
 
+  it("reports the package.json version as serverInfo.version in the MCP handshake", async () => {
+    await connect();
+    const { version } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string };
+    expect(version).toBe("0.6.0");
+    expect(client!.getServerVersion()).toMatchObject({ name: "agent-router-mcp", version });
+  });
+
   it("lists exactly seven tools, probes the mock, saves a plan, runs it and reads paged logs", async () => {
     await connect();
     const instructions = client!.getInstructions();
+    expect(instructions).toMatch(/DEPENDENCY_PENDING[^\n]*INTEGRATION_GATE_BLOCKED[^\n]*TOURNAMENT_NOT_WINNER[^\n]*judge_unresolved[^\n]*stale_candidate/);
     expect(instructions).toMatch(/STRICT OPT-IN.*NEVER call any orch_\* tool unless the user explicitly asks/i);
     expect(instructions).toMatch(/orch_plan_preview[^\n]*design_consult/);
     expect(instructions).toMatch(/continue_from_job_id[^\n]*context_id/);

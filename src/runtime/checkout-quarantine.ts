@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { isInsidePath } from "./guard.js";
 import {
   currentReservationOwner, lockOwnerIsDead, syncDirectory, withLedgerFileLock, type NodeReservationOwner,
 } from "./plan-ledger.js";
 
 /**
- * Durable checkout quarantine and checkout writer leases.
+ * Durable checkout quarantine and checkout leases.
  *
  * A write job whose process tree could not be confirmed ended may have left processes that still change files in its checkout.
  * The runner remembers that in memory, but memory is lost on a restart and is never shared with another runner process. This
@@ -17,12 +18,15 @@ import {
  * (`agrmcp worktrees quarantine clear`), and no MCP tool argument can.
  *
  * A quarantine entry is written when a termination fails, so a runner that dies while its writer still runs would leave nothing
- * behind. The same file therefore also holds writer leases: a runner records one BEFORE it spawns a writer into a checkout and
- * removes it only once the writer's process tree is proven stopped. A lease whose owner is proven dead is the trace of exactly
- * that crash, and is turned into a quarantine entry by whoever reads the store next.
+ * behind. The same file therefore also holds leases. A runner records a writer lease BEFORE it spawns a writer into a checkout
+ * and removes it only once the writer's process tree is proven stopped. A runner that changes a checkout itself (an integration
+ * apply, the removal of a worktree) holds an apply or cleanup lease from before it looks at the checkout until its Git child
+ * exited (`withCheckoutGuard`). A lease whose owner is proven dead is the trace of a crash in the middle of that, and is turned
+ * into a quarantine entry by whoever reads the store next.
  *
- * Leases and entries live in one file and change under one interprocess lock (`quarantine.json.lock`), so taking a lease,
- * releasing it, turning it into a quarantine and a guarded write into a checkout (`withCheckoutGuard`) are serialized.
+ * Leases and entries live in one file and change under one interprocess lock (`quarantine.json.lock`), held only for the
+ * read-modify-write of one update. What keeps two holders out of one checkout for longer than that is the lease itself: a
+ * checkout a live lease overlaps is refused to every other writer, apply and cleanup.
  *
  * The store fails closed: a file that exists but cannot be read or parsed throws `CheckoutQuarantineStoreError`, and callers treat
  * that as "every checkout may be quarantined" instead of "nothing is".
@@ -31,23 +35,32 @@ import {
 export const QUARANTINE_FILE_NAME = "quarantine.json";
 const QUARANTINE_LOCK_SUFFIX = ".lock";
 const QUARANTINE_STORE_VERSION = 1;
-/** Largest quarantine file that is read; a larger one is not a store this code wrote and is refused (fail closed). */
+/** Largest quarantine file that is read or written; a larger one is not a store this code wrote and is refused (fail closed). */
 const MAX_QUARANTINE_BYTES = 1024 * 1024;
 /** Most entries recorded directly. Entries are never evicted, so a full store refuses a new entry instead of forgetting an old one. */
 export const MAX_QUARANTINE_ENTRIES = 1024;
-/** Most writer leases held at once, over every runner sharing the store; one more writer is refused, never an older lease dropped. */
+/** Most leases held at once, over every runner sharing the store; one more is refused, never an older lease dropped. */
 export const MAX_CHECKOUT_LEASES = 256;
-/** Most entries a store may hold: the direct ones plus every lease turned into one (that never fails for lack of room). */
+/**
+ * Most entries and leases a store grows to, counted together: a lease is granted only while its own entry still fits, so turning
+ * it into one never fails for lack of room. A store that already holds more (written before this was enforced) is still read,
+ * and still cleared by the operator; it only takes nothing new.
+ */
 const MAX_STORED_ENTRIES = MAX_QUARANTINE_ENTRIES + MAX_CHECKOUT_LEASES;
 const MAX_KEY_CHARS = 4096;
 const MAX_JOB_ID_CHARS = 128;
 const MAX_HOST_ID_CHARS = 128;
 const MAX_REASON_CHARS = 1024;
-/**
- * How long a store operation waits for another holder of the store lock. An update holds it for milliseconds; a guarded write
- * (`withCheckoutGuard`: one integration apply) holds it for an undo ref and one `git apply`, each bounded by the Git timeout.
- */
+/** Longest timestamp of a new entry (an ISO timestamp has 24 characters), so the entry a lease becomes has a known largest size. */
+const MAX_TIMESTAMP_CHARS = 64;
+/** How long a store operation waits for another holder of the store lock, which every holder keeps for one update only. */
 const QUARANTINE_LOCK_WAIT_MS = 60_000;
+/**
+ * How long a writer waits for a live apply or cleanup lease on its checkout before it is refused. Those end by themselves within
+ * a few Git commands, unlike a writer lease, which lasts as long as its job and is refused at once.
+ */
+const TRANSIENT_LEASE_WAIT_MS = 60_000;
+const TRANSIENT_LEASE_POLL_MS = 50;
 const SAFE_READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 /** What kind of checkout a lock or quarantine key names: a Git checkout (its top level) or a plain directory. */
@@ -67,22 +80,28 @@ export interface CheckoutQuarantineEntry {
   reason: string;
 }
 
+/** What a runner does in a checkout itself, under a lease, instead of running a writer job there. */
+export type CheckoutLeasePurpose = "apply" | "cleanup";
+
 /**
- * A runner's durable claim that it is about to run (or runs) the writer `job_id` in the checkout `key`. The owner fields name the
- * runner process, not the writer: the runner is who proves the writer stopped, so its death is what turns the lease into a quarantine.
+ * A runner's durable claim on the checkout `key`: it is about to run (or runs) the writer `job_id` there, or, with `purpose`, it
+ * changes the checkout itself. The owner fields name the runner process, not the writer: the runner is who proves that whatever
+ * it started has stopped, so its death is what turns the lease into a quarantine.
  */
 export interface CheckoutLease extends NodeReservationOwner {
   /** The leased checkout, keyed like a quarantine entry. */
   key: string;
   git: boolean;
-  /** The write job the lease was taken for. */
+  /** The write job the lease was taken for; the integration of an apply lease; the job whose worktree a cleanup lease removes. */
   job_id: string;
+  /** Absent on a writer lease. `apply`: an integration is applied into the checkout. `cleanup`: the worktree is being removed. */
+  purpose?: CheckoutLeasePurpose;
   /** Root PID of the job's CLI, once it was spawned. */
   writer_pid?: number;
   acquired_at: string;
 }
 
-/** A checkout named for a lease or a guarded write. */
+/** A checkout named for a lease or a guarded change. */
 export type CheckoutRef = CheckoutLockKind & { key: string };
 
 /** The quarantine file exists but cannot be trusted (unreadable, not a regular file, oversized or malformed). */
@@ -94,7 +113,15 @@ export class CheckoutQuarantineStoreError extends Error {
   }
 }
 
-/** A lease or a guarded write was refused because a stored quarantine names the checkout. */
+/** A new lease or entry was refused because the store has no room left for it. Nothing was written and nothing forgotten. */
+export class CheckoutQuarantineCapacityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CheckoutQuarantineCapacityError";
+  }
+}
+
+/** A lease was refused because a stored quarantine names the checkout. */
 export class CheckoutQuarantineConflictError extends Error {
   constructor(readonly entry: CheckoutQuarantineEntry) {
     super(`Checkout ${entry.key} is quarantined: job ${entry.job_id} could not be confirmed stopped.`);
@@ -103,20 +130,20 @@ export class CheckoutQuarantineConflictError extends Error {
 }
 
 /**
- * A lease or a guarded write was refused because another job holds a live writer lease on an overlapping checkout: a writer runs
- * (or is about to run) there, so a second writer or an apply into it would race with it. Nothing is quarantined; the refusal ends
+ * A lease was refused because another live lease holds an overlapping checkout: a writer runs (or is about to run) there, or a
+ * runner applies into it or removes it, so a second holder would race with the first. Nothing is quarantined; the refusal ends
  * when that lease is released.
  */
 export class CheckoutLeaseConflictError extends Error {
   constructor(readonly lease: CheckoutLease) {
-    super(`Checkout ${lease.key} is held by the live writer lease of job ${lease.job_id} (runner process ${lease.pid}).`);
+    super(`Checkout ${lease.key} is held by the live ${lease.purpose ?? "writer"} lease of job ${lease.job_id} (runner process ${lease.pid}).`);
     this.name = "CheckoutLeaseConflictError";
   }
 }
 
 /**
  * Called under the store lock with the quarantines as they stand (dead leases already turned into entries), before a lease is
- * granted or a guarded write starts. It throws to refuse; a caller uses it for what only it knows (the runner: its in-memory half).
+ * granted. It throws to refuse; a caller uses it for what only it knows (the runner: its in-memory half).
  */
 export type QuarantineInspector = (quarantines: readonly CheckoutQuarantineEntry[]) => void;
 
@@ -171,16 +198,18 @@ function parseEntry(value: unknown): CheckoutQuarantineEntry | undefined {
 function parseLease(value: unknown): CheckoutLease | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
   const {
-    key, git, job_id: jobId, pid, host_id: hostId, thread_id: thread, process_origin: origin, writer_pid: writerPid,
+    key, git, job_id: jobId, purpose, pid, host_id: hostId, thread_id: thread, process_origin: origin, writer_pid: writerPid,
     acquired_at: acquiredAt,
   } = value as Record<string, unknown>;
   if (!isBoundedText(key, MAX_KEY_CHARS) || typeof git !== "boolean" || !isBoundedText(jobId, MAX_JOB_ID_CHARS)) return undefined;
+  if (purpose !== undefined && purpose !== "apply" && purpose !== "cleanup") return undefined;
   if (!isPid(pid) || !isBoundedText(hostId, MAX_HOST_ID_CHARS) || !isTimestamp(acquiredAt)) return undefined;
   if (thread !== undefined && (typeof thread !== "number" || !Number.isSafeInteger(thread) || thread < 0)) return undefined;
   if (origin !== undefined && (typeof origin !== "number" || !Number.isFinite(origin))) return undefined;
   if (writerPid !== undefined && !isPid(writerPid)) return undefined;
   return {
-    key, git, job_id: jobId, pid, host_id: hostId, ...(thread !== undefined ? { thread_id: thread } : {}),
+    key, git, job_id: jobId, ...(purpose !== undefined ? { purpose } : {}), pid, host_id: hostId,
+    ...(thread !== undefined ? { thread_id: thread } : {}),
     ...(origin !== undefined ? { process_origin: origin } : {}), ...(writerPid !== undefined ? { writer_pid: writerPid } : {}),
     acquired_at: acquiredAt,
   };
@@ -199,15 +228,65 @@ function parseList<T>(raw: unknown, maxItems: number, parseItem: (item: unknown)
 
 /**
  * The entries and leases of a parsed store, or undefined when any part of it is not what this code writes (never a partial
- * list). A store without `leases` was written before leases existed and holds none.
+ * list). A store without `leases` was written before leases existed and holds none. The entries are bounded by the size of the
+ * file, not counted: a store that holds more of them than it may grow to is full, not untrustworthy, and every one still holds.
  */
 function parseStore(raw: unknown): StoreState | undefined {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
   const { version, entries: rawEntries, leases: rawLeases } = raw as Record<string, unknown>;
   if (version !== QUARANTINE_STORE_VERSION) return undefined;
-  const entries = parseList(rawEntries, MAX_STORED_ENTRIES, parseEntry);
+  const entries = parseList(rawEntries, Number.POSITIVE_INFINITY, parseEntry);
   const leases = rawLeases === undefined ? [] : parseList(rawLeases, MAX_CHECKOUT_LEASES, parseLease);
   return entries && leases ? { entries, leases } : undefined;
+}
+
+function serializeStore(state: StoreState): string {
+  return JSON.stringify({ version: QUARANTINE_STORE_VERSION, entries: state.entries, leases: state.leases }, null, 2) + "\n";
+}
+
+function serializedBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value, null, 2));
+}
+
+/** The largest entry a lease on this checkout may become; granting the lease keeps that much room free (`assertRoomFor`). */
+function reservedEntry(lease: Pick<CheckoutLease, "key" | "git" | "job_id">): CheckoutQuarantineEntry {
+  return {
+    key: lease.key, git: lease.git, job_id: lease.job_id, pid: Number.MAX_SAFE_INTEGER,
+    quarantined_at: "0".repeat(MAX_TIMESTAMP_CHARS), reason: "x".repeat(MAX_REASON_CHARS),
+  };
+}
+
+/**
+ * `entry`, made from a lease, with its reason cut until it is no larger than the room that lease kept free. Only an unusual
+ * reason (wide or escaped characters) is ever cut; the checkout, the job and the PID are what the quarantine needs.
+ */
+function fitToReservation(entry: CheckoutQuarantineEntry): CheckoutQuarantineEntry {
+  const limit = serializedBytes(reservedEntry(entry));
+  let fitted = entry;
+  for (let excess = serializedBytes(fitted) - limit; excess > 0 && fitted.reason.length > 0; excess = serializedBytes(fitted) - limit) {
+    fitted = { ...fitted, reason: fitted.reason.slice(0, Math.max(0, fitted.reason.length - excess)) };
+  }
+  return fitted;
+}
+
+/**
+ * Refuses a store that a new lease or a new direct entry would leave without room: more entries and leases than it may hold, or
+ * too large once every lease is counted at its largest (a writer PID noted) and, on top of that, as the largest entry it may
+ * become. Whatever the held leases turn into afterwards then still fits the file the reader accepts.
+ */
+function assertRoomFor(next: StoreState): void {
+  if (next.entries.length + next.leases.length > MAX_STORED_ENTRIES) {
+    throw new CheckoutQuarantineCapacityError(
+      `The checkout quarantine store already holds ${MAX_STORED_ENTRIES} entries and leases; clear resolved entries first.`);
+  }
+  const reserved = serializeStore({
+    entries: [...next.entries, ...next.leases.map(reservedEntry)],
+    leases: next.leases.map((lease) => ({ ...lease, writer_pid: Number.MAX_SAFE_INTEGER })),
+  });
+  if (Buffer.byteLength(reserved) > MAX_QUARANTINE_BYTES) {
+    throw new CheckoutQuarantineCapacityError(
+      `The checkout quarantine store has no room left within ${MAX_QUARANTINE_BYTES} bytes; clear resolved entries first.`);
+  }
 }
 
 /**
@@ -257,13 +336,19 @@ async function ensureStateDirectory(stateDir: string): Promise<string> {
   return directory;
 }
 
-/** Atomically replaces the store: temporary file, fsync, rename, then an fsync of the directory, so the write survives a crash. */
+/**
+ * Atomically replaces the store: temporary file, fsync, rename, then an fsync of the directory, so the write survives a crash.
+ * Nothing the reader would refuse is ever written: a store that is too large or does not read back is rejected here, with the
+ * file on disk left as it was.
+ */
 async function writeStore(directory: string, state: StoreState): Promise<void> {
   const path = join(directory, QUARANTINE_FILE_NAME);
-  const content = JSON.stringify({ version: QUARANTINE_STORE_VERSION, entries: state.entries, leases: state.leases }, null, 2) + "\n";
+  const content = serializeStore(state);
   if (Buffer.byteLength(content) > MAX_QUARANTINE_BYTES) {
-    throw new Error(`The checkout quarantine store would exceed ${MAX_QUARANTINE_BYTES} bytes; clear resolved entries first.`);
+    throw new CheckoutQuarantineCapacityError(
+      `The checkout quarantine store would exceed ${MAX_QUARANTINE_BYTES} bytes; clear resolved entries first.`);
   }
+  if (!parseStore(JSON.parse(content))) throw new Error("The checkout quarantine store to be written would not be read back; nothing was written.");
   const temp = `${path}.${randomUUID()}.tmp`;
   const handle = await open(temp, "wx", 0o600);
   try {
@@ -285,10 +370,25 @@ function sameLease(lease: Pick<CheckoutLease, "key" | "job_id">, key: string, jo
   return lease.key === key && lease.job_id === jobId;
 }
 
+/** What a dead runner left unproven, by the kind of lease it held. */
+function deadLeaseReason(lease: CheckoutLease): string {
+  const held = `${lease.purpose ?? "writer"} lease of ${lease.acquired_at}`;
+  if (lease.purpose === "apply") {
+    return `The runner process ${lease.pid} that was applying this integration into the checkout (${held}) exited before it ` +
+      "confirmed that Git had finished writing.";
+  }
+  if (lease.purpose === "cleanup") {
+    return `The runner process ${lease.pid} that was removing this worktree (${held}) exited before it confirmed that the ` +
+      "removal had finished.";
+  }
+  return `The runner process ${lease.pid} that started this job in the checkout (${held}) exited before it confirmed that the ` +
+    "job's process tree had stopped.";
+}
+
 /**
  * The store with every lease of a proven-dead owner (see `lockOwnerIsDead`: same host, PID gone, or an earlier process with our
- * PID) turned into a quarantine entry: that runner died before it proved its writer stopped. Another host's lease and a live
- * owner's lease are kept as they are. `promoted` tells whether anything changed.
+ * PID) turned into a quarantine entry: that runner died before it proved that its writer, or its own Git child, had stopped.
+ * Another host's lease and a live owner's lease are kept as they are. `promoted` tells whether anything changed.
  */
 function promoteDeadLeases(state: StoreState): { state: StoreState; promoted: boolean } {
   const dead = state.leases.filter((lease) => lockOwnerIsDead(lease));
@@ -297,30 +397,34 @@ function promoteDeadLeases(state: StoreState): { state: StoreState; promoted: bo
   const now = new Date().toISOString();
   for (const lease of dead) {
     if (entries.some((entry) => sameLease(entry, lease.key, lease.job_id))) continue;
-    entries.push({
+    entries.push(fitToReservation({
       key: lease.key, git: lease.git, job_id: lease.job_id, ...(lease.writer_pid !== undefined ? { pid: lease.writer_pid } : {}),
-      quarantined_at: now,
-      reason: `The runner process ${lease.pid} that started this job in the checkout (writer lease of ${lease.acquired_at}) ` +
-        "exited before it confirmed that the job's process tree had stopped.",
-    });
+      quarantined_at: now, reason: deadLeaseReason(lease),
+    }));
   }
   return { state: { entries, leases: state.leases.filter((lease) => !dead.includes(lease)) }, promoted: true };
 }
 
+type SaveStore = (next: StoreState) => Promise<void>;
+
 /**
- * Runs `body` under the store's interprocess lock (`quarantine.json.lock`) with the store as it stands, dead leases already
- * turned into entries and written. `save` replaces the store; the lock is held until `body` settles, so nothing else reads a
- * half-made decision and no other process changes the store meanwhile.
+ * Runs `body` under the store's interprocess lock (`quarantine.json.lock`) with the store exactly as it is on disk. `save`
+ * replaces the store; the lock is held until `body` settles, so nothing else reads a half-made decision and no other process
+ * changes the store meanwhile. `body` must only read and write the store: the lock is never held across other work.
  */
-async function withLockedStore<T>(
-  stateDir: string, body: (state: StoreState, save: (next: StoreState) => Promise<void>) => Promise<T>,
-): Promise<T> {
+async function withLockedStore<T>(stateDir: string, body: (stored: StoreState, save: SaveStore) => Promise<T>): Promise<T> {
   const directory = await ensureStateDirectory(stateDir);
   const lockPath = join(directory, QUARANTINE_FILE_NAME + QUARANTINE_LOCK_SUFFIX);
-  return withLedgerFileLock(lockPath, QUARANTINE_LOCK_WAIT_MS, "checkout quarantine store lock", async () => {
-    const settled = promoteDeadLeases(await readStore(directory));
-    if (settled.promoted) await writeStore(directory, settled.state);
-    return body(settled.state, (next) => writeStore(directory, next));
+  return withLedgerFileLock(lockPath, QUARANTINE_LOCK_WAIT_MS, "checkout quarantine store lock", async () =>
+    body(await readStore(directory), (next) => writeStore(directory, next)));
+}
+
+/** `withLockedStore`, with dead leases already turned into entries and written before `body` judges the store. */
+async function withSettledStore<T>(stateDir: string, body: (state: StoreState, save: SaveStore) => Promise<T>): Promise<T> {
+  return withLockedStore(stateDir, async (stored, save) => {
+    const settled = promoteDeadLeases(stored);
+    if (settled.promoted) await save(settled.state);
+    return body(settled.state, save);
   });
 }
 
@@ -332,13 +436,14 @@ function assertNotQuarantined(state: StoreState, checkout: CheckoutRef, inspect:
 }
 
 /**
- * Refuses (by throwing) while a live writer lease of another job overlaps `checkout`. Leases of proven-dead owners are already
- * quarantine entries here; what remains is a runner that may still be running its writer (or one on another host, which cannot be
- * proven dead), so a second writer or a guarded write must wait instead of racing it. `exceptJobId` is the caller's own job.
+ * Refuses (by throwing) while another live lease overlaps `checkout`. Leases of proven-dead owners are already quarantine entries
+ * here; what remains is a runner that may still be running its writer or changing the checkout itself (or one on another host,
+ * which cannot be proven dead), so a second holder must not race it. `ownWriterJobId` is the writer job that asks: its own
+ * writer lease is no conflict. An apply or a cleanup passes nothing and shares a checkout with no lease at all.
  */
-function assertNoOverlappingLease(state: StoreState, checkout: CheckoutRef, exceptJobId?: string): void {
+function assertNoOverlappingLease(state: StoreState, checkout: CheckoutRef, ownWriterJobId?: string): void {
   const held = state.leases.find((lease) =>
-    lease.job_id !== exceptJobId && checkoutKeysConflict(lease.key, lease, checkout.key, checkout));
+    !(lease.purpose === undefined && lease.job_id === ownWriterJobId) && checkoutKeysConflict(lease.key, lease, checkout.key, checkout));
   if (held) throw new CheckoutLeaseConflictError(held);
 }
 
@@ -348,19 +453,45 @@ function assertNoOverlappingLease(state: StoreState, checkout: CheckoutRef, exce
  * `CheckoutQuarantineStoreError` when the store cannot be trusted.
  */
 export async function listCheckoutQuarantines(stateDir: string): Promise<CheckoutQuarantineEntry[]> {
+  return (await readSettledCheckoutState(stateDir)).entries;
+}
+
+/** Quarantine entries and live leases taken from one settled snapshot of the store. */
+export interface SettledCheckoutState {
+  entries: CheckoutQuarantineEntry[];
+  leases: CheckoutLease[];
+}
+
+/**
+ * The entries and the leases of ONE snapshot of the store in which every lease of a proven-dead owner is already a quarantine
+ * entry and no longer a lease. Reading them separately lets a lease turn into a quarantine between the two reads and be seen
+ * as neither. Dead-lease promotions are persisted when possible; when that write is not possible the in-memory settled snapshot
+ * is still returned. Throws `CheckoutQuarantineStoreError` when the store cannot be trusted.
+ */
+export async function readSettledCheckoutState(stateDir: string): Promise<SettledCheckoutState> {
   const stored = promoteDeadLeases(await readStore(stateDir));
-  if (!stored.promoted) return stored.state.entries;
+  if (!stored.promoted) return stored.state;
   try {
-    return await withLockedStore(stateDir, async (state) => state.entries);
+    return await withSettledStore(stateDir, async (state) => state);
   } catch (error) {
     if (error instanceof CheckoutQuarantineStoreError) throw error;
-    return stored.state.entries;
+    return stored.state;
   }
 }
 
-/** Every writer lease in the store, oldest first, including those of other runners. Read-only. */
+/** Every lease in the store (writer, apply and cleanup), oldest first, including those of other runners. Read-only. */
 export async function listCheckoutLeases(stateDir: string): Promise<CheckoutLease[]> {
   return (await readStore(stateDir)).leases;
+}
+
+/**
+ * The first lease still held on a checkout that overlaps `key` (see `checkoutKeysConflict`), or undefined when none is. The lease
+ * of a proven-dead owner is a quarantine (`listCheckoutQuarantines`), not a lease, and is not returned. Read-only; throws
+ * `CheckoutQuarantineStoreError` when the store cannot be trusted.
+ */
+export async function findConflictingLease(stateDir: string, key: string, lock: CheckoutLockKind): Promise<CheckoutLease | undefined> {
+  const { state } = promoteDeadLeases(await readStore(stateDir));
+  return state.leases.find((lease) => checkoutKeysConflict(lease.key, lease, key, lock));
 }
 
 /** Adds `recorded` unless the same job and checkout is already stored; optionally drops that job's lease on the checkout too. */
@@ -368,8 +499,8 @@ async function publishQuarantine(
   stateDir: string, entry: Omit<CheckoutQuarantineEntry, "quarantined_at"> & { quarantined_at?: string }, consumeLease: boolean,
 ): Promise<CheckoutQuarantineEntry> {
   const recorded = parseEntry({ ...entry, quarantined_at: entry.quarantined_at ?? new Date().toISOString() });
-  if (!recorded) throw new Error("Invalid checkout quarantine entry.");
-  return withLockedStore(stateDir, async (state, save) => {
+  if (!recorded || recorded.quarantined_at.length > MAX_TIMESTAMP_CHARS) throw new Error("Invalid checkout quarantine entry.");
+  return withSettledStore(stateDir, async (state, save) => {
     const leases = consumeLease ? state.leases.filter((lease) => !sameLease(lease, recorded.key, recorded.job_id)) : state.leases;
     const leaseDropped = leases.length !== state.leases.length;
     const existing = state.entries.find((stored) => sameLease(stored, recorded.key, recorded.job_id));
@@ -377,11 +508,19 @@ async function publishQuarantine(
       if (leaseDropped) await save({ entries: state.entries, leases });
       return existing;
     }
-    // A lease becoming an entry does not grow the store, so it is never refused for lack of room.
-    if (!leaseDropped && state.entries.length >= MAX_QUARANTINE_ENTRIES) {
-      throw new Error(`The checkout quarantine store already holds ${MAX_QUARANTINE_ENTRIES} entries; clear resolved entries first.`);
+    if (leaseDropped) {
+      // The lease kept the room of its entry free when it was granted, so turning it into one is never refused.
+      const promoted = fitToReservation(recorded);
+      await save({ entries: [...state.entries, promoted], leases });
+      return promoted;
     }
-    await save({ entries: [...state.entries, recorded], leases });
+    if (state.entries.length >= MAX_QUARANTINE_ENTRIES) {
+      throw new CheckoutQuarantineCapacityError(
+        `The checkout quarantine store already holds ${MAX_QUARANTINE_ENTRIES} entries; clear resolved entries first.`);
+    }
+    const next = { entries: [...state.entries, recorded], leases };
+    assertRoomFor(next);
+    await save(next);
     return recorded;
   });
 }
@@ -407,45 +546,79 @@ export async function promoteLeaseToQuarantine(
   return publishQuarantine(stateDir, entry, true);
 }
 
-export interface AcquireCheckoutLeaseOptions {
+interface GrantLeaseOptions {
   /** Judges the stored quarantines under the lock, before the lease is granted. */
   inspect?: QuarantineInspector;
   /** Test seam: the owner to record instead of this process. */
   owner?: NodeReservationOwner;
 }
 
+export interface AcquireCheckoutLeaseOptions extends GrantLeaseOptions {
+  /**
+   * How long the writer waits for a live apply or cleanup lease on its checkout to end before it is refused (default: one
+   * minute). A live writer lease is never waited for: it lasts as long as its job.
+   */
+  transientWaitMs?: number;
+}
+
+/**
+ * One locked read-modify-write that grants `claim` or refuses it: a quarantined checkout (`CheckoutQuarantineConflictError`, or
+ * whatever `inspect` throws), a checkout another live lease overlaps (`CheckoutLeaseConflictError`), and a store without room
+ * for the lease and for the entry it may become (`CheckoutQuarantineCapacityError`).
+ */
+async function grantLease(
+  stateDir: string, claim: CheckoutRef & { job_id: string; purpose?: CheckoutLeasePurpose }, options: GrantLeaseOptions,
+): Promise<CheckoutLease> {
+  const acquired = parseLease({
+    key: claim.key, git: claim.git, job_id: claim.job_id, ...(claim.purpose !== undefined ? { purpose: claim.purpose } : {}),
+    ...(options.owner ?? currentReservationOwner()), acquired_at: new Date().toISOString(),
+  });
+  if (!acquired) throw new Error("Invalid checkout lease.");
+  return withSettledStore(stateDir, async (state, save) => {
+    assertNotQuarantined(state, acquired, options.inspect);
+    assertNoOverlappingLease(state, acquired, acquired.purpose === undefined ? acquired.job_id : undefined);
+    const existing = state.leases.find((stored) => sameLease(stored, acquired.key, acquired.job_id));
+    if (existing) return existing;
+    if (state.leases.length >= MAX_CHECKOUT_LEASES) {
+      throw new CheckoutQuarantineCapacityError(
+        `The checkout quarantine store already holds ${MAX_CHECKOUT_LEASES} leases; no further writer is started.`);
+    }
+    const next = { entries: state.entries, leases: [...state.leases, acquired] };
+    assertRoomFor(next);
+    await save(next);
+    return acquired;
+  });
+}
+
 /**
  * Durably records, before a writer is spawned, that this runner is about to run `job_id` in `checkout`. Under one lock it
  * refuses a quarantined checkout (`CheckoutQuarantineConflictError`, or whatever `inspect` throws) and a checkout that another
- * job's live lease overlaps (`CheckoutLeaseConflictError`: never two writers in one checkout), and otherwise writes the
- * lease, so a runner that dies afterwards leaves the lease for the next reader to turn into a quarantine. Taking the same job's
- * lease on the same checkout again returns the stored one.
+ * live lease overlaps (`CheckoutLeaseConflictError`: never two writers in one checkout, and never a writer in a checkout that is
+ * being applied into or removed), and otherwise writes the lease, so a runner that dies afterwards leaves the lease for the
+ * next reader to turn into a quarantine. An apply or a cleanup that holds the checkout is waited for first (`transientWaitMs`).
+ * Taking the same job's lease on the same checkout again returns the stored one.
  */
 export async function acquireCheckoutLease(
   stateDir: string, lease: CheckoutRef & { job_id: string }, options: AcquireCheckoutLeaseOptions = {},
 ): Promise<CheckoutLease> {
-  const acquired = parseLease({
-    key: lease.key, git: lease.git, job_id: lease.job_id, ...(options.owner ?? currentReservationOwner()),
-    acquired_at: new Date().toISOString(),
-  });
-  if (!acquired) throw new Error("Invalid checkout writer lease.");
-  return withLockedStore(stateDir, async (state, save) => {
-    assertNotQuarantined(state, acquired, options.inspect);
-    assertNoOverlappingLease(state, acquired, acquired.job_id);
-    const existing = state.leases.find((stored) => sameLease(stored, acquired.key, acquired.job_id));
-    if (existing) return existing;
-    if (state.leases.length >= MAX_CHECKOUT_LEASES) {
-      throw new Error(`The checkout quarantine store already holds ${MAX_CHECKOUT_LEASES} writer leases; no further writer is started.`);
+  const claim = { key: lease.key, git: lease.git, job_id: lease.job_id };
+  const deadline = performance.now() + (options.transientWaitMs ?? TRANSIENT_LEASE_WAIT_MS);
+  for (;;) {
+    try {
+      return await grantLease(stateDir, claim, options);
+    } catch (error) {
+      const endsSoon = error instanceof CheckoutLeaseConflictError && error.lease.purpose !== undefined;
+      const remaining = deadline - performance.now();
+      if (!endsSoon || remaining <= 0) throw error;
+      await sleep(Math.min(TRANSIENT_LEASE_POLL_MS, remaining));
     }
-    await save({ entries: state.entries, leases: [...state.leases, acquired] });
-    return acquired;
-  });
+  }
 }
 
 /** Records the root PID of the spawned writer on its lease, so a quarantine made from the lease names the process to look for. */
 export async function noteCheckoutLeaseWriter(stateDir: string, key: string, jobId: string, writerPid: number): Promise<void> {
   if (!isPid(writerPid)) throw new Error("Invalid checkout writer PID.");
-  await withLockedStore(stateDir, async (state, save) => {
+  await withSettledStore(stateDir, async (state, save) => {
     if (!state.leases.some((lease) => sameLease(lease, key, jobId) && lease.writer_pid !== writerPid)) return;
     await save({
       entries: state.entries,
@@ -459,7 +632,7 @@ export async function noteCheckoutLeaseWriter(stateDir: string, key: string, job
  * spawned); otherwise use `promoteLeaseToQuarantine`. Returns whether a lease was removed.
  */
 export async function releaseCheckoutLease(stateDir: string, key: string, jobId: string): Promise<boolean> {
-  return withLockedStore(stateDir, async (state, save) => {
+  return withSettledStore(stateDir, async (state, save) => {
     const leases = state.leases.filter((lease) => !sameLease(lease, key, jobId));
     if (leases.length === state.leases.length) return false;
     await save({ entries: state.entries, leases });
@@ -467,22 +640,49 @@ export async function releaseCheckoutLease(stateDir: string, key: string, jobId:
   });
 }
 
+/** What the work under a checkout guard tells the guard. */
+export interface CheckoutGuardHandle {
+  /**
+   * Says that a process the work started in the checkout was not confirmed to have ended cleanly. The lease then becomes a
+   * quarantine of the checkout, with `reason`, instead of being released.
+   */
+  unconfirmed(reason: string): void;
+}
+
+export interface CheckoutGuardOptions extends GrantLeaseOptions {
+  /**
+   * Told when the lease could be neither released nor turned into a quarantine once the work settled. The lease then stays
+   * (it holds the checkout, and reads as a quarantine once this process exits); the outcome of the work is what the caller gets.
+   */
+  onUnsettled?: (error: unknown) => void;
+}
+
 /**
- * Runs `write` (a write into `checkout` by this process, such as an integration apply) while holding the store lock, after
- * judging the quarantine under that same lock. A quarantine cannot be published, and no writer lease taken or turned into a
- * quarantine, between the check and the end of `write`: they wait for the lock. A quarantined checkout refuses with
- * `CheckoutQuarantineConflictError` (or whatever `inspect` throws) before `write` is called, and so does a checkout a live writer
- * lease overlaps (`CheckoutLeaseConflictError`): the other order of the race (a writer that asks for its lease while `write` runs
- * waits for the lock, then finds the checkout leased by nobody and writes after `write` ended). `write` must not use this store.
+ * Runs `work` (this process changing `checkout` itself: an integration apply, the removal of a worktree) under a durable lease
+ * of that checkout. The lease is granted before `work` is called, under the same lock that judges the quarantine, so a
+ * quarantined checkout (`CheckoutQuarantineConflictError`, or whatever `inspect` throws) and a checkout any other live lease
+ * overlaps (`CheckoutLeaseConflictError`) refuse with nothing done; that includes a lease with the same job id. While `work`
+ * runs, every writer, apply and cleanup that asks for the checkout is refused by the lease, in this process and in any other,
+ * and the store lock is free. Once `work` settled the lease is released, or turned into a quarantine when `work` reported an
+ * unconfirmed process (`CheckoutGuardHandle.unconfirmed`). A process that dies in between leaves the lease, which the next
+ * reader of the store turns into a quarantine.
  */
 export async function withCheckoutGuard<T>(
-  stateDir: string, checkout: CheckoutRef, write: () => Promise<T>, options: { inspect?: QuarantineInspector } = {},
+  stateDir: string, claim: CheckoutRef & { job_id: string; purpose: CheckoutLeasePurpose },
+  work: (guard: CheckoutGuardHandle) => Promise<T>, options: CheckoutGuardOptions = {},
 ): Promise<T> {
-  return withLockedStore(stateDir, async (state) => {
-    assertNotQuarantined(state, checkout, options.inspect);
-    assertNoOverlappingLease(state, checkout);
-    return write();
-  });
+  const lease = await grantLease(stateDir, claim, options);
+  let unconfirmed: string | undefined;
+  try {
+    return await work({ unconfirmed: (reason) => { unconfirmed ??= reason; } });
+  } finally {
+    try {
+      if (unconfirmed === undefined) await releaseCheckoutLease(stateDir, lease.key, lease.job_id);
+      else await promoteLeaseToQuarantine(stateDir, { key: lease.key, git: lease.git, job_id: lease.job_id, reason: unconfirmed });
+    } catch (error) {
+      options.onUnsettled?.(error);
+    }
+  }
 }
 
 /**
@@ -531,14 +731,19 @@ export interface ClearCheckoutQuarantineResult {
 }
 
 /**
- * Operator recovery: releases the quarantine entries of one checkout, including one made from a dead runner's writer lease. An
+ * Operator recovery: releases the quarantine entries of one checkout, including one made from a dead runner's lease. An
  * entry whose recorded process is still alive is refused unless `force` is set. Never called by the runner or by an MCP tool.
+ *
+ * It works on every store that can be read, a full one included. Should the store have no room to write a dead runner's lease
+ * down as an entry (only a store filled before leases kept that room free), the cleared entries are taken out of the store as it
+ * is on disk instead: that write only ever shrinks the file, and the leases left in it are turned into entries by the next reader.
  */
 export async function clearCheckoutQuarantine(
   stateDir: string, options: ClearCheckoutQuarantineOptions,
 ): Promise<ClearCheckoutQuarantineResult> {
   const isAlive = options.isProcessAlive ?? isQuarantinedProcessAlive;
-  return withLockedStore(stateDir, async (state, save) => {
+  return withLockedStore(stateDir, async (stored, save) => {
+    const { state } = promoteDeadLeases(stored);
     const result: ClearCheckoutQuarantineResult = { cleared: [], refused: [], remaining: [] };
     const kept: CheckoutQuarantineEntry[] = [];
     for (const entry of state.entries) {
@@ -555,7 +760,19 @@ export async function clearCheckoutQuarantine(
         result.cleared.push(entry);
       }
     }
-    if (result.cleared.length > 0) await save({ entries: kept, leases: state.leases });
+    if (result.cleared.length === 0) return result;
+    try {
+      await save({ entries: kept, leases: state.leases });
+    } catch (error) {
+      if (!(error instanceof CheckoutQuarantineCapacityError)) throw error;
+      // A cleared entry is either one of the stored ones or the entry a dead runner's lease stands for.
+      const clearedLease = (lease: CheckoutLease): boolean =>
+        lockOwnerIsDead(lease) && result.cleared.some((entry) => sameLease(lease, entry.key, entry.job_id));
+      await save({
+        entries: stored.entries.filter((entry) => !result.cleared.includes(entry)),
+        leases: stored.leases.filter((lease) => !clearedLease(lease)),
+      });
+    }
     return result;
   });
 }

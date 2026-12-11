@@ -576,6 +576,62 @@ describe("orch_* tools accept lenient arguments over MCP", () => {
     }
   });
 
+  it("orch_run learns the host's limit the moment the host drops the call, not when a slow saved-plan lookup finally returns", async () => {
+    const learning = createOrchestratorMcpServer({
+      configManager, adapterRegistry, runner: runner as never, initialHoldCapMs: 60_000, maxHoldCapMs: 60_000, settleMs: 0,
+    });
+    const learningClient = new Client({ name: "mcp-input-late-lookup-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await learning.connect(serverTransport);
+    await learningClient.connect(clientTransport);
+    const realNow = performance.now.bind(performance);
+    let skewedMs = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => realNow() + skewedMs);
+    try {
+      const waitOf = async (): Promise<number | undefined> => {
+        runner.run.mockClear();
+        await learningClient.callTool({ name: "orch_run", arguments: { prompt: "p", cwd: ROOT } });
+        return (runner.run.mock.calls[0][0] as { wait_ms?: number }).wait_ms;
+      };
+      runner.run.mockResolvedValue(job({ status: "running" }));
+      expect(await waitOf()).toBe(60_000);
+
+      // The lookup of the saved plan only completes at 90 s, long after the host dropped the call at 35 s.
+      let finishLookup: (plan: undefined) => void = () => undefined;
+      runner.getPersistedPlan.mockImplementationOnce(() => new Promise((resolve) => { finishLookup = resolve; }));
+      runner.run.mockClear();
+      const dropped = new AbortController();
+      const pending = learningClient.callTool(
+        { name: "orch_run", arguments: { prompt: "p", cwd: ROOT, plan_id: "plan_1", subtask_id: "a" } }, undefined, { signal: dropped.signal },
+      ).catch((error: unknown) => error);
+      await vi.waitFor(() => expect(runner.getPersistedPlan).toHaveBeenCalledTimes(1));
+      skewedMs = 35_000;
+      dropped.abort();
+      await pending;
+
+      // The cap is learned while the lookup is still pending: 15 s below the 35 s (plus the real test time) the host held the call.
+      await vi.waitFor(async () => expect(await waitOf()).toBeLessThan(60_000));
+      const learned = await waitOf();
+      expect(learned).toBeGreaterThanOrEqual(19_000);
+      expect(learned).toBeLessThan(21_000);
+
+      // The late lookup changes nothing: the abandoned call neither reaches the runner nor moves the learned cap.
+      skewedMs = 90_000;
+      runner.run.mockClear();
+      finishLookup(undefined);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(runner.run).not.toHaveBeenCalled();
+      skewedMs = 35_000;
+      const afterLookup = await waitOf();
+      expect(afterLookup).toBeGreaterThanOrEqual(19_000);
+      expect(afterLookup).toBeLessThan(21_000);
+    } finally {
+      clock.mockRestore();
+      await learningClient.close();
+      await learning.close();
+    }
+  });
+
   it("orch_run normalizes requires aliases and real booleans, and drops an empty requires", async () => {
     runner.run.mockResolvedValue(job());
     await call("orch_run", {

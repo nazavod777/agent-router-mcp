@@ -892,13 +892,33 @@ interface ApplyOptions extends TargetOptions {
    */
   requireVerifiedBase?: boolean;
   /**
-   * Wraps the write into the target (the undo ref, then `git apply`). Called under the repository lock, after every check passed:
-   * it either runs `write` exactly once and returns its result, or rejects without calling it, and then nothing was written. The
-   * caller's own check before the lock can be stale by then (the lock may have been waited for while the target was quarantined),
-   * so the caller judges again here and holds whatever serializes that judgment against the write until `write` settles.
+   * Takes the caller's exclusive claim on the target checkout around everything that depends on the target's state: the HEAD and
+   * working-state checks, `git apply --check`, the undo ref and `git apply`. Called under the repository lock, before the first
+   * of them: it either runs `work` exactly once and returns its result, or rejects without calling it, and then the target was
+   * neither judged nor written. The caller's own check before the lock can be stale by then, so the caller judges again here and
+   * keeps every other writer out of the target until `work` settles; a check made before the claim would say nothing about the
+   * target that is finally written.
    */
-  guardTargetWrite?: <T>(write: () => Promise<T>) => Promise<T>;
+  guardTarget?: TargetGuard;
+  /** Takes the caller's exclusive claim on each worktree that `cleanup` removes (see `discardCandidates`). */
+  guardRemoval?: WorktreeRemovalGuard;
 }
+
+/** What guarded work tells the holder of the claim on the checkout it changes. */
+export interface CheckoutClaim {
+  /** A Git process that was writing into the checkout was not seen to exit by itself, so the checkout must not be released. */
+  unconfirmed(reason: string): void;
+}
+
+export type TargetGuard = <T>(work: (claim: CheckoutClaim) => Promise<T>) => Promise<T>;
+
+/**
+ * Takes an exclusive claim on a candidate's worktree for as long as `remove` judges and removes it. It either runs `remove`
+ * exactly once and returns its result, or rejects without calling it; the worktree is then kept.
+ */
+export type WorktreeRemovalGuard = <T>(candidate: IntegrationCandidate, remove: () => Promise<T>) => Promise<T>;
+
+const UNGUARDED_TARGET: TargetGuard = (work) => work({ unconfirmed: () => undefined });
 
 export interface IntegrationApplyResult {
   applied: true;
@@ -985,6 +1005,25 @@ async function requireVerifiedHead(target: GitContext, options: ApplyOptions, ex
   }
 }
 
+/**
+ * The one write into the target's working tree. It is never cancelled, and only an exit code proves that Git ended by itself: a
+ * Git that was killed, or whose end was not observed, is reported to the claim, so the target is not released as if nothing
+ * could still be writing there.
+ */
+async function applyPatchToTarget(target: GitContext, patch: Buffer, claim: CheckoutClaim): Promise<void> {
+  let applied: GitResult;
+  try {
+    applied = await runGit({ ...target, signal: undefined }, ["apply", "--whitespace=nowarn", "-"], { input: patch });
+  } catch (error) {
+    claim.unconfirmed(`git apply into the checkout was started, but its exit was not observed: ${errorMessage(error)}`);
+    throw error;
+  }
+  if (applied.code === null) {
+    claim.unconfirmed("git apply into the checkout was killed before it exited by itself; the checkout may be partly written.");
+  }
+  if (applied.code !== 0) throw failure("INTEGRATION_CONFLICT", gitError(target, "apply", applied).message);
+}
+
 export async function applyIntegration(options: ApplyOptions): Promise<IntegrationApplyResult> {
   if (!options.allowApply) {
     throw failure("SANDBOX_POLICY_VIOLATION", "orch_integrate apply is disabled by defaults.allow_integrate_apply.");
@@ -995,7 +1034,10 @@ export async function applyIntegration(options: ApplyOptions): Promise<Integrati
   const stage = { job_id: stageId, worktree: stagedWorktree };
   const source = artifactContext(stage, options);
   const redact = createSecretRedactor(options.extraSecrets);
-  const result = await withRepoLock(context.commonDir, options.locksDir ?? getLocksDir(), async () => {
+  const guardTarget = options.guardTarget ?? UNGUARDED_TARGET;
+  // Lock order: the repository lock first, then the caller's claim on the target, which is held from before the first look at
+  // the target until Git has written.
+  const result = await withRepoLock(context.commonDir, options.locksDir ?? getLocksDir(), () => guardTarget(async (claim) => {
     const target = await targetContext(options);
     if (target.commonDir !== context.commonDir || target.cwd !== context.cwd) {
       throw failure("INVALID_CWD", "The target checkout changed while waiting for the integration lock.");
@@ -1042,14 +1084,11 @@ export async function applyIntegration(options: ApplyOptions): Promise<Integrati
       if (check.code !== 0) {
         throw failure("INTEGRATION_CONFLICT", gitError(target, "apply --check", check).message);
       }
-      // Do not abort a write after Git starts. The caller needs a definite result before it can retry safely.
+      // Do not abort a write after Git starts. The caller needs a definite result before it can retry safely. This is the last
+      // point an abort is honored: nothing is waited for between here and the write.
       signal?.throwIfAborted();
-      const writeTarget = async (): Promise<void> => {
-        if (applySnapshot) undo_ref = await writeUndoRef({ ...target, signal: undefined }, applySnapshot, stageId, options.locksDir);
-        const applied = await runGit({ ...target, signal: undefined }, ["apply", "--whitespace=nowarn", "-"], { input: patch });
-        if (applied.code !== 0) throw failure("INTEGRATION_CONFLICT", gitError(target, "apply", applied).message);
-      };
-      await (options.guardTargetWrite ? options.guardTargetWrite(writeTarget) : writeTarget());
+      if (applySnapshot) undo_ref = await writeUndoRef({ ...target, signal: undefined }, applySnapshot, stageId, options.locksDir);
+      await applyPatchToTarget(target, patch, claim);
     }
     return {
       applied: true as const,
@@ -1057,7 +1096,7 @@ export async function applyIntegration(options: ApplyOptions): Promise<Integrati
       candidate_sha: artifact.result, artifact_digest: artifact.digest,
       ...(undo_ref !== undefined && { undo_ref }),
     };
-  }, signal);
+  }), signal);
 
   const cleaned_job_ids: string[] = [];
   const cleanup_warnings: string[] = [];
@@ -1065,6 +1104,7 @@ export async function applyIntegration(options: ApplyOptions): Promise<Integrati
     const candidates = [...(options.sourceCandidates ?? []), stage];
     const { results } = await discardCandidates({
       candidates, gitCommonDir: context.commonDir, worktreesDir: options.worktreesDir, locksDir: options.locksDir,
+      ...(options.guardRemoval ? { guardRemoval: options.guardRemoval } : {}),
     });
     for (const item of results) {
       if (item.removed) cleaned_job_ids.push(item.job_id);
@@ -1074,8 +1114,14 @@ export async function applyIntegration(options: ApplyOptions): Promise<Integrati
   return { ...result, cleaned_job_ids, cleanup_warnings };
 }
 
+/**
+ * Removes the worktree of every candidate whose captured result is still the one the caller knows. `guardRemoval` takes the
+ * caller's exclusive claim on each worktree before it is judged and holds it until the removal ended; a worktree whose claim is
+ * refused (a writer holds it, or it is quarantined) is kept and reported with the refusal as its reason.
+ */
 export async function discardCandidates(options: StorageOptions & {
   candidates: readonly IntegrationCandidate[];
+  guardRemoval?: WorktreeRemovalGuard;
 }): Promise<{ results: { job_id: string; removed: boolean; reason?: string }[] }> {
   const results: { job_id: string; removed: boolean; reason?: string }[] = [];
   if (options.candidates.length === 0) return { results };
@@ -1088,19 +1134,27 @@ export async function discardCandidates(options: StorageOptions & {
       try {
         for (const candidate of options.candidates) {
           const worktree = candidate.worktree;
-          const manifest = await readWorktreeManifest(worktree.path, basename(worktree.path));
-          if (!manifest) {
-            results.push({ job_id: candidate.job_id, removed: false, reason: "Worktree ownership metadata could not be read." });
-            continue;
+          let claimed = false;
+          const remove = async (): Promise<{ removed: boolean; reason?: string }> => {
+            claimed = true;
+            const manifest = await readWorktreeManifest(worktree.path, basename(worktree.path));
+            if (!manifest) return { removed: false, reason: "Worktree ownership metadata could not be read." };
+            if ((manifest.resultCommit && manifest.resultCommit !== worktree.result_commit) ||
+                (worktree.artifact_digest && manifest.artifactDigest !== worktree.artifact_digest)) {
+              return { removed: false, reason: "Worktree has been captured for a newer result." };
+            }
+            return removeWorktree(worktree, {
+              gitCommonDir: commonDir, worktreesDir: options.worktreesDir, locksDir, allowCapturedCommit: true, force: false,
+            });
+          };
+          let result: { removed: boolean; reason?: string };
+          try {
+            result = await (options.guardRemoval ? options.guardRemoval(candidate, remove) : remove());
+          } catch (error) {
+            if (claimed) throw error;
+            // The claim was refused: this worktree stays, and the others are still judged on their own.
+            result = { removed: false, reason: errorMessage(error) };
           }
-          if ((manifest.resultCommit && manifest.resultCommit !== worktree.result_commit) ||
-              (worktree.artifact_digest && manifest.artifactDigest !== worktree.artifact_digest)) {
-            results.push({ job_id: candidate.job_id, removed: false, reason: "Worktree has been captured for a newer result." });
-            continue;
-          }
-          const result = await removeWorktree(worktree, {
-            gitCommonDir: commonDir, worktreesDir: options.worktreesDir, locksDir, allowCapturedCommit: true, force: false,
-          });
           results.push({ job_id: candidate.job_id, ...result });
         }
       } finally {

@@ -55,7 +55,7 @@ export interface PlanEvent {
   harness?: string;
   model?: string;
   effort?: string;
-  /** `job_admitted` / `node_rerouted`: the effort the CLI really runs at, only when the model name pins one other than `effort`. */
+  /** `job_admitted` / `job_finished` / `node_rerouted`: the effort the CLI really runs at, only when it differs from `effort`. */
   native_effort?: string;
   mode?: string;
   status?: string;
@@ -606,7 +606,8 @@ async function loadPersistedTimeline(options: PlanTimelineOptions & { plansDir: 
   }
   for (const run of runs) {
     const common = {
-      subtask_id: run.subtask_id, job_id: run.job_id, harness: run.harness, model: run.model, effort: run.effort, mode: run.mode,
+      subtask_id: run.subtask_id, job_id: run.job_id, harness: run.harness, model: run.model, effort: run.effort,
+      native_effort: run.native_effort, mode: run.mode,
     };
     const admittedAt = validTimestamp(run.created_at) ?? validTimestamp(run.started_at);
     if (admittedAt) drafts.push(draft("job_admitted", admittedAt, common));
