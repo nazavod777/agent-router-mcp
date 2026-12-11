@@ -6,10 +6,10 @@ you cannot read back out of the stylesheet is not a rule.
 
 ## Direction
 
-- **Product:** a local operator console for editing the orchestrator catalog — models, harnesses, presets, limits.
+- **Product:** a local operator console for editing the orchestrator catalog — models, harnesses, limits.
 - **Character:** calm, exact, utilitarian. It reports state and enables edits; it never sells.
 - **World:** a technical ledger — warm stone paper in light mode, warm graphite ink in dark mode.
-- **Moments:** dense operational tables, and the preset role matrix with its inspector drawer.
+- **Moments:** dense operational tables, and the model and harness inspector drawer.
 - **Signature:** 2.25rem editorial serif page titles, tabular monospace for technical metadata, 1px hairline rules instead of cards.
 
 ### Directions considered
@@ -29,7 +29,7 @@ you cannot read back out of the stylesheet is not a rule.
 | `--text-sm` | 0.875rem | body, table cells, controls |
 | `--text-base` | 1rem | brand name, mobile inputs (prevents iOS zoom) |
 | `--text-lg` | 1.25rem | limits section titles, dialog and empty-state titles |
-| `--text-xl` | 1.625rem | drawer title, preset detail title, metric values, mobile page title |
+| `--text-xl` | 1.625rem | drawer title, metric values, mobile page title |
 | `--text-display` | 2.25rem | `.page-title` — leads every page |
 
 Line heights: `--leading-tight` 1.15, `--leading-snug` 1.35, `--leading-body` 1.5. Never use the `font:` shorthand.
@@ -90,7 +90,7 @@ No blue, teal-mint, purple, or indigo — "info" states render neutral.
 | Selector | Element / role | Notes |
 |---|---|---|
 | `.skip-link` | `a[href="#main"]` | first focusable element; `inert` (with `aria-hidden`, `tabindex="-1"`) while the drawer, the confirm dialog or the mobile rail is open |
-| `.svg-sprite` | hidden inline `<svg>` | symbols: `i-brand i-models i-harnesses i-presets i-sliders i-search i-plus i-refresh i-reset i-sun i-moon i-copy i-check i-close i-alert i-shield i-chevron-right i-trash i-edit i-menu` (20×20, stroke 1.5, `currentColor`) |
+| `.svg-sprite` | hidden inline `<svg>` | symbols: `i-brand i-models i-harnesses i-sliders i-search i-plus i-refresh i-reset i-sun i-moon i-copy i-check i-close i-alert i-shield i-chevron-right i-trash i-edit i-menu` (20×20, stroke 1.5, `currentColor`) |
 | `.app-shell#app-shell` | grid: 240px rail + fluid workspace | receives `inert` while the drawer or confirm dialog is open |
 | `.mobile-bar#mobile-bar` | `<header>`, shown ≤ 960px | `#rail-toggle` (`aria-controls="rail"`, `aria-expanded`), `#mobile-title` |
 | `.rail#rail` | `<aside aria-label>` | sticky ≥ 961px; off-canvas `.rail.open` ≤ 960px |
@@ -101,7 +101,6 @@ No blue, teal-mint, purple, or indigo — "info" states render neutral.
 | `.filter-bar` | sticky under the bar | `.search-box > .icon + .input + .kbd` (`/`), `.seg-control > button[aria-pressed]`, `.filter-meta` |
 | `.data-table-wrap > .data-table` | hairline table | rows `tr.is-modified / .is-custom / .is-disabled`; cells `.cell-primary > .cell-name + .cell-id`, `.cell-num`, `.cell-actions`; add `.stack` + `td[data-label]` for the ≤ 720px stacked layout |
 | `.summary-strip > .metric` | Harnesses metrics | `.metric-label`, `.metric-value`, state `.ok/.warn/.bad` |
-| `.split-presets` | master-detail | `.preset-list > .preset-item[aria-current]`, `.preset-detail` with a role `.data-table` |
 | `.limits-layout` | toc + sections | `.limits-toc a`, `section.limits-section#limits-<group id>`, `.setting-row` (`.is-modified`), `.sticky-save-bar` |
 | `.scrim#scrim`, `.drawer#drawer` | outside `.app-shell` | `.drawer-head > .drawer-title#drawer-title`, `.drawer-body`, `.drawer-foot`; open with `.open`; `tabindex="-1"` so focus parks on the panel (no outline) when the focused control disables itself |
 | `dialog#confirm` | native modal | `.dialog-body`, `.dialog-actions` |

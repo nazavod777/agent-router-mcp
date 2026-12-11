@@ -1395,9 +1395,9 @@ describe("runner runtime fixes", () => {
   // ----- role, owner, override reason (M23) -----
 
   it("stores the canonical role, the caller's spelling and the owning process", async () => {
-    const aliased = await runner.run({ ...base(), role: "blind_judge" });
+    const aliased = await runner.run({ ...base(), model: "claude-opus-5-5", role: "blind_judge" });
     expect(aliased).toMatchObject({ role: "judge", role_requested: "blind_judge", owner: { pid: process.pid, host_id: currentHostId() } });
-    const canonical = await runner.run({ ...base(), role: "review" });
+    const canonical = await runner.run({ ...base(), model: "claude-opus-5-5", role: "review" });
     expect(canonical.role).toBe("review");
     expect(canonical.role_requested).toBeUndefined();
     expect(canonical.override_reason).toBeUndefined();

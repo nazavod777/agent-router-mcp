@@ -51,7 +51,7 @@ const verdictOf = (decision: string, mustFix: Finding[] = [], extra: Record<stri
 const reviewPrompt = (decision: string, mustFix: Finding[] = [], extra: Record<string, unknown> = {}) =>
   script(say(verdictOf(decision, mustFix, extra)));
 
-const BASE = { harness: "claude", model: "claude-sonnet-5-5", effort: "low" } as const;
+const BASE = { harness: "claude", model: "claude-opus-5-5", effort: "medium" } as const;
 const readonlyItem = (id: string, extra: Partial<StoredPlanItem> = {}): StoredPlanItem =>
   ({ ...BASE, id, mode: "readonly", isolation: "shared", ...extra });
 const sharedAuthor = (id: string, extra: Partial<StoredPlanItem> = {}): StoredPlanItem =>
@@ -179,7 +179,7 @@ describe("P2B runner convergence: lineage wiring, P11 fingerprints, review-cap b
   } as Parameters<OrchestratorRunner["savePlan"]>[0]);
 
   /** An independent (other vendor) route for the earned confirmation round; the plan's authors run on Claude. */
-  const CROSS_VENDOR = { harness: "codex", model: "gpt-6.1-terra" } as const;
+  const CROSS_VENDOR = { harness: "codex", model: "gpt-6.2-sol", effort: "medium" } as const;
 
   /**
    * Rounds 1..3 that shrink 3 -> 2 -> 1 grounded medium blockers: round 3 earns the confirmation round. The review is a full-delta

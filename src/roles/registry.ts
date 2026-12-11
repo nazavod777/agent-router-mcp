@@ -1,6 +1,16 @@
 import { DRIVER_KINDS, DRIVER_METADATA, type DriverKind } from "../drivers.js";
 import type { ModelTier, RunMode } from "../types.js";
 
+/**
+ * The least a model must offer before the server routes a role to it without a warning. `minTier` and `minEffort` bound the
+ * model's tier and the effort the route runs at; `checkAvoidFor` flags a model whose `avoid_for` names the role.
+ */
+export interface RoleQualityFloor {
+  minTier?: ModelTier;
+  minEffort?: "medium";
+  checkAvoidFor: true;
+}
+
 export interface RoleDefinition {
   id: string;
   defaultMode: RunMode;
@@ -8,11 +18,21 @@ export interface RoleDefinition {
   category: "author" | "review" | "analysis" | "support";
   description: string;
   keywords: RegExp[];
+  /** Absent for roles where any capable model is acceptable. */
+  qualityFloor?: RoleQualityFloor;
 }
+
+/** Roles that deliver a verdict or audit: a weak or rushed model there silently passes defects. */
+const VERDICT_FLOOR: RoleQualityFloor = { minTier: "deep", minEffort: "medium", checkAvoidFor: true };
+/**
+ * Advisory deep roles: only a model whose card says to avoid the role is flagged. No tier or effort floor, so cheap or fast
+ * presets that route these roles to lighter models for diversity stay quiet.
+ */
+const ADVISORY_FLOOR: RoleQualityFloor = { checkAvoidFor: true };
 
 const definitions = {
   architecture: {
-    defaultMode: "readonly", preferredTier: "deep", category: "analysis",
+    defaultMode: "readonly", preferredTier: "deep", category: "analysis", qualityFloor: ADVISORY_FLOOR,
     description: "Design system boundaries, contracts, and implementation plans.",
     keywords: [/архитектур|контракт|план изменений/i, /architect|system design|api design|implementation plan/i],
   },
@@ -37,32 +57,32 @@ const definitions = {
     keywords: [/ревью интерфейс|визуальн|доступност|проверка в[ёе]рстки/i, /ui review|visual (?:review|qa)|accessibility|a11y|usability/i],
   },
   root_cause: {
-    defaultMode: "readonly", preferredTier: "deep", category: "analysis",
+    defaultMode: "readonly", preferredTier: "deep", category: "analysis", qualityFloor: ADVISORY_FLOOR,
     description: "Trace a failure or regression to its underlying cause.",
     keywords: [/первопричин|корнев.{0,8} причин|диагност|регресси/i, /root cause|failure analysis|diagnos|regression|traceback/i],
   },
   review: {
-    defaultMode: "readonly", preferredTier: "deep", category: "review",
+    defaultMode: "readonly", preferredTier: "deep", category: "review", qualityFloor: VERDICT_FLOOR,
     description: "Review a change for defects, regressions, and missing validation.",
     keywords: [/ревью|проверка изменений|при[ёе]мк/i, /review|pull request|pr review|release validation/i],
   },
   second_opinion: {
-    defaultMode: "readonly", preferredTier: "deep", category: "review",
+    defaultMode: "readonly", preferredTier: "deep", category: "review", qualityFloor: ADVISORY_FLOOR,
     description: "Give an independent assessment of a proposed change or decision.",
     keywords: [/второе мнение|независим.{0,12}(?:оценк|проверк)|перепроверк/i, /second opinion|independent (?:review|assessment)|cross[- ]vendor/i],
   },
   spec_review: {
-    defaultMode: "readonly", preferredTier: "deep", category: "review",
+    defaultMode: "readonly", preferredTier: "deep", category: "review", qualityFloor: VERDICT_FLOOR,
     description: "Verify that a patch satisfies every stated requirement with no unrequested scope creep.",
     keywords: [/соответстви.{0,12}(?:спец|требован)|проверк.{0,12}(?:спец|при[ёе]мк)/i, /spec(?:ification)? (?:review|compliance)|acceptance criteria|requirements? check/i],
   },
   judge: {
-    defaultMode: "readonly", preferredTier: "deep", category: "review",
+    defaultMode: "readonly", preferredTier: "deep", category: "review", qualityFloor: VERDICT_FLOOR,
     description: "Blindly compare competing candidate patches against objective evidence and acceptance criteria.",
     keywords: [/судья|сравнени.{0,12}кандидат|турнир/i, /\bjudge\b|tournament|best[- ]of[- ]n|candidate comparison/i],
   },
   security: {
-    defaultMode: "readonly", preferredTier: "deep", category: "review",
+    defaultMode: "readonly", preferredTier: "deep", category: "review", qualityFloor: VERDICT_FLOOR,
     description: "Audit trust boundaries, access control, and sensitive data handling.",
     keywords: [/безопасн|аудит|уязвим|авторизац/i, /security|audit|vulnerabilit|threat model|access control/i],
   },
@@ -183,6 +203,26 @@ export function defaultModeForRole(taskType: string): RunMode {
 
 export function preferredTierForRole(taskType: string): ModelTier | undefined {
   return getRoleDefinition(taskType)?.preferredTier;
+}
+
+/** The quality floor of a role (aliases resolved first), or undefined when the role has none or is unknown. */
+export function roleQualityFloor(taskType: string): RoleQualityFloor | undefined {
+  return getRoleDefinition(taskType)?.qualityFloor;
+}
+
+/** Every alias that resolves to `roleId` (for example "code_review" and "review_strict" for "review"). */
+export function aliasesForRole(roleId: string): string[] {
+  return Object.entries(ROLE_ALIASES).flatMap(([alias, target]) => target === roleId ? [alias] : []);
+}
+
+/** Compact map of the roles with a tier floor to that tier, derived from `ROLES` (exposed by `orch_catalog`). */
+export const ROLE_FLOORS: Readonly<Record<string, ModelTier>> = Object.freeze(Object.fromEntries(
+  Object.values(ROLES).flatMap((role) => role.qualityFloor?.minTier ? [[role.id, role.qualityFloor.minTier]] : []),
+));
+
+/** True for the verdict roles (review, spec_review, security, judge): the roles with a tier floor, aliases resolved first. */
+export function isVerdictFloorRole(taskType: string): boolean {
+  return Object.hasOwn(ROLE_FLOORS, resolveRoleId(taskType));
 }
 
 export function keywordsForRole(taskType: string): RegExp[] {

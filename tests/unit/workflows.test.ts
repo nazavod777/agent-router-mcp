@@ -308,9 +308,20 @@ describe("buildPlanPreview with workflows", () => {
     const twoModels = buildPlanPreview({ config: onlyModels("claude-sonnet-5-5", "claude-opus-5-5"), workflow: { kind: "tournament" } });
     expect(twoModels.items[1].warnings).toContainEqual(expect.stringMatching(/^tournament diversity — candidate solve@2 is not from a distinct vendor/));
     expect(twoModels.items[0].model).not.toBe(twoModels.items[1].model);
-    const oneModel = buildPlanPreview({ config: onlyModels("claude-sonnet-5-5"), workflow: { kind: "tournament" } });
-    expect(oneModel.items[1].warnings).toContainEqual(expect.stringMatching(/^tournament diversity — candidate solve@2 reuses model claude-sonnet-5-5/));
+    const oneModel = buildPlanPreview({ config: onlyModels("claude-opus-5-5"), workflow: { kind: "tournament" } });
+    expect(oneModel.items[1].warnings).toContainEqual(expect.stringMatching(/^tournament diversity — candidate solve@2 reuses model claude-opus-5-5/));
     expect(oneModel.launchable).toBe(true);
+  });
+
+  it("tournament on one below-floor model still plans the candidates, but refuses its judge plan-locally", () => {
+    const plan = buildPlanPreview({ config: onlyModels("claude-sonnet-5-5"), workflow: { kind: "tournament" } });
+    expect(plan.items[1].warnings).toContainEqual(expect.stringMatching(/^tournament diversity — candidate solve@2 reuses model claude-sonnet-5-5/));
+    // A judge is a verdict role: with floors enforced a standard-tier model cannot take it, and nothing hides the reason.
+    const judge = plan.items[2];
+    expect(judge).toMatchObject({ id: "solve.judge", blocked_reason: "CAPABILITY_MISMATCH", selection_source: "pool" });
+    expect(judge.missing_capabilities?.some((entry) => entry.startsWith("role_floor:"))).toBe(true);
+    // Without probe data the delegation state is "unknown"; the point is that it is never reported as exhausted.
+    expect(plan).toMatchObject({ launchable: false, blocked_reason: "CAPABILITY_MISMATCH", delegation_status: "unknown" });
   });
 
   it("appends extra subtasks that may depend on template nodes and rejects ids that clash with them", () => {
@@ -346,5 +357,67 @@ describe("buildPlanPreview with workflows", () => {
   it("rejects a tournament workflow above the candidate limit through the planner's own validation", () => {
     const error = planError(() => buildPlanPreview({ config, workflow: { kind: "tournament", candidates: 5 } }));
     expect(error.message).toMatch(/candidates must be an integer from 1 to 4/);
+  });
+});
+
+describe("tournament candidate_routes", () => {
+  const config = loadConfig();
+  const sol = { model: "gpt-6.2-sol" };
+  const astra = { model: "gpt-6.2-astra" };
+  const opus = { model: "claude-opus-5-5", effort: "high" };
+  const candidates = (...routes: Array<{ model: string; effort?: string }>) =>
+    ({ kind: "tournament", candidates: routes.length, candidate_routes: routes }) satisfies WorkflowSpec;
+  const solve = (extra: Partial<PlanSubtaskInput>): PlanSubtaskInput =>
+    ({ id: "solve", title: "Solve", task_type: "implementation", mode: "write", isolation: "worktree", ...extra });
+
+  it("runs candidate i on route i, each recorded as a route selection, and leaves the judge to the pool", () => {
+    const plan = buildPlanPreview({ config, workflow: candidates(sol, opus) });
+    const rows = Object.fromEntries(plan.items.map((entry) => [entry.id, entry]));
+    expect(rows["solve@1"]).toMatchObject({ harness: "codex", model: "gpt-6.2-sol", selection_source: "route" });
+    expect(rows["solve@2"]).toMatchObject({ harness: "claude", model: "claude-opus-5-5", effort: "high", selection_source: "route" });
+    expect(rows["solve.judge"].selection_source).toBe("pool");
+    expect(plan.launchable).toBe(true);
+    // The same routes work on a plain tournament subtask, not only through the workflow template.
+    const direct = buildPlanPreview({ config, subtasks: [solve({ candidates: 2, candidate_routes: [sol, opus] })] });
+    expect(direct.items.map((entry) => [entry.id, entry.model])).toEqual(plan.items.map((entry) => [entry.id, entry.model]));
+  });
+
+  it("validates the diversity the routes must honour: vendor by default, model on request, none for same", () => {
+    const sameVendor = [sol, astra];
+    const vendorError = planError(() => buildPlanPreview({ config, subtasks: [solve({ candidates: 2, candidate_routes: sameVendor })] }));
+    expect(vendorError.structured.code).toBe("INVALID_INPUT");
+    expect(vendorError.message).toMatch(/repeat the vendor "openai" but diversity is "vendor"/);
+    expect(vendorError.structured.details).toMatchObject({ subtask_id: "solve", field: "candidate_routes", diversity: "vendor", repeated: "openai" });
+    for (const diversity of ["model", "same"] as const) {
+      const plan = buildPlanPreview({ config, subtasks: [solve({ candidates: 2, diversity, candidate_routes: sameVendor })] });
+      expect(plan.items.filter((entry) => entry.id.startsWith("solve@")).map((entry) => entry.model)).toEqual(["gpt-6.2-sol", "gpt-6.2-astra"]);
+    }
+    const sameModel = planError(() => buildPlanPreview({ config, subtasks: [solve({ candidates: 2, diversity: "model", candidate_routes: [sol, sol] })] }));
+    expect(sameModel.message).toMatch(/repeat the model "gpt-6\.2-sol" but diversity is "model"/);
+    expect(buildPlanPreview({ config, subtasks: [solve({ candidates: 2, diversity: "same", candidate_routes: [sol, sol] })] }).launchable).toBe(true);
+  });
+
+  it("needs exactly one route per candidate and refuses them outside a tournament", () => {
+    const length = planError(() => buildPlanPreview({ config, subtasks: [solve({ candidates: 2, candidate_routes: [sol] })] }));
+    expect(length.structured.code).toBe("INVALID_INPUT");
+    expect(length.structured.details).toMatchObject({ field: "candidate_routes", candidate_routes_length: 1, candidates: 2 });
+    expect(planError(() => buildPlanPreview({ config, subtasks: [solve({ candidate_routes: [sol, opus] })] })).message).toMatch(/require a tournament/);
+    expect(planError(() => buildPlanPreview({ config, subtasks: [solve({ candidates: 2, candidate_routes: "gpt-6.2-sol" as never })] })).message)
+      .toMatch(/must be a list/);
+    const notTournament = planError(() => buildPlanPreview({ config, workflow: { ...spec("two_stage_review"), candidate_routes: [sol, opus] } }));
+    expect(notTournament.structured.code).toBe("INVALID_INPUT");
+    expect(notTournament.structured.details).toMatchObject({ field: "workflow.candidate_routes", kind: "two_stage_review" });
+    expect(planError(() => buildPlanPreview({ config, workflow: { kind: "tournament", candidates: 3, candidate_routes: [sol, opus] } })).message)
+      .toMatch(/length \(2\) must match the candidate count \(3\)/);
+  });
+
+  it("refuses an unknown candidate model and a route that competes with the subtask's own model", () => {
+    const unknown = planError(() => buildPlanPreview({ config, subtasks: [solve({ candidates: 2, candidate_routes: [sol, { model: "no-such-model-9" }] })] }));
+    expect(unknown.structured.code).toBe("MODEL_UNSUPPORTED");
+    expect(unknown.structured.details).toMatchObject({ subtask_id: "solve", field: "candidate_routes", candidate_index: 2 });
+    for (const named of [{ model: "gpt-6.2-sol" }, { harness: "codex" }, { override: { model: "gpt-6.2-sol" } }] satisfies Array<Partial<PlanSubtaskInput>>) {
+      expect(planError(() => buildPlanPreview({ config, subtasks: [solve({ candidates: 2, candidate_routes: [sol, opus], ...named })] })).message)
+        .toMatch(/cannot be combined with a harness or model/);
+    }
   });
 });

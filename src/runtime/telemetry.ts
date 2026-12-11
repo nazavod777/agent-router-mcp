@@ -105,7 +105,8 @@ export interface TelemetryPlanNode {
 
 export interface TelemetryPlanItem {
   plan_id: string;
-  preset: string;
+  /** Set only for a plan saved before presets were retired. */
+  preset?: string;
   workflow_kind?: string;
   auto_advance?: boolean;
   created_at: string;
@@ -264,7 +265,10 @@ function sanitizeVerification(evidence: unknown, redact: Redactor): Verification
     status: source.status,
     source: source.source,
     ...(source.candidate_sha !== undefined ? { candidate_sha: text(source.candidate_sha, redact) } : {}),
+    ...(source.artifact_digest !== undefined ? { artifact_digest: text(source.artifact_digest, redact) } : {}),
     ...(source.check_id !== undefined ? { check_id: text(source.check_id, redact) } : {}),
+    ...(typeof source.exit_code === "number" && Number.isInteger(source.exit_code) && source.exit_code >= 0 ? { exit_code: source.exit_code } : {}),
+    ...(source.source_job_id !== undefined ? { source_job_id: text(source.source_job_id, redact) } : {}),
     ...(source.summary !== undefined ? { summary: text(source.summary, redact, MAX_SUMMARY_CHARS) } : {}),
     recorded_at: text(source.recorded_at, redact) ?? "",
   };
@@ -342,7 +346,7 @@ const SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
   gh: new Set(["api", "issue", "pr", "repo", "run", "workflow"]),
   terraform: new Set(["apply", "destroy", "fmt", "init", "plan", "validate"]),
 };
-const SELECTION_SOURCES: ReadonlySet<string> = new Set<SelectionSource>(["override", "preset", "catalog_match", "fallback"]);
+const SELECTION_SOURCES: ReadonlySet<string> = new Set<SelectionSource>(["override", "route", "pool", "reroute", "preset", "catalog_match", "fallback"]);
 
 function executableName(token: string): string {
   const base = token.slice(token.search(/[^\\/]*$/));
@@ -885,14 +889,16 @@ async function reconcileOrphans(store: JobStore): Promise<void> {
 
 async function loadRuns(store: JobStore, limit: number, redact: Redactor): Promise<{ runs: LoadedRun[]; capped: boolean }> {
   await reconcileOrphans(store);
-  const stored = await store.listStoredJobs(limit);
+  const { jobs: stored, scan_truncated: scanTruncated } = await store.listStoredJobsWithMeta({ limit });
   const runs: LoadedRun[] = [];
   for (const job of stored) {
     const item = toRunItem(job, redact);
     if (item) runs.push({ item, stored: job, sortKey: createdMs(item, job.mtimeMs) });
   }
   runs.sort((left, right) => right.sortKey - left.sortKey || (left.item.job_id < right.item.job_id ? -1 : 1));
-  return { runs, capped: stored.length >= Math.min(limit, MAX_SCANNED_JOBS) };
+  // Capped when the record limit was reached OR the directory scan hit its cap: either way older jobs were never looked at, even if
+  // fewer than `limit` readable records came back (unreadable directories count against the scan, not against the limit).
+  return { runs, capped: scanTruncated || stored.length >= Math.min(limit, MAX_SCANNED_JOBS) };
 }
 
 function clampLimit(value: number | undefined, fallback: number): number {
@@ -904,18 +910,31 @@ function clampLimit(value: number | undefined, fallback: number): number {
 // Runs
 // ---------------------------------------------------------------------------------------------------------------------
 
+/**
+ * The newest runs first, with secrets redacted, plus whether the underlying global scan hit its cap. `scan_truncated` is decided
+ * BEFORE the `planId` / `activeOnly` filters run, so a few matching runs never hide that other jobs fell outside the scan.
+ */
+export async function collectRunsWithMeta(
+  opts: TelemetryOptions & { planId?: string; activeOnly?: boolean; limit?: number } = {},
+): Promise<{ runs: TelemetryRunItem[]; scan_truncated: boolean }> {
+  const limit = clampLimit(opts.limit, DEFAULT_RUN_LIMIT);
+  const filtered = opts.planId !== undefined || opts.activeOnly === true;
+  const { runs, capped } = await loadRuns(new JobStore(opts.runsDir), filtered ? MAX_SCANNED_JOBS : limit, createSecretRedactor());
+  return {
+    runs: runs
+      .map(({ item }) => item)
+      .filter((item) => opts.planId === undefined || item.plan_id === opts.planId)
+      .filter((item) => !opts.activeOnly || ACTIVE_STATUSES.has(item.status))
+      .slice(0, limit),
+    scan_truncated: capped,
+  };
+}
+
 /** The newest runs first, with secrets redacted. Filters are applied within the bounded recent history. */
 export async function collectRuns(
   opts: TelemetryOptions & { planId?: string; activeOnly?: boolean; limit?: number } = {},
 ): Promise<TelemetryRunItem[]> {
-  const limit = clampLimit(opts.limit, DEFAULT_RUN_LIMIT);
-  const filtered = opts.planId !== undefined || opts.activeOnly === true;
-  const { runs } = await loadRuns(new JobStore(opts.runsDir), filtered ? MAX_SCANNED_JOBS : limit, createSecretRedactor());
-  return runs
-    .map(({ item }) => item)
-    .filter((item) => opts.planId === undefined || item.plan_id === opts.planId)
-    .filter((item) => !opts.activeOnly || ACTIVE_STATUSES.has(item.status))
-    .slice(0, limit);
+  return (await collectRunsWithMeta(opts)).runs;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1025,7 +1044,7 @@ export async function collectPlans(opts: TelemetryOptions & { limit?: number } =
     }
     items.push({
       plan_id: plan.plan_id,
-      preset: redact(plan.preset),
+      ...(plan.preset !== undefined ? { preset: redact(plan.preset) } : {}),
       ...(plan.workflow_kind ? { workflow_kind: plan.workflow_kind } : {}),
       ...(plan.auto_advance !== undefined ? { auto_advance: plan.auto_advance } : {}),
       created_at: plan.created_at,

@@ -1,6 +1,8 @@
 import { parseArgs } from "node:util";
 import { ConfigManager } from "../config/resolver.js";
 import { redactSecrets } from "../logging.js";
+import { JobStore } from "../runtime/job-store.js";
+import { readPlanTimeline, type PlanEvent, type PlanTimelineResult } from "../runtime/plan-events.js";
 import {
   collectPlans, collectRuns, collectStats, collectWorktrees,
   type TelemetryBreakdownRow, type TelemetryPlanItem, type TelemetryRunItem, type TelemetryStats, type TelemetryWorktreeEntry,
@@ -15,15 +17,21 @@ const DEFAULT_STATS_DAYS = 7;
 const MAX_STATS_DAYS = 36_500;
 const SHORT_ID_LENGTH = 8;
 const MAX_MODEL_COLUMN = 28;
+const MAX_TIMELINE_DETAIL = 60;
 const NONE = "-";
 
 const RUNS_USAGE = `Usage: ${CLI_NAME} runs [--plan <id>] [--active] [--plans] [--limit <N>] [--json]
+       ${CLI_NAME} runs timeline <plan_id> [--limit <N>] [--json]
 
 Lists recent runs, newest first (default --limit ${DEFAULT_RUN_LIMIT}); --plans lists plan summaries instead.
   --plan <id>   only runs that belong to this plan
   --active      only queued or running runs
   --plans       plan DAG summaries (waves, progress, unintegrated work, cost)
-  --json        structured output with full job IDs`;
+  --json        structured output with full job IDs
+
+  timeline <plan_id>  chronological decision events of one plan (admissions, finishes, verification, integration);
+                      read from its event journal, or reconstructed from plan and job records when it has none.
+                      --limit shows only the newest N events.`;
 
 const STATS_USAGE = `Usage: ${CLI_NAME} stats [--days <N>] [--json]
 
@@ -39,6 +47,8 @@ const WORKTREES_USAGE = `Usage: ${CLI_NAME} worktrees [list|clean] [--force] [--
 /** Everything a command touches from outside, injectable so tests run against temporary directories. */
 export interface RunsCommandDeps {
   runsDir?: string;
+  /** Plan ledger directory (holds the `events/` journals); `<runsDir>/plans` by default. */
+  plansDir?: string;
   worktreesDir?: string;
   locksDir?: string;
   /** Clock override (epoch milliseconds). */
@@ -147,6 +157,77 @@ function formatPlans(plans: readonly TelemetryPlanItem[]): string {
   );
 }
 
+const TIMELINE_TIME_LENGTH = 19;
+
+function timelineTime(ts: string): string {
+  return ts.length >= TIMELINE_TIME_LENGTH ? ts.slice(0, TIMELINE_TIME_LENGTH).replace("T", " ") : ts;
+}
+
+function timelineNode(event: PlanEvent): string {
+  return event.subtask_id ?? event.integration_id?.slice(0, SHORT_ID_LENGTH) ?? NONE;
+}
+
+function timelineDetail(event: PlanEvent): string {
+  const parts: string[] = [];
+  if (event.harness || event.model) parts.push(`${event.harness ?? NONE}/${event.model ?? NONE}`);
+  if (event.reason) parts.push(event.reason);
+  if (event.check_id) parts.push(`check:${event.check_id}`);
+  if (event.source) parts.push(`source:${event.source}`);
+  if (event.duration_ms !== undefined) parts.push(formatDuration(event.duration_ms));
+  if (event.detail) parts.push(event.detail);
+  return shorten(parts.join(" "), MAX_TIMELINE_DETAIL) || NONE;
+}
+
+/** ANSI escape sequences: CSI (`ESC [ ... final`), OSC (`ESC ] ... BEL|ST`) and other two-byte `ESC x` forms. */
+// eslint-disable-next-line no-control-regex
+const ANSI_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|\u001b[@-Z\\-_]/g;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/**
+ * Makes untrusted text (a journal field is only as trustworthy as the file it came from) safe for a terminal: escape sequences
+ * are dropped, and any other control character (newline, carriage return, C1 controls) is shown as a visible `\xNN` escape, so
+ * a value can neither restyle, move or clear the screen nor fake extra table rows.
+ */
+export function escapeTerminalText(text: string): string {
+  return text.replace(ANSI_SEQUENCE, "").replace(CONTROL_CHARACTER, (char) => `\\x${char.charCodeAt(0).toString(16).padStart(2, "0")}`);
+}
+
+/** Every string of an event made terminal-safe (numbers and the kind enum need no escaping beyond the kind check). */
+function terminalSafeEvent(event: PlanEvent): PlanEvent {
+  const safe: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(event)) safe[key] = typeof value === "string" ? escapeTerminalText(value) : value;
+  return safe as unknown as PlanEvent;
+}
+
+export function formatPlanTimeline(timeline: PlanTimelineResult): string {
+  const lines = [
+    `Plan: ${escapeTerminalText(timeline.plan_id)}   Source: ${escapeTerminalText(timeline.source)}   Events: ${timeline.events.length}`,
+  ];
+  if (timeline.events.length > 0) {
+    lines.push(formatTable(
+      ["SEQ", "TIME", "KIND", "NODE", "JOB", "STATUS/CODE", "COST", "DETAIL"],
+      timeline.events.map(terminalSafeEvent).map((event) => [
+        String(event.seq), timelineTime(event.ts), event.kind, timelineNode(event), event.job_id?.slice(0, SHORT_ID_LENGTH) ?? NONE,
+        [event.status, event.error_code].filter(Boolean).join("/") || NONE, formatCost(event.cost_usd), timelineDetail(event),
+      ]),
+    ));
+  } else {
+    lines.push("No events recorded.");
+  }
+  const finished = timeline.jobs_with_cost + timeline.jobs_without_cost;
+  lines.push(
+    `Reported cost: ${formatCost(timeline.total_cost_usd)} (cost_coverage: ${escapeTerminalText(timeline.cost_coverage)}, ` +
+      `${timeline.jobs_with_cost}/${finished} job(s) reported cost)`,
+  );
+  if (timeline.truncated) {
+    lines.push(timeline.source === "reconstructed"
+      ? "Note: the job scan reached its limit; older job history may be missing from this reconstruction."
+      : "Note: event log reached its byte limit; later events were omitted.");
+  }
+  return lines.join("\n");
+}
+
 function formatBreakdown(title: string, rows: readonly TelemetryBreakdownRow[]): string {
   if (rows.length === 0) return `${title}\n  (none)`;
   const table = formatTable(
@@ -198,7 +279,7 @@ function formatWorktrees(entries: readonly TelemetryWorktreeEntry[]): string {
 // Commands
 // ---------------------------------------------------------------------------------------------------------------------
 
-/** `agrmcp runs [--plan <id>] [--active] [--plans] [--limit <N>] [--json]`; returns the process exit code. */
+/** `agrmcp runs [--plan <id>] [--active] [--plans] [--limit <N>] [--json]` or `runs timeline <plan_id>`; returns the process exit code. */
 export async function runRunsCommand(args: string[], deps: RunsCommandDeps = {}): Promise<number> {
   return guarded(deps, async (io) => {
     const { values, positionals } = parseArgs({
@@ -215,6 +296,21 @@ export async function runRunsCommand(args: string[], deps: RunsCommandDeps = {})
     });
     if (values.help) {
       io.out(RUNS_USAGE);
+      return 0;
+    }
+    if (positionals[0] === "timeline") {
+      if (values.plans || values.active || values.plan !== undefined) {
+        throw new Error("timeline cannot be combined with --plans, --active or --plan.");
+      }
+      if (positionals.length !== 2) throw new Error(`timeline needs exactly one plan ID. See ${CLI_NAME} runs --help.`);
+      const timeline = await readPlanTimeline({
+        planId: positionals[1],
+        plansDir: deps.plansDir ?? new JobStore(deps.runsDir).getPlansDir(),
+        runsDir: deps.runsDir,
+        limit: values.limit === undefined ? undefined : parseBoundedInteger(values.limit, "--limit", 1, MAX_LIMIT, MAX_LIMIT),
+      });
+      if (values.json) printJson(io, timeline);
+      else io.out(redactSecrets(formatPlanTimeline(timeline)));
       return 0;
     }
     if (positionals.length > 0) throw new Error(`Unexpected argument ${JSON.stringify(positionals[0])}. See ${CLI_NAME} runs --help.`);

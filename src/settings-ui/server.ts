@@ -15,7 +15,7 @@ import { ENTITY_ID_MAX_LENGTH, ENTITY_ID_RULES, entityIdProblem } from "../confi
 import { getStateDir } from "../config/paths.js";
 import { ConfigManager, describeLoadError, parseDefaultCatalog } from "../config/resolver.js";
 import { DRIVER_KINDS, DRIVER_METADATA } from "../drivers.js";
-import type { ConfigSnapshot, QuarantineSection } from "../config/resolver.js";
+import type { AnyQuarantineSection, ConfigSnapshot } from "../config/resolver.js";
 import { ConfigRevisionConflictError, ConfigWriter } from "../config/writer.js";
 import type { ConfigSection } from "../config/writer.js";
 import type { HarnessPatch, ModelPatch } from "../config/schema.js";
@@ -82,8 +82,8 @@ const EMPTY_LOCK_GRACE_MS = 2_000;
 const PORT_PROBE_TIMEOUT_MS = 150;
 const FORBIDDEN_ENTITY_IDS = new Set(["__proto__", "constructor", "prototype"]);
 const FIELD_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
-const CONFIG_SECTIONS: readonly ConfigSection[] = ["defaults", "harnesses", "models", "presets"];
-const QUARANTINE_SECTIONS: readonly QuarantineSection[] = ["harnesses", "models", "presets", "aliases"];
+const CONFIG_SECTIONS: readonly ConfigSection[] = ["defaults", "harnesses", "models"];
+const QUARANTINE_SECTIONS: readonly AnyQuarantineSection[] = ["harnesses", "models", "aliases", "roles"];
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const DEFAULT_PREVIEW_TTL_MS = 10 * 60 * 1000;
 const MAX_STORED_PREVIEWS = 8;
@@ -872,12 +872,18 @@ function scrubText(text: string): string {
 const optionalScrubbed = <K extends string>(key: K, value: string | undefined): Partial<Record<K, string>> =>
   value === undefined ? {} : ({ [key]: scrubText(value) } as Record<K, string>);
 
-/** Defense in depth: quarantine reasons and config warnings are redacted when created, and again before they leave the server. */
+/**
+ * Defense in depth: quarantine reasons, config warnings and deprecation notices (which quote key names from the user file) are
+ * redacted when created, and again before they leave the server.
+ */
 function publicSnapshot(snapshot: ConfigSnapshot): ConfigSnapshot {
   return {
     ...snapshot,
     quarantined: snapshot.quarantined.map((entry) => ({ ...entry, reason: scrubText(entry.reason) })),
     config_warnings: snapshot.config_warnings.map(scrubText),
+    config_deprecations: snapshot.config_deprecations.map((entry) => ({
+      ...entry, keys: entry.keys.map(scrubText), message: scrubText(entry.message),
+    })),
   };
 }
 
@@ -1013,7 +1019,7 @@ interface Route {
   pattern: RegExp;
   handler: RouteHandler;
   /** Set on entity routes: the config section whose existing IDs are accepted as they are. */
-  section?: "harnesses" | "models" | "presets";
+  section?: "harnesses" | "models";
 }
 
 export async function startSettingsUi(options: SettingsUiOptions = {}): Promise<SettingsUiHandle> {
@@ -1129,7 +1135,7 @@ export async function startSettingsUi(options: SettingsUiOptions = {}): Promise<
 
   const entityRoute = (
     method: string,
-    section: "harnesses" | "models" | "presets",
+    section: "harnesses" | "models",
     suffix: string,
     handler: RouteHandler,
   ): Route => ({ method, pattern: new RegExp(`^/api/${section}/([^/]+)${suffix}$`), handler, section });
@@ -1156,9 +1162,6 @@ export async function startSettingsUi(options: SettingsUiOptions = {}): Promise<
     }),
     entityRoute("POST", "harnesses", "/reset", (body, id) =>
       configWriter.resetOrDeleteHarness(id, requireRevision(body))),
-    entityRoute("PUT", "presets", "", (body, id) =>
-      configWriter.upsertPresetOverride(id, requirePatch(body), requireRevision(body))),
-    entityRoute("POST", "presets", "/reset", (body, id) => configWriter.resetOrDeletePreset(id, requireRevision(body))),
     { method: "POST", pattern: /^\/api\/reset-section$/, handler: (body) => {
       if (!CONFIG_SECTIONS.includes(body.section as ConfigSection)) {
         throw new HttpError(400, `Field 'section' must be one of: ${CONFIG_SECTIONS.join(", ")}`);
@@ -1177,7 +1180,7 @@ export async function startSettingsUi(options: SettingsUiOptions = {}): Promise<
   const resetQuarantined = (body: Json): Promise<ConfigSnapshot> => {
     const revision = requireRevision(body);
     const { section, id } = body;
-    if (typeof section !== "string" || !QUARANTINE_SECTIONS.includes(section as QuarantineSection)) {
+    if (typeof section !== "string" || !QUARANTINE_SECTIONS.includes(section as AnyQuarantineSection)) {
       throw new HttpError(400, `Field 'section' must be one of: ${QUARANTINE_SECTIONS.join(", ")}`);
     }
     if (typeof id !== "string" || id === "" || id.length > MAX_HARNESS_ID_LENGTH || CONTROL_CHARACTERS.test(id)) {
@@ -1188,11 +1191,11 @@ export async function startSettingsUi(options: SettingsUiOptions = {}): Promise<
     if (revision === current.revision && !current.quarantined.some((entry) => entry.section === section && entry.id === id)) {
       throw new HttpError(404, `${section}.${id} is not quarantined`);
     }
-    switch (section as QuarantineSection) {
+    switch (section as AnyQuarantineSection) {
       case "harnesses": return configWriter.resetOrDeleteHarness(id, revision);
       case "models": return configWriter.resetOrDeleteModel(id, revision);
-      case "presets": return configWriter.resetOrDeletePreset(id, revision);
       case "aliases": return configWriter.resetAlias(id, revision);
+      case "roles": return configWriter.resetRole(id, revision);
     }
   };
 

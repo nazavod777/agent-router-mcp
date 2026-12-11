@@ -44,6 +44,11 @@ const STREAM_MARKER = "/*stream*/";
 const WAIT_TIMEOUT_MS = 8_000;
 const POLL_MS = 20;
 const SECRET = "sk-test-secret-value-1234567890abcdef";
+/**
+ * `[defaults]` of every runner below. The fixtures run reviewers on one cheap route (a standard-tier model at low effort) to test
+ * review rounds, refusals and deadlines, not routing quality, so the role floor is off here; `role-floor-guards.test.ts` covers it.
+ */
+const RUNNER_DEFAULTS = "[defaults]\nallow_unsandboxed_write = true\nmax_timeout_sec = 6\nenforce_role_floors = false\n";
 const CYBER_REFUSAL =
   "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. " +
   "Otherwise, confirm that the access_programs.cyber parameter is set to the appropriate tier.";
@@ -494,7 +499,7 @@ describe("OrchestratorRunner v0.4.0 runtime controls", { timeout: 20_000 }, () =
 
   async function makeRunner(defaults = ""): Promise<OrchestratorRunner> {
     const configPath = join(root, "override.toml");
-    await writeFile(configPath, `[defaults]\nallow_unsandboxed_write = true\nmax_timeout_sec = 6\n${defaults}\n`);
+    await writeFile(configPath, `${RUNNER_DEFAULTS}${defaults}\n`);
     const adapter = createAdapter();
     return new OrchestratorRunner({
       configManager: new ConfigManager({ userPath: configPath }),
@@ -1010,7 +1015,7 @@ describe("OrchestratorRunner v0.4.0 runtime controls", { timeout: 20_000 }, () =
       const bound = new ConfigManager({ defaultPath: join(import.meta.dirname, "../../defaults/catalog.toml"), userPath: join(root, "override.toml") });
       // The model that produced the reviewed artifact (a Google route at run time) is now bound to another vendor family.
       await writeFile(join(root, "override.toml"),
-        `[defaults]\nallow_unsandboxed_write = true\nmax_timeout_sec = 6\n\n[models.${JSON.stringify(googleModel)}]\nvendor_family = "openai"\n`);
+        `${RUNNER_DEFAULTS}\n[models.${JSON.stringify(googleModel)}]\nvendor_family = "openai"\n`);
       expect(bound.load().models[googleModel]?.vendor_family).toBe("openai");
       const error = await refusalOf(reviewJobId);
       expect(error).toMatchObject({ code: "CONTENT_REFUSAL", remediation: "stop", suggested_alternatives: [] });
@@ -1033,7 +1038,7 @@ describe("OrchestratorRunner v0.4.0 runtime controls", { timeout: 20_000 }, () =
     // The author's model is rebound to another vendor family AFTER it completed and BEFORE the review starts.
     const rebound = launchVendor === "openai" ? "google" : "openai";
     await writeFile(join(root, "override.toml"),
-      `[defaults]\nallow_unsandboxed_write = true\nmax_timeout_sec = 6\n\n[models.${JSON.stringify(BASE.model)}]\nvendor_family = "${rebound}"\n`);
+      `${RUNNER_DEFAULTS}\n[models.${JSON.stringify(BASE.model)}]\nvendor_family = "${rebound}"\n`);
     const review = await runner.run({ plan_id: "rebound", subtask_id: "review" });
     expect(review.status).toBe("completed");
     const reviewed = (await runner.getPersistedPlan("rebound"))?.nodes.review.state.reviewed_upstream?.author;
@@ -2051,17 +2056,22 @@ describe("v0.4.0 MCP review fixes", () => {
     expect(savedGroup.every((item) => item.native_subagents === "off")).toBe(true);
   });
 
-  it("keeps a launchable preview at a 1,675-byte budget by shedding the built-in latency advisory, and keeps it in a full response", async () => {
+  it("keeps a launchable preview at a tight byte budget by shedding the built-in latency advisory, and keeps it in a full response", async () => {
     const subtasks = [{ id: "a", task_type: "implementation" }];
-    const full = await call<{ wave_floor_p50?: unknown[]; plan_id?: string }>("orch_plan_preview", { subtasks });
+    const full = await call<{ wave_floor_p50?: unknown[]; plan_id?: string; markdown_table?: string; warnings?: unknown; items: Array<Record<string, unknown>> }>("orch_plan_preview", { subtasks });
     expect(full.isError).toBe(false);
     expect(full.data.wave_floor_p50?.length).toBeGreaterThan(0);
-    limitOutput(1_675);
+    const { markdown_table: _t, warnings: _w, ...withoutWarnings } = full.data;
+    const bareItems = full.data.items.map(({ alternatives: _a, ...item }) => item);
+    const withLatencyBytes = Buffer.byteLength(JSON.stringify({ ...withoutWarnings, items: bareItems }));
+    const tightBudget = withLatencyBytes - 1;
+    limitOutput(tightBudget);
     const tight = await call<{ error?: { code: string }; plan_id?: string; wave_floor_p50?: unknown }>("orch_plan_preview", { subtasks });
     expect(tight.isError).toBe(false);
     expect(tight.data.error).toBeUndefined();
     expect(tight.data.plan_id).toEqual(expect.any(String));
-    expect(Buffer.byteLength(tight.text)).toBeLessThanOrEqual(1_675);
+    expect(tight.data.wave_floor_p50).toBeUndefined();
+    expect(Buffer.byteLength(tight.text)).toBeLessThanOrEqual(tightBudget);
     expect(runner.savePlan).toHaveBeenCalledTimes(2);
   });
 });

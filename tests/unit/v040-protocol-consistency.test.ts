@@ -31,9 +31,12 @@ const SURFACES: Array<[name: string, text: string]> = [
   ["docs/AI_AGENT_GUIDE.md", normalize(read("docs/AI_AGENT_GUIDE.md"))],
 ];
 
-/** Rules that every surface must state with the same names, limits, and qualifiers. */
+/**
+ * Rules that every surface must state with the same names, limits, and qualifiers. The MCP instructions are a concise summary,
+ * so the groups named in DETAIL_RULES below are checked on SKILL.md and the guide only.
+ */
 const SHARED_RULES = {
-  "CONTENT_REFUSAL Option B": [
+  "CONTENT_REFUSAL classifier refusal": [
     /CONTENT_REFUSAL \(failure_scope:? "job", retryable: ?false, zero cooldown, retry_same_model: ?false\)/,
     /never retry the identical prompt on the same model/i,
     /never rephrase to work around the classifier/i,
@@ -45,23 +48,26 @@ const SHARED_RULES = {
   "safe_to_reroute gate on every reroute": [
     /every reroute, including CONTENT_REFUSAL, requires safe_to_reroute: ?true/i,
   ],
-  "Ceiling-4 review convergence and REVIEW_EXHAUSTED": [
+  "review convergence and REVIEW_EXHAUSTED": [
     /Round 1 review must be exhaustive/i,
     /consolidate (all|every) blocking must_fix[^.]*(into )?one repair/i,
     /delta re-review scoped to the repair diff and the open must_fix ledger, while every stale required review still runs against the current artifact/i,
-    /Ceiling-4 convergence: base 3 review rounds per artifact lineage \(defaults\.max_review_rounds = 3; fast tier hard 2 with no bonus\)/,
+    /base 3 review rounds per artifact lineage \(defaults\.max_review_rounds = 3; fast tier hard 2 with no bonus\)/,
     /at most \+1 earned confirmation round \(absolute ceiling 4\) by one unified cross-vendor delta reviewer/,
     /granted only when round K shrinks strictly to 1-2 grounded non-high blockers with at least 1 closed, at most 1 new, no block decision, valid verdicts and a changed repair digest/,
     /any non-approve confirmation ends in REVIEW_EXHAUSTED \(confirmation_failed\)/,
   ],
-  "S1/S2 early stops and the structured escalation packet": [
-    /S1 no_op_repair \(the repair left the reviewed artifact unchanged\)/,
-    /S2 stalled \(round n >= 3 with zero blockers closed in 2 consecutive rounds\) return REVIEW_EXHAUSTED at once/,
-    /REVIEW_EXHAUSTED carries a structured escalation packet \(details: lineage_id, reason, rounds_used, base_rounds, ceiling, earned_round, blockers_per_round, closed_per_round, open_blockers, last_fingerprint, reviewers, next_step: "ask_user"\): escalate to the user with the open blockers and never auto-approve/,
+  "review early stops and REVIEW_EXHAUSTED escalation": [
+    /no_op_repair \(the repair left the reviewed artifact unchanged\)/,
+    /stalled \(round n >= 3 with zero blockers closed in 2 consecutive rounds\) return REVIEW_EXHAUSTED at once/,
+    /REVIEW_EXHAUSTED carries (a structured|an) escalation packet[^.]*next_step: ?"ask_user"[^.]*escalate to the user with the open blockers and never auto-approve/,
+  ],
+  "REVIEW_EXHAUSTED packet fields and byte-budget pointers": [
+    /REVIEW_EXHAUSTED carries a structured escalation packet \(details: lineage_id, reason, rounds_used, base_rounds, ceiling, earned_round, blockers_per_round, closed_per_round, open_blockers, last_fingerprint, reviewers, next_step: "ask_user"\)/,
     /Under a tight byte budget orch_run, orch_integrate and orch_status still return a typed REVIEW_EXHAUSTED \(a compact packet with details_truncated: true, ledger_path only when whole; at minimum the canonical pointer: lineage_id, reason, ledger_file, retrieval: "<plans_dir>\/lineage\/<ledger_file>", full_packet_path when the complete packet was offloaded, and next_step: "ask_user", never ledger_path on the minimal reply; every pointer path is whole or absent, never clipped\)/,
     /The review whose outcome exhausted its lineage carries the packet, or under a tight budget that pointer, in result\.review_exhausted, so the exhaustion packet is retrievable from orch_status as well as orch_run and orch_integrate/,
   ],
-  "P11 shared-write diffs and scoped fingerprints": [
+  "shared-write diffs and scoped fingerprints": [
     /a shared-checkout write records result\.touched_paths and a bounded, redacted before→after result\.diff_excerpt \(also its part: "diff" artifact/i,
     /approval binds to the versioned scoped fingerprint s1:<sha256> over the sorted \(path, blob OID or absent\) pairs of its touched paths and scope/,
     /an unrelated edit elsewhere in the checkout keeps the approval, an in-scope edit makes it stale/,
@@ -72,24 +78,22 @@ const SHARED_RULES = {
     /durable repo-scoped lineage tracking spans fresh plans, standalone reviews and continuations \(continue_from_job_id never resets rounds\)/,
     /orch_integrate check, stage and apply refuse candidates of exhausted lineages \(discard keeps them exhausted; a successful apply closes the applied lineage\)/,
   ],
+  // Tier and review_mode are optional workflow capabilities: the surfaces state what the server enforces, not a mandatory recipe.
   "review tiers and review_mode": [
-    /spec_review and code_review in parallel \(review_mode: ?"parallel"\) on the same immutable artifact/,
-    /review_mode: ?"sequential"\)? where the code review depends on the spec decision/,
-    /review_mode: ?"unified"/,
+    /a tier below the server-computed floor is refused/,
+    /review_mode: ?"unified"[^.]*accepted only on fast/,
+    /high_stakes requires review_mode: ?"sequential"/,
+    /review_mode: ?"parallel" runs spec_review and code_review[^.]*on the same immutable artifact/,
     /complexity\W{0,6}fast ?\| ?standard ?\| ?deep/,
   ],
   "tier-to-review_mode mapping": [
-    // The nearest review_mode after each tier name must be that tier's own mode.
-    /\bfast\b(?:(?!review_mode)[^;]){0,200}review_mode: ?"unified"/,
-    /\bstandard\b(?:(?!review_mode|\bfast\b)[^;]){0,200}review_mode: ?"parallel"/,
-    // The conditional sequential mode must belong to high_stakes, in the same sentence.
-    /\bhigh_stakes\b(?:(?!review_mode|\bfast\b|\bstandard\b)[^;.]){0,300}review_mode: ?"sequential"\)? where the code review depends on the spec decision/,
+    /fast -> unified, standard -> parallel, high_stakes -> sequential/,
   ],
   "single-owner verification": [
     /single-owner verification/i,
     /only targeted checks for the touched files, once/i,
     /never the full multi-browser or full-repo regression matrix/i,
-    /never spawn internal review subagents \(external review belongs to the orchestrator; native_subagents: ?"off" clamps it on enforcing drivers \(claude, codex, opencode, dsh\); unknown drivers report a warning\)/,
+    /never spawn internal review subagents \(external review belongs to the orchestrator; native_subagents: ?"off" clamps it only on drivers whose ecosystem_envelopes report enforced_clamp, disabled_in_mode or always_off; unverified drivers only warn\)/,
     /The host[^.]{0,40} owns full integrated verification at stage\.path and after apply/,
   ],
   "post-verdict host edit staleness": [
@@ -105,15 +109,15 @@ const SHARED_RULES = {
     /dirty[^.]{0,80}(dependent shared writes sequentially|sequentially in shared mode)/i,
     /(dirty_worktree_snapshot is opt-in|opt-in defaults\.dirty_worktree_snapshot) \(default false\)/,
   ],
-  "Wave 1 R >= 2 delta packet injection": [
+  "R >= 2 delta packet injection": [
     /[Oo]n an R >= 2 review of a tracked lineage the server injects a compact <delta_review_packet>/,
     /the true inter-round diff \(?prev_round_tree -> curr_tree\)?, the full open-blocker checklist, closed IDs/,
     /R >= 2 rules (that )?supersed(e|ing) the Round-1 exhaustive guidance/,
   ],
-  "Wave 1 attestation-based closure": [
+  "attestation-based closure": [
     /a prior open blocker closes ONLY when listed in closed\[\]; an omitted prior blocker stays open and vetoes approve \(no silent closure by omission\)/,
   ],
-  "Wave 1 right-sized R >= 2 delta review": [
+  "right-sized R >= 2 delta review": [
     /R1 stays deep and exhaustive; R >= 2 uses ONE unified cross-vendor delta reviewer/,
     /delta_review: true/,
     /right-sized to effort:? "medium" on the same deep cross-vendor model unless an explicit effort/,
@@ -129,9 +133,22 @@ const SHARED_RULES = {
 
 type RuleName = keyof typeof SHARED_RULES;
 
-/** Names of the rule groups the text fails. */
-function violatedRules(text: string): RuleName[] {
-  return (Object.keys(SHARED_RULES) as RuleName[]).filter((rule) => SHARED_RULES[rule].some((pattern) => !pattern.test(text)));
+/** Groups that carry reference detail (packet fields, fingerprints, delta packets); the concise MCP instructions only summarize them. */
+const DETAIL_RULES: ReadonlySet<RuleName> = new Set<RuleName>([
+  "REVIEW_EXHAUSTED packet fields and byte-budget pointers",
+  "shared-write diffs and scoped fingerprints",
+  "R >= 2 delta packet injection",
+  "attestation-based closure",
+  "right-sized R >= 2 delta review",
+  "class-wide repair sweep with pre-review tests",
+]);
+const INSTRUCTIONS_SURFACE = "src/mcp/server.ts instructions";
+const appliesTo = (rule: RuleName, surface: string): boolean => !DETAIL_RULES.has(rule) || surface !== INSTRUCTIONS_SURFACE;
+
+/** Names of the rule groups that apply to the surface and that the text fails. */
+function violatedRules(text: string, surface: string): RuleName[] {
+  return (Object.keys(SHARED_RULES) as RuleName[])
+    .filter((rule) => appliesTo(rule, surface) && SHARED_RULES[rule].some((pattern) => !pattern.test(text)));
 }
 
 /** Each mutation weakens exactly one rule; the validator must reject it on every surface. */
@@ -146,7 +163,7 @@ const SINGLE_RULE_MUTATIONS: Array<{ name: string; target: RegExp; replacement: 
     name: "drops the safe_to_reroute gate on CONTENT_REFUSAL",
     target: /only if safe_to_reroute: ?true, at most 1 reroute/g,
     replacement: "at most 1 reroute",
-    rule: "CONTENT_REFUSAL Option B",
+    rule: "CONTENT_REFUSAL classifier refusal",
   },
   {
     name: "replaces the shared dirty-tree default with worktrees",
@@ -164,127 +181,139 @@ const SINGLE_RULE_MUTATIONS: Array<{ name: string; target: RegExp; replacement: 
     name: "allows indefinite refusal reroutes",
     target: /at most 1 reroute to an independent vendor/g,
     replacement: "keep rerouting to independent vendors until one accepts",
-    rule: "CONTENT_REFUSAL Option B",
+    rule: "CONTENT_REFUSAL classifier refusal",
   },
   {
-    name: "makes high_stakes review unconditionally sequential",
-    target: /(review_mode: ?"sequential"\)?) where the code review depends on the spec decision/g,
-    replacement: "$1",
+    name: "lets high_stakes accept any review mode",
+    target: /high_stakes requires review_mode: ?"sequential"/g,
+    replacement: "high_stakes accepts any review_mode",
+    rule: "review tiers and review_mode",
+  },
+  {
+    name: "lets a tier below the computed floor through",
+    target: /a tier below the server-computed floor is refused/g,
+    replacement: "a tier below the server-computed floor is accepted",
+    rule: "review tiers and review_mode",
+  },
+  {
+    name: "allows the unified review on every tier",
+    target: /accepted only on fast/g,
+    replacement: "accepted on every tier",
     rule: "review tiers and review_mode",
   },
   {
     name: "drops the per-lineage round cap",
     target: /3 review rounds per artifact lineage/g,
     replacement: "3 review rounds",
-    rule: "Ceiling-4 review convergence and REVIEW_EXHAUSTED",
+    rule: "review convergence and REVIEW_EXHAUSTED",
   },
   {
     name: "grants the fast tier a bonus round",
     target: /fast tier hard 2 with no bonus/g,
     replacement: "fast tier 2 plus a bonus",
-    rule: "Ceiling-4 review convergence and REVIEW_EXHAUSTED",
+    rule: "review convergence and REVIEW_EXHAUSTED",
   },
   {
     name: "raises the absolute ceiling",
     target: /absolute ceiling 4/g,
     replacement: "absolute ceiling 5",
-    rule: "Ceiling-4 review convergence and REVIEW_EXHAUSTED",
+    rule: "review convergence and REVIEW_EXHAUSTED",
   },
   {
     name: "lets a failed confirmation round pass",
     target: /any non-approve confirmation ends in REVIEW_EXHAUSTED \(confirmation_failed\)/g,
     replacement: "a failed confirmation is approved",
-    rule: "Ceiling-4 review convergence and REVIEW_EXHAUSTED",
+    rule: "review convergence and REVIEW_EXHAUSTED",
   },
   {
-    name: "drops the S2 stall condition",
-    target: /S2 stalled \(round n >= 3 with zero blockers closed in 2 consecutive rounds\)/g,
-    replacement: "S2 stalled",
-    rule: "S1/S2 early stops and the structured escalation packet",
+    name: "drops the stalled early-stop condition",
+    target: /stalled \(round n >= 3 with zero blockers closed in 2 consecutive rounds\)/g,
+    replacement: "stalled",
+    rule: "review early stops and REVIEW_EXHAUSTED escalation",
   },
   {
     name: "points the escalation packet at an automatic retry",
     target: /next_step: ?"ask_user"/g,
     replacement: 'next_step: "retry"',
-    rule: "S1/S2 early stops and the structured escalation packet",
+    rule: "review early stops and REVIEW_EXHAUSTED escalation",
   },
   {
     name: "drops base_rounds from the escalation packet",
     target: /base_rounds, /g,
     replacement: "",
-    rule: "S1/S2 early stops and the structured escalation packet",
+    rule: "REVIEW_EXHAUSTED packet fields and byte-budget pointers",
   },
   {
     name: "drops earned_round from the escalation packet",
     target: /earned_round, /g,
     replacement: "",
-    rule: "S1/S2 early stops and the structured escalation packet",
+    rule: "REVIEW_EXHAUSTED packet fields and byte-budget pointers",
   },
   {
     name: "drops the per-round blocker history from the escalation packet",
     target: /blockers_per_round, closed_per_round, /g,
     replacement: "",
-    rule: "S1/S2 early stops and the structured escalation packet",
+    rule: "REVIEW_EXHAUSTED packet fields and byte-budget pointers",
   },
   {
     name: "drops last_fingerprint from the escalation packet",
     target: /last_fingerprint, /g,
     replacement: "",
-    rule: "S1/S2 early stops and the structured escalation packet",
+    rule: "REVIEW_EXHAUSTED packet fields and byte-budget pointers",
   },
   {
     name: "lets a tight byte budget drop the typed REVIEW_EXHAUSTED",
     target: /still return a typed REVIEW_EXHAUSTED/g,
     replacement: "may return OVERSIZED instead of REVIEW_EXHAUSTED",
-    rule: "S1/S2 early stops and the structured escalation packet",
+    rule: "REVIEW_EXHAUSTED packet fields and byte-budget pointers",
   },
   {
     name: "points the minimal REVIEW_EXHAUSTED reply at ledger_path instead of the canonical pointer",
     target: /ledger_file, retrieval: "<plans_dir>\/lineage\/<ledger_file>", full_packet_path when the complete packet was offloaded, and next_step: "ask_user", never ledger_path on the minimal reply/g,
     replacement: 'ledger_path and next_step: "ask_user"',
-    rule: "S1/S2 early stops and the structured escalation packet",
+    rule: "REVIEW_EXHAUSTED packet fields and byte-budget pointers",
   },
   {
     name: "drops the offloaded full_packet_path from the pointer",
     target: /, full_packet_path when the complete packet was offloaded/g,
     replacement: "",
-    rule: "S1/S2 early stops and the structured escalation packet",
+    rule: "REVIEW_EXHAUSTED packet fields and byte-budget pointers",
   },
   {
     name: "lets a tight orch_status drop the exhaustion packet",
     target: /retrievable from orch_status as well as orch_run and orch_integrate/g,
     replacement: "retrievable from orch_run and orch_integrate only",
-    rule: "S1/S2 early stops and the structured escalation packet",
+    rule: "REVIEW_EXHAUSTED packet fields and byte-budget pointers",
   },
   {
     name: "allows clipped pointer paths",
     target: /every pointer path is whole or absent, never clipped/g,
     replacement: "pointer paths may be clipped",
-    rule: "S1/S2 early stops and the structured escalation packet",
+    rule: "REVIEW_EXHAUSTED packet fields and byte-budget pointers",
   },
   {
     name: "drops the before→after shared-write diff",
     target: /before→after /g,
     replacement: "",
-    rule: "P11 shared-write diffs and scoped fingerprints",
+    rule: "shared-write diffs and scoped fingerprints",
   },
   {
     name: "unversions the scoped fingerprint",
     target: /scoped fingerprint s1:<sha256>/g,
     replacement: "scoped fingerprint <sha256>",
-    rule: "P11 shared-write diffs and scoped fingerprints",
+    rule: "shared-write diffs and scoped fingerprints",
   },
   {
     name: "breaks legacy whole-tree fingerprint compatibility",
     target: /legacy unprefixed fingerprints compare exactly as before/g,
     replacement: "legacy unprefixed fingerprints are rejected",
-    rule: "P11 shared-write diffs and scoped fingerprints",
+    rule: "shared-write diffs and scoped fingerprints",
   },
   {
     name: "makes an unrelated edit invalidate the approval",
     target: /an unrelated edit elsewhere in the checkout keeps the approval/g,
     replacement: "any edit in the checkout invalidates the approval",
-    rule: "P11 shared-write diffs and scoped fingerprints",
+    rule: "shared-write diffs and scoped fingerprints",
   },
   {
     name: "drops the successful-apply lineage closure",
@@ -312,33 +341,33 @@ const SINGLE_RULE_MUTATIONS: Array<{ name: string; target: RegExp; replacement: 
   },
   {
     name: "drops the native_subagents enforcing-driver qualifier",
-    target: / on enforcing drivers \(claude, codex, opencode, dsh\); unknown drivers report a warning/g,
+    target: / only on drivers whose ecosystem_envelopes report enforced_clamp, disabled_in_mode or always_off; unverified drivers only warn/g,
     replacement: "",
     rule: "single-owner verification",
   },
   {
     name: "swaps the fast and standard review modes",
-    target: /review_mode: ?"(unified|parallel)"/g,
-    replacement: "SWAP",
+    target: /fast -> unified, standard -> parallel/g,
+    replacement: "fast -> parallel, standard -> unified",
     rule: "tier-to-review_mode mapping",
   },
   {
     name: "lets an omitted prior blocker close silently",
     target: /an omitted prior blocker stays open and vetoes approve/g,
     replacement: "an omitted prior blocker is closed",
-    rule: "Wave 1 attestation-based closure",
+    rule: "attestation-based closure",
   },
   {
     name: "computes the delta packet diff cumulatively from the base",
     target: /prev_round_tree -> curr_tree/g,
     replacement: "base_tree -> curr_tree",
-    rule: "Wave 1 R >= 2 delta packet injection",
+    rule: "R >= 2 delta packet injection",
   },
   {
     name: "downgrades the R >= 2 delta reviewer to a lighter model",
     target: /on the same deep cross-vendor model/g,
     replacement: "on a lighter model",
-    rule: "Wave 1 right-sized R >= 2 delta review",
+    rule: "right-sized R >= 2 delta review",
   },
   {
     name: "runs the pre-review tests only before integration",
@@ -347,18 +376,13 @@ const SINGLE_RULE_MUTATIONS: Array<{ name: string; target: RegExp; replacement: 
     rule: "class-wide repair sweep with pre-review tests",
   },
   {
-    name: "assigns high_stakes to unified and moves the sequential qualifier to a separate sentence",
-    target: /(\bhigh_stakes\b[^;]*?)review_mode: ?"sequential"(\)?) where the code review depends on the spec decision/,
-    replacement: '$1review_mode: "unified"$2. Otherwise review_mode: "sequential" where the code review depends on the spec decision',
+    name: "assigns high_stakes to the unified review",
+    target: /high_stakes -> sequential/g,
+    replacement: "high_stakes -> unified",
     rule: "tier-to-review_mode mapping",
   },
 ];
 
-/** Applies a mutation; "SWAP" exchanges unified and parallel review modes. */
-function applyMutation(text: string, target: RegExp, replacement: string): string {
-  if (replacement !== "SWAP") return text.replace(target, replacement);
-  return text.replace(target, (match, mode: string) => match.replace(mode, mode === "unified" ? "parallel" : "unified"));
-}
 
 /** Surfaces that describe the background-wait recovery step (the MCP instructions do not). */
 const WAIT_SURFACES = [SURFACES[0], SURFACES[2]];
@@ -415,17 +439,17 @@ const GUIDE_ROW_MUTATIONS: Array<{ name: string; target: RegExp; replacement: st
 
 describe("v0.4.0 protocol consistency across SKILL.md, MCP instructions, and the agent guide", () => {
   for (const [rule, patterns] of Object.entries(SHARED_RULES)) {
-    it.each(SURFACES)(`${rule}: %s`, (name, text) => {
+    it.each(SURFACES.filter(([name]) => appliesTo(rule as RuleName, name)))(`${rule}: %s`, (name, text) => {
       for (const pattern of patterns) expect(text, `${name} must match ${pattern}`).toMatch(pattern);
     });
   }
 
   for (const mutation of SINGLE_RULE_MUTATIONS) {
-    it.each(SURFACES)(`negative control (${mutation.name}) fails ${mutation.rule}: %s`, (name, text) => {
-      const mutated = applyMutation(text, mutation.target, mutation.replacement);
+    it.each(SURFACES.filter(([name]) => appliesTo(mutation.rule, name)))(`negative control (${mutation.name}) fails ${mutation.rule}: %s`, (name, text) => {
+      const mutated = text.replace(mutation.target, mutation.replacement);
       expect(mutated, `${name}: mutation target must exist`).not.toBe(text);
-      expect(violatedRules(text), `${name}: unmutated text must pass`).toEqual([]);
-      expect(violatedRules(mutated), `${name}: ${mutation.name}`).toContain(mutation.rule);
+      expect(violatedRules(text, name), `${name}: unmutated text must pass`).toEqual([]);
+      expect(violatedRules(mutated, name), `${name}: ${mutation.name}`).toContain(mutation.rule);
     });
   }
 
@@ -456,7 +480,20 @@ describe("v0.4.0 protocol consistency across SKILL.md, MCP instructions, and the
   it("SKILL.md repair loop prescribes the class-wide sweep instead of \"fix only that\"", () => {
     const skill = SURFACES[0][1];
     expect(skill).not.toMatch(/fix only that/i);
-    expect(skill).toMatch(/class-wide repair sweep \(buildRepairBrief\)/);
+    expect(skill).toMatch(/class-wide repair sweep/);
+  });
+
+  it.each(SURFACES)("keeps internal design labels, private helper names and stale hardcoded counts out of: %s", (name, text) => {
+    expect(text, name).not.toMatch(/Option B|Ceiling-4|\bS[12] (?:no_op_repair|stalled)|buildRepairBrief|buildUnifiedDeltaReviewSubtask|Worktree Refinery/);
+    expect(text, name).not.toMatch(/all 25 roles|all 18 CLIs|across 3\+ advisors|3\+ parallel same-role peers/);
+  });
+
+  it.each([SURFACES[0], SURFACES[1]])("points at the live envelopes instead of a static driver capability list: %s", (name, text) => {
+    expect(text, name).toMatch(/execution_envelope/);
+    expect(text, name).toMatch(/ecosystem_envelopes/);
+    expect(text, name).not.toMatch(/(claude|antigravity)(?:,? and |, )(antigravity|codex)[^.]{0,40}(are|is) cwd_only|(codex|dsh)(?:,? and |, )(dsh|codex)[^.]{0,40}(are|is) (os_sandbox|host_readable)/);
+    expect(text, name).not.toMatch(/enforcing drivers (?:are|\()|claude, codex, opencode,? and dsh|freehand on Linux once its bwrap/);
+    expect(text, name).not.toMatch(/codex, claude, opencode, dsh, gemini,? and freehand/);
   });
 
   it("keeps the SKILL.md dirty-tree sequential shared rule intact", () => {
@@ -465,12 +502,10 @@ describe("v0.4.0 protocol consistency across SKILL.md, MCP instructions, and the
     expect(skill).toContain("dirty git tree + worktree: never commit or stash for the user. If edits depend on uncommitted changes, run the write subtasks sequentially in shared mode.");
   });
 
-  it.each([SURFACES[0], SURFACES[2]])("documents the CONTENT_REFUSAL reroute cap override and prospective slicing: %s", (name, text) => {
-    expect(text, name).toMatch(/overrid(es|ing) the general "max 2 reroutes" rule/);
+  it.each([SURFACES[0], SURFACES[2]])("documents prospective slicing as an optional, geometry-only advisory: %s", (name, text) => {
     expect(text, name).toMatch(/suggested_slicing[^.]*up to 3 disjoint slices[^.]*<id>\.invariants/);
     expect(text, name).toMatch(/only by scope geometry, never by security keywords or refusal history/i);
-    expect(text, name).toMatch(/fast[^.]*max 1 repair/);
-    expect(text, name).toMatch(/high_stakes[^.]*consult/);
+    expect(text, name).toMatch(/never as a reaction to a refusal/);
   });
 
   it.each([SURFACES[0], SURFACES[2]])("describes worktree_seed as seeded dependency directories, HEAD as the default base: %s", (name, text) => {
@@ -600,14 +635,16 @@ describe("M32: REVIEW_EXHAUSTED stays typed under tight MCP byte budgets", () =>
 
   it("W1: orch_plan_preview forwards subtasks[].delta_review (medium on the same model) and refuses a non-boolean", async () => {
     const review = { id: "r", task_type: "review", mode: "readonly", output: "verdict", cwd: root };
+    // The pool gives a review its floor effort ("medium"), which leaves nothing to right-size: a plan-level route puts round 1 on "high".
+    const routes = { review: { model: "claude-opus-5-5", effort: "high" } };
     const rowOf = async (subtask: Record<string, unknown>) => {
-      const reply = await client.callTool({ name: "orch_plan_preview", arguments: { cwd: root, detail: "full", subtasks: [subtask] } });
+      const reply = await client.callTool({ name: "orch_plan_preview", arguments: { cwd: root, detail: "full", routes, subtasks: [subtask] } });
       const text = (reply.content as Array<{ text: string }>)[0].text;
       expect(reply.isError, text).not.toBe(true);
       return (JSON.parse(text) as { items: Array<{ id: string; model: string; effort: string }> }).items.find((row) => row.id === "r")!;
     };
     const roundOne = await rowOf(review);
-    expect(roundOne.effort).toBe("high");
+    expect(roundOne).toMatchObject({ model: "claude-opus-5-5", effort: "high" });
     expect(await rowOf({ ...review, delta_review: true })).toMatchObject({ effort: "medium", model: roundOne.model });
     expect(await rowOf({ ...review, delta_review: true, override: { effort: "high" } })).toMatchObject({ effort: "high", model: roundOne.model });
     expect(await rowOf({ ...review, delta_review: false })).toMatchObject({ effort: "high", model: roundOne.model });

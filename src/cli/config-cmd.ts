@@ -2,18 +2,24 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { getStateDir } from "../config/paths.js";
 import { isDriverKind, isStockBinary } from "../drivers.js";
-import { ConfigManager, parseUserOverrides, readOptionalConfig, type ConfigSnapshot } from "../config/resolver.js";
-import type { DefaultsPatch, HarnessPatch, ModelPatch, PresetPatch } from "../config/schema.js";
-import { ConfigWriter } from "../config/writer.js";
+import {
+  ConfigManager, LEGACY_PRESET_DEFAULTS_KEYS, parseUserOverrides, readOptionalConfig, type ConfigSnapshot,
+} from "../config/resolver.js";
+import { ROLE_UNSETTABLE_FIELDS } from "../config/schema.js";
+import type { DefaultsPatch, HarnessPatch, ModelPatch, RolePatch } from "../config/schema.js";
+import { ConfigWriter, type ConfigSection } from "../config/writer.js";
 import { CLI_NAME } from "./name.js";
+
+/** The `config reset` target that removes the retired preset keys of an old user file. */
+const LEGACY_PRESETS_TARGET = "legacy-presets";
 
 const USAGE = `Usage:
   ${CLI_NAME} config path
   ${CLI_NAME} config show [--json]
   ${CLI_NAME} config get <dotted.path>
   ${CLI_NAME} config set <dotted.path> <value>
-  ${CLI_NAME} config reset <defaults|harnesses|models|presets|aliases|all|<entity-path>>
-  ${CLI_NAME} config get|set|reset --section <defaults|harnesses|models|presets|aliases> --id <id> [--field <field>] [<value>]
+  ${CLI_NAME} config reset <defaults|harnesses|models|roles|aliases|all|${LEGACY_PRESETS_TARGET}|<entity-path>>
+  ${CLI_NAME} config get|set|reset --section <defaults|harnesses|models|roles|aliases> --id <id> [--field <field>] [<value>]
   (pass "all" explicitly to wipe every override)
 
 Dotted paths may quote an ID that contains dots: models."acme-1.5".tier
@@ -21,15 +27,20 @@ Use --section/--id for IDs with dots, slashes, or colons (acme-1.5, openai/gpt-5
 Setting an unknown ID to a JSON object creates a new custom entity. A new harness that uses its driver's stock binary
 is left unstamped (verified); a non-stock binary is stamped custom = true.
 Aliases: config set aliases.<alias> <model-id>; config reset aliases.<alias> removes your override.
-To clear an inherited optional field: config set models.<id>._unset '["cli_provider"]'.`;
+Roles: config set roles.<role>.prefer_models '["model-a","model-b"]'; config reset roles.<role>.prefer_models.
+To clear an inherited optional field: config set models.<id>._unset '["cli_provider"]'.
+Routing presets were retired: config reset ${LEGACY_PRESETS_TARGET} removes old [presets.*], defaults.default_preset
+and defaults.auto_presets from your config (a backup is saved first).`;
 
 /** Banner for a models.toml that failed to parse before any good config was loaded: every number below then comes from the built-in defaults. */
 export function coldStartBanner(userPath: string): string {
   return `ERROR: the user config ${userPath} could not be loaded, so the results below show the built-in defaults, not your configuration. Jobs are refused until the file is repaired.`;
 }
 
-const ENTITY_SECTIONS = ["harnesses", "models", "presets"] as const;
+const ENTITY_SECTIONS = ["harnesses", "models"] as const;
 type EntitySection = (typeof ENTITY_SECTIONS)[number];
+const ROLES_SECTION = "roles";
+const RETIRED_PRESETS_SECTION = "presets";
 
 function isEntitySection(section: string): section is EntitySection {
   return ENTITY_SECTIONS.some((value) => value === section);
@@ -42,12 +53,31 @@ function own(value: unknown, key: string): unknown {
   return undefined;
 }
 
-const CONFIG_SECTION_NAMES = ["defaults", "aliases", ...ENTITY_SECTIONS] as const;
+const CONFIG_SECTION_NAMES = ["defaults", "aliases", ...ENTITY_SECTIONS, ROLES_SECTION] as const;
+
+function isConfigSection(section: string): section is ConfigSection {
+  return (CONFIG_SECTION_NAMES as readonly string[]).includes(section);
+}
 
 interface ConfigTarget {
   section: string;
   id?: string;
   fields: string[];
+}
+
+/**
+ * Refuses a path into the retired preset system (`presets.*`, `defaults.default_preset`, `defaults.auto_presets`) with what
+ * replaced it, instead of a bare "unsupported path".
+ */
+function assertNotRetiredPresetPath(section: string | undefined, id: string | undefined, label: string): void {
+  const retired = section === RETIRED_PRESETS_SECTION ||
+    (section === "defaults" && id !== undefined && (LEGACY_PRESET_DEFAULTS_KEYS as readonly string[]).includes(id));
+  if (!retired) return;
+  throw new Error(
+    `Routing presets were retired, so ${label} is no longer a setting. Routing reads the live model pool: steer it with the ` +
+    "[defaults] routing policy (enforce_role_floors, max_cost_tier, max_effort, allowed_models, allowed_vendors) and " +
+    `[roles.<role>].prefer_models. To remove old preset tables from your config run \`${CLI_NAME} config reset ${LEGACY_PRESETS_TARGET}\`.`,
+  );
 }
 
 /** Splits on dots outside double quotes; a quoted segment may hold dots and JSON escapes. */
@@ -91,6 +121,7 @@ function userFileIds(section: EntitySection): string[] {
 function splitPath(config: ConfigSnapshot, path: string, value?: unknown): ConfigTarget {
   const { segments, quoted } = splitDotted(path);
   const [section, ...rest] = segments;
+  assertNotRetiredPresetPath(section, rest[0], path);
   if ((!isEntitySection(section) && section !== "aliases") || !rest.length) return { section, id: rest[0], fields: rest.slice(1) };
   // An alias has no sub-fields, so everything after "aliases." is its ID.
   if (section === "aliases") return { section, id: rest.join("."), fields: [] };
@@ -101,7 +132,7 @@ function splitPath(config: ConfigSnapshot, path: string, value?: unknown): Confi
     .sort((a, b) => b.length - a.length)[0];
   if (known) return { section, id: known, fields: suffix === known ? [] : suffix.slice(known.length + 1).split(".") };
   // An unknown ID set to a whole object is a new entity whose ID is the entire suffix (acme-1.5, qwen3:32b).
-  if (isPlainObject(value) && !(section === "presets" && rest.includes("roles"))) return { section, id: suffix, fields: [] };
+  if (isPlainObject(value)) return { section, id: suffix, fields: [] };
   return { section, id: rest[0], fields: rest.slice(1) };
 }
 
@@ -112,7 +143,8 @@ interface StructuredFlags {
 }
 
 function structuredTarget(flags: StructuredFlags): ConfigTarget {
-  if (!flags.section || !(CONFIG_SECTION_NAMES as readonly string[]).includes(flags.section)) {
+  assertNotRetiredPresetPath(flags.section, flags.id, [flags.section, flags.id, flags.field].filter(Boolean).join("."));
+  if (!flags.section || !isConfigSection(flags.section)) {
     throw new Error(`--section must be one of: ${CONFIG_SECTION_NAMES.join(", ")}`);
   }
   if (!flags.id) throw new Error("--id is required with --section");
@@ -145,18 +177,8 @@ function entityPatch(fields: string[], value: unknown): Record<string, unknown> 
   throw new Error("Set an entity field or pass a JSON object for the whole entity.");
 }
 
-const ROLE_FIELDS = ["harness", "model", "effort"] as const;
-
-/** An empty role object means "delete this role" inside the writer, so the CLI must never forward it by accident. */
-function assertRoleReplacement(path: string, value: Record<string, unknown>): void {
-  const keys = Object.keys(value);
-  const unknown = keys.filter((key) => !(ROLE_FIELDS as readonly string[]).includes(key));
-  const invalid = ROLE_FIELDS.filter((key) => key in value && (typeof value[key] !== "string" || !value[key].trim()));
-  if (keys.length === 0 || unknown.length || invalid.length) {
-    throw new Error(`${path} needs a non-empty JSON object with ${ROLE_FIELDS.join(", ")} as non-empty strings`
-      + (keys.length === 0 ? " (an empty {} would delete the role)." : unknown.length ? ` (unknown: ${unknown.join(", ")}).`
-        : ` (invalid: ${invalid.join(", ")}).`));
-  }
+function isRoleField(field: string): field is (typeof ROLE_UNSETTABLE_FIELDS)[number] {
+  return (ROLE_UNSETTABLE_FIELDS as readonly string[]).includes(field);
 }
 
 async function setField(writer: ConfigWriter, config: ConfigSnapshot, target: ConfigTarget, label: string, value: unknown): Promise<void> {
@@ -168,6 +190,11 @@ async function setField(writer: ConfigWriter, config: ConfigSnapshot, target: Co
   if (section === "aliases" && id && !fields.length) {
     if (typeof value !== "string" || !value.trim()) throw new Error("An alias target must be a non-empty model ID.");
     await writer.upsertAlias(id, value);
+    return;
+  }
+  if (section === ROLES_SECTION && id) {
+    // roles.<role>.<field> sets one field; roles.<role> '{"prefer_models":[...]}' sets several at once.
+    await writer.upsertRoleOverride(id, entityPatch(fields, value) as RolePatch);
     return;
   }
   if (!isEntitySection(section) || !id) throw new Error(`Unsupported config path: ${label}`);
@@ -189,31 +216,29 @@ async function setField(writer: ConfigWriter, config: ConfigSnapshot, target: Co
     case "models":
       await writer.upsertModelOverride(id, wholeEntity() as ModelPatch);
       break;
-    case "presets": {
-      const [first, role, field] = fields;
-      // presets.<id>.roles.<role> '{"harness":...,"model":...,"effort":...}' replaces a whole role atomically.
-      const patch = first === "roles" && role && field && fields.length === 3
-        ? { roles: { [role]: { [field]: value } } }
-        : first === "roles" && role && fields.length === 2 && isPlainObject(value)
-          ? (assertRoleReplacement(label, value), { roles: { [role]: value } })
-          : wholeEntity();
-      await writer.upsertPresetOverride(id, patch as PresetPatch);
-      break;
-    }
   }
 }
 
 async function reset(writer: ConfigWriter, target: ConfigTarget, label: string): Promise<void> {
   const { section, id, fields } = target;
   if (label === "all") await writer.resetAllToDefault();
-  else if (id === undefined && (section === "defaults" || section === "aliases" || isEntitySection(section))) await writer.resetSection(section);
+  else if (id === undefined && isConfigSection(section)) await writer.resetSection(section);
   else if (id && !fields.length && section === "aliases") await writer.resetAlias(id);
   else if (id && !fields.length && section === "models") await writer.resetOrDeleteModel(id);
   else if (id && !fields.length && section === "harnesses") await writer.resetOrDeleteHarness(id);
-  else if (id && !fields.length && section === "presets") await writer.resetOrDeletePreset(id);
+  else if (id && !fields.length && section === ROLES_SECTION) await writer.resetRole(id);
   else if (id && fields.length === 1 && section === "models") await writer.resetModelField(id, fields[0] as keyof ModelPatch);
   else if (id && fields.length === 1 && section === "harnesses") await writer.resetHarnessField(id, fields[0] as keyof HarnessPatch);
+  else if (id && fields.length === 1 && section === ROLES_SECTION && isRoleField(fields[0])) await writer.resetRoleField(id, fields[0]);
   else throw new Error(`Unsupported reset path: ${label}`);
+}
+
+/** Removes the retired preset keys from the user file and says which ones went (or that there were none). */
+async function resetLegacyPresets(writer: ConfigWriter, userPath: string): Promise<void> {
+  const { removed } = await writer.resetLegacyPresets();
+  console.log(removed.length > 0
+    ? `Removed legacy preset keys from ${userPath}: ${removed.join(", ")}. A backup was saved beside it (${userPath}.bak.<timestamp>).`
+    : `No legacy preset keys in ${userPath}; nothing changed.`);
 }
 
 function summarize(config: ConfigSnapshot) {
@@ -230,6 +255,8 @@ function summarize(config: ConfigSnapshot) {
     },
     quarantined: config.quarantined,
     config_warnings: config.config_warnings,
+    /** Notices about retired keys the user file still carries; not a failure, unlike the two arrays above. */
+    config_deprecations: config.config_deprecations,
     /** True when models.toml failed to parse before any good config was loaded: everything above is the built-in defaults, not the user's file. */
     cold_start_fallback: config.cold_start_fallback,
   };
@@ -260,6 +287,7 @@ export async function runConfigCommand([command, ...args]: string[]): Promise<vo
         ).join(", ") || "none"}`),
         ...(config.cold_start_fallback ? [coldStartBanner(manager.userPath)] : []),
         ...config.config_warnings.map((warning) => `Warning: ${warning}`),
+        ...config.config_deprecations.map((deprecation) => `Notice: ${deprecation.message}`),
       ].join("\n"));
     }
     return;
@@ -289,6 +317,10 @@ export async function runConfigCommand([command, ...args]: string[]): Promise<vo
     const { target: resolved, label } = target(value);
     await setField(writer, manager.reloadIfChanged(), resolved, label, value);
     console.log(`Updated ${label}`);
+    return;
+  }
+  if (command === "reset" && !flags && positionals.length === 1 && positionals[0] === LEGACY_PRESETS_TARGET) {
+    await resetLegacyPresets(writer, manager.userPath);
     return;
   }
   if (command === "reset" && positionals.length === (flags ? 0 : 1)) {

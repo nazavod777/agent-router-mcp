@@ -56,19 +56,6 @@ ${CARD}
 harness = "claude"
 display_name = "Beta"
 ${CARD}
-
-[presets.balanced]
-description = "Built-in"
-
-[presets.balanced.roles]
-deep = { harness = "claude", model = "alpha", effort = "high" }
-quick = { harness = "claude", model = "beta", effort = "low" }
-
-[presets.aliased]
-description = "Uses an alias"
-
-[presets.aliased.roles]
-deep = { harness = "claude", model = "shared", effort = "high" }
 `;
 
 let directory: string;
@@ -108,13 +95,13 @@ describe("P0: null values are rejected before TOML serialization", () => {
     expect(manager.load().defaults.allow_unsandboxed_write).toBe(false);
   });
 
-  it("rejects null in harness, model, and preset fields, and inside arrays", async () => {
+  it("rejects null in harness, model, and role fields, and inside arrays", async () => {
     await expect(writer.upsertHarnessOverride("claude", { inherit_mcp: null } as never)).rejects.toThrow("harnesses.claude.inherit_mcp");
     await expect(writer.upsertModelOverride("alpha", { display_name: null } as never)).rejects.toThrow("models.alpha.display_name");
     await expect(writer.upsertModelOverride("alpha", { strengths: ["a", null] } as never)).rejects.toThrow("models.alpha.strengths[1]");
-    await expect(writer.upsertPresetOverride("balanced", { description: null } as never)).rejects.toThrow("presets.balanced.description");
-    await expect(writer.upsertPresetOverride("balanced", { roles: { deep: { effort: null } } } as never))
-      .rejects.toThrow("presets.balanced.roles.deep.effort");
+    await expect(writer.upsertRoleOverride("review", { persona: null } as never)).rejects.toThrow("roles.review.persona");
+    await expect(writer.upsertRoleOverride("review", { prefer_models: ["alpha", null] } as never))
+      .rejects.toThrow("roles.review.prefer_models[1]");
     expect(existsSync(userPath)).toBe(false);
   });
 
@@ -125,8 +112,8 @@ describe("P0: null values are rejected before TOML serialization", () => {
       .rejects.toThrow("harnesses.claude.extra_args[0][1]");
     await expect(writer.upsertModelOverride("alpha", { strengths: [{ list: [{ deep: null }] }] } as never))
       .rejects.toThrow("models.alpha.strengths[0].list[0].deep");
-    await expect(writer.upsertPresetOverride("balanced", { roles: { deep: { notes: [["x", null]] } } } as never))
-      .rejects.toThrow("presets.balanced.roles.deep.notes[0][1]");
+    await expect(writer.upsertRoleOverride("review", { skill_hints: [["x", null]] } as never))
+      .rejects.toThrow("roles.review.skill_hints[0][1]");
     expect(existsSync(userPath)).toBe(false);
   });
 
@@ -136,19 +123,13 @@ describe("P0: null values are rejected before TOML serialization", () => {
     expect(existsSync(userPath)).toBe(false);
   });
 
-  it("still lets presets.<id>.roles.<role> = null delete a preset role", async () => {
-    await writer.upsertPresetOverride("balanced", { roles: { quick: null } });
-    expect(manager.load().presets.balanced.roles).not.toHaveProperty("quick");
-    expect(manager.load().presets.balanced.roles).toHaveProperty("deep");
-  });
-
   it("validates _unset entries strictly instead of dropping bad ones", async () => {
     await expect(writer.upsertModelOverride("alpha", { _unset: ["not_a_field"] } as never)).rejects.toThrow(/cannot clear "not_a_field"/);
     await expect(writer.upsertModelOverride("alpha", { _unset: [42] } as never)).rejects.toThrow(/field names \(strings\), got number/);
     await expect(writer.upsertModelOverride("alpha", { _unset: [null] } as never)).rejects.toThrow("models.alpha._unset[0]");
     await expect(writer.upsertModelOverride("alpha", { _unset: "vendor_family" } as never)).rejects.toThrow(/JSON array/);
     await expect(writer.upsertHarnessOverride("claude", { _unset: ["driver"] } as never)).rejects.toThrow(/cannot clear "driver"/);
-    await expect(writer.upsertPresetOverride("balanced", { _unset: ["description"] } as never)).rejects.toThrow(/no clearable fields/);
+    await expect(writer.upsertRoleOverride("review", { _unset: ["harness"] } as never)).rejects.toThrow(/cannot clear "harness"/);
     expect(existsSync(userPath)).toBe(false);
     await writer.upsertModelOverride("alpha", { _unset: ["vendor_family"] });
     expect(manager.load().models.alpha.vendor_family).toBeUndefined();
@@ -358,14 +339,13 @@ function parseUserOverridesMessage(text: string): string {
 }
 
 describe("P2: resolver edge cases", () => {
-  it("quarantines cyclic aliases and aliases to missing models one by one, keeping valid aliases and presets", () => {
+  it("quarantines cyclic aliases and aliases to missing models one by one, keeping valid aliases", () => {
     writeFileSync(userPath, '[aliases]\nloop-a = "loop-b"\nloop-b = "loop-a"\nghost = "nope"\nfine = "beta"\n');
     const snapshot = manager.load();
     expect(snapshot.cold_start_fallback).toBe(false);
     expect(snapshot.quarantined.map(({ section, id }) => `${section}.${id}`).sort()).toEqual(["aliases.ghost", "aliases.loop-a", "aliases.loop-b"]);
     expect(snapshot.aliases).toMatchObject({ fine: "beta", shared: "alpha" });
     expect(snapshot.aliases).not.toHaveProperty("ghost");
-    expect(Object.keys(snapshot.presets).sort()).toEqual(["aliased", "balanced"]);
   });
 
   it("brings the built-in alias back when a user override of it is invalid", () => {
@@ -373,31 +353,18 @@ describe("P2: resolver edge cases", () => {
     const snapshot = manager.load();
     expect(snapshot.quarantined).toEqual([expect.objectContaining({ section: "aliases", id: "shared" })]);
     expect(snapshot.aliases.shared).toBe("alpha");
-    expect(snapshot.presets.aliased.roles.deep.model).toBe("alpha");
   });
 
-  it("blames the model override, not the preset, when a preset override only changes metadata", () => {
-    writeFileSync(userPath, '[models.alpha]\nefforts = ["low"]\ndefault_effort = "low"\n[presets.balanced]\ndescription = "Mine"\n');
+  it("reports one quarantine record per malformed entity, whatever its section", () => {
+    writeFileSync(userPath, "[harnesses]\nclaude = false\n[models]\nalpha = 3\n[roles]\nreview = 1\n");
     const snapshot = manager.load();
-    expect(snapshot.quarantined.map(({ section, id }) => `${section}.${id}`)).toEqual(["models.alpha"]);
-    expect(snapshot.presets.balanced.description).toBe("Mine");
-    expect(snapshot.models.alpha.efforts).toEqual(["low", "high"]);
-  });
-
-  it("still drops a preset whose own role override is the broken part", () => {
-    writeFileSync(userPath, '[presets.balanced.roles]\ndeep = { harness = "claude", model = "alpha", effort = "bogus" }\n');
-    const snapshot = manager.load();
-    expect(snapshot.quarantined.map(({ section, id }) => `${section}.${id}`)).toEqual(["presets.balanced"]);
-    expect(snapshot.presets.balanced.roles.deep.effort).toBe("high"); // The built-in preset stays.
-  });
-
-  it("reports one quarantine record per entity when a malformed preset also fails its built-in fallback", () => {
-    // `shared` now points at a model of another harness: the aliased built-in preset breaks, and no model override is to blame.
-    writeFileSync(userPath, '[presets]\naliased = false\n[models.stray]\ncustom = true\nharness = "codex"\ndisplay_name = "Stray"\n' +
-      `${CARD}\n[aliases]\nshared = "stray"\n`);
-    const records = manager.load().quarantined.filter(({ section, id }) => section === "presets" && id === "aliased");
-    expect(records).toHaveLength(1);
-    expect(records[0].reason).toContain("must be a table");
+    expect(snapshot.cold_start_fallback).toBe(false);
+    expect(snapshot.quarantined.map(({ section, id, reason }) => `${section}.${id}: ${reason}`)).toEqual([
+      "harnesses.claude: harnesses.claude must be a table of fields, not boolean",
+      "models.alpha: models.alpha must be a table of fields, not number",
+      "roles.review: roles.review must be a table of fields, not number",
+    ]);
+    expect(snapshot.models.alpha.display_name).toBe("Alpha"); // The built-in entity stays.
   });
 
   it("quarantines reserved IDs such as __proto__ with a diagnostic instead of silently dropping them", () => {
@@ -497,12 +464,12 @@ describe("P2: built-in catalog and driver facts", () => {
     }
   });
 
-  it("describes the security-audit preset with the efforts it really configures", () => {
-    const preset = catalog.presets["security-audit"];
-    expect(preset.description).toContain("Opus on high and Astra on xhigh");
-    const efforts = (model: string) => new Set(Object.values(preset.roles).filter((role) => role.model === model).map((role) => role.effort));
-    expect([...efforts("claude-opus-5-5")].sort()).toEqual(["high", "medium"]);
-    expect(efforts("gpt-6.2-astra")).toContain("xhigh");
+  it("ships no routing presets and no retired preset keys", () => {
+    const raw = parse(readFileSync(getDefaultCatalogPath(), "utf8")) as { defaults: object };
+    expect(raw).not.toHaveProperty("presets");
+    expect(raw.defaults).not.toHaveProperty("default_preset");
+    expect(raw.defaults).not.toHaveProperty("auto_presets");
+    expect(catalog).not.toHaveProperty("presets");
   });
 
   it("offers dsh only the efforts its stock models support (no medium)", () => {

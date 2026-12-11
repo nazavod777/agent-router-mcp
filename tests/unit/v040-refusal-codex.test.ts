@@ -14,7 +14,7 @@ import { codexMigrationHints } from "../../src/cli/doctor.js";
 import { clearCliLimitsCache, discoverCliLimits, emptyCliLimits } from "../../src/config/cli-limits.js";
 import { resolveConfig } from "../../src/config/resolver.js";
 import { buildNativeSubagentsControl, resolveHarnessConcurrency } from "../../src/runtime/concurrency.js";
-import { CatalogSchema, DefaultsSchema, NativeSubagentPolicySchema, PresetSchema, type Catalog, type HarnessConfig } from "../../src/config/schema.js";
+import { CatalogSchema, DefaultsSchema, NativeSubagentPolicySchema, type Catalog, type HarnessConfig } from "../../src/config/schema.js";
 import type { ErrorCode } from "../../src/types.js";
 
 function finishInput(overrides: Partial<FinishParseInput> = {}): FinishParseInput {
@@ -724,16 +724,15 @@ describe("v0.4.0 config schema additions", () => {
     expect(NativeSubagentPolicySchema.safeParse("max").success).toBe(false);
   });
 
-  it("accepts presets with and without effort_tiers", () => {
-    const base = { description: "d", roles: { coder: { harness: "codex", model: "m", effort: "high" } } };
-    expect(PresetSchema.safeParse(base).success).toBe(true);
-    const tiered = PresetSchema.parse({
-      ...base,
-      effort_tiers: { coder: { fast: { effort: "low" }, deep: { model: "m2", effort: "max" } }, reviewer: {} },
-    });
-    expect(tiered.effort_tiers?.coder.deep).toEqual({ model: "m2", effort: "max" });
-    expect(PresetSchema.safeParse({ ...base, effort_tiers: { coder: { medium: {} } } }).success).toBe(false);
-    expect(PresetSchema.safeParse({ ...base, effort_tiers: { coder: { fast: { bogus: 1 } } } }).success).toBe(false);
+  it("has no presets table and no preset defaults left in the strict catalog schema", () => {
+    expect(Object.keys(CatalogSchema.shape)).not.toContain("presets");
+    expect(Object.keys(DefaultsSchema.shape)).not.toContain("default_preset");
+    expect(Object.keys(DefaultsSchema.shape)).not.toContain("auto_presets");
+    // The built-in catalog is strict: only the user-file loader tolerates the retired keys (see legacy-preset-shim.test.ts).
+    const preset = { description: "d", roles: { coder: { harness: "codex", model: "m", effort: "high" } } };
+    expect(CatalogSchema.safeParse({ schema_version: 1, presets: { balanced: preset } }).success).toBe(false);
+    expect(CatalogSchema.safeParse({ schema_version: 1, defaults: { default_preset: "auto" } }).success).toBe(false);
+    expect(CatalogSchema.safeParse({ schema_version: 1, defaults: { auto_presets: { fast: "budget" } } }).success).toBe(false);
   });
 
   it("accepts an optional latency table on the catalog and stays valid without it", () => {
@@ -781,7 +780,7 @@ describe("legacy DefaultsConfig callers and the resolved latency table", () => {
   }, 60_000);
 
   it("compiles for a hand-built legacy Catalog whose defaults omit the v0.4.0 keys, while CatalogSchema still fills them", () => {
-    const catalogLiteral = (defaults: string) => `{ schema_version: 1, defaults: ${defaults}, aliases: {}, harnesses: {}, models: {}, presets: {} }`;
+    const catalogLiteral = (defaults: string) => `{ schema_version: 1, defaults: ${defaults}, aliases: {}, harnesses: {}, models: {} }`;
     expect(diagnosticsFor("Catalog", catalogLiteral(defaultsLiteral(legacyKeys)))).toEqual([]);
     const negative = diagnosticsFor("Catalog", catalogLiteral(defaultsLiteral(legacyKeys.slice(1))));
     expect(negative.length).toBeGreaterThan(0);

@@ -87,10 +87,15 @@ export const CLAUDE_READONLY_INSTRUCTION =
 export const CLAUDE_WRITE_EDIT_HINT =
   "Tool note: change source files with the Edit and Write tools, not with shell sed, python3, or redirection rewrites.";
 const DISALLOWED_TOOLS_FLAGS = ["--disallowed-tools", "--disallowedTools"] as const;
-/** Flags that would widen tools, permissions, MCP servers or settings beyond the readonly profile built below. */
+/**
+ * Flags that would widen tools, permissions, MCP servers or settings beyond the readonly profile built below: plugins and
+ * custom agents add tools and instructions, `--betas` and `--setting-sources` change what the CLI loads, `--worktree`/`-w`
+ * writes a git worktree, and `--resume`/`-r` continues a session whose earlier tool grants are unknown.
+ */
 const FORBIDDEN_READONLY_ARGS = new RegExp(`^(?:${[
   "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--permission-mode", "--tools",
   "--allowedTools", "--allowed-tools", "--mcp-config", "--settings", "--add-dir", ...DISALLOWED_TOOLS_FLAGS,
+  "--plugin-dir", "--agents", "--agent", "--betas", "--setting-sources", "--worktree", "-w", "--resume", "-r",
 ].join("|")})(?:=|$)`);
 /**
  * Flags that drop Claude's permission checks or widen what a write run may touch beyond the edit-only profile built below
@@ -1262,6 +1267,67 @@ function inputFormatOf(args: readonly string[]): string | undefined {
   return format;
 }
 
+/** Options that pick the model a run (or its automatic fallback) really uses. */
+const ROUTE_MODEL_OPTIONS: ReadonlySet<string> = new Set(["--model", "-m", "--fallback-model"]);
+const ROUTE_EFFORT_OPTION = "--effort";
+
+/**
+ * Every value `args` gives one of `names`, in `--flag value`, `--flag=value` and attached short (`-mvalue`) spelling. The value
+ * of another option is never read as a flag, and the scan stops at the `--` option terminator.
+ */
+function optionValuesOf(args: readonly string[], names: ReadonlySet<string>): Array<{ flag: string; value: string | undefined }> {
+  const found: Array<{ flag: string; value: string | undefined }> = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--") break;
+    const equals = arg.indexOf("=");
+    const long = arg.startsWith("--") && equals > 0 ? arg.slice(0, equals) : arg;
+    const short = !arg.startsWith("--") && arg.length > 2 && names.has(arg.slice(0, 2)) ? arg.slice(0, 2) : undefined;
+    if (names.has(long)) {
+      if (long === arg) {
+        found.push({ flag: long, value: args[index + 1] });
+        index += 1;
+      } else {
+        found.push({ flag: long, value: arg.slice(equals + 1) });
+      }
+    } else if (short !== undefined) {
+      found.push({ flag: short, value: arg.slice(2).replace(/^=/, "") });
+    } else if (CLAUDE_SINGLE_VALUE_OPTIONS.has(arg)) {
+      index += 1;
+    } else if (CLAUDE_OPTIONAL_VALUE_OPTIONS.has(arg)) {
+      if (index + 1 < args.length && !args[index + 1].startsWith("-")) index += 1;
+    } else if (CLAUDE_VARIADIC_OPTIONS.has(arg)) {
+      index += 1;
+      while (index + 1 < args.length && !args[index + 1].startsWith("-")) index += 1;
+    }
+  }
+  return found;
+}
+
+/**
+ * The router admitted exactly one model and effort for this run (operator policy, role floor), and Claude honors the last
+ * `--model` / `--effort` it is given, so an `extra_args` flag naming another model, a fallback model or another effort would
+ * silently replace the admitted route. A flag that repeats the admitted value is harmless and kept; any other is refused.
+ */
+function assertExtraArgsKeepRoute(userArgs: readonly string[], cliModel: string, nativeEffort: string): void {
+  const refuse = (flag: string, what: string): never => {
+    const error: StructuredError = {
+      code: "SANDBOX_POLICY_VIOLATION",
+      message: `${LABEL} extra_args contains ${JSON.stringify(flag)} with ${what} than this run was admitted on; extra_args may not ` +
+        "change the route. Remove the flag and select the model and effort through the catalog instead.",
+      retryable: false,
+    };
+    throw error;
+  };
+  for (const { flag, value } of optionValuesOf(userArgs, ROUTE_MODEL_OPTIONS)) {
+    if (value !== cliModel) refuse(flag, "another model");
+  }
+  const admittedEffort = isExplicitEffort(nativeEffort) ? nativeEffort : undefined;
+  for (const { flag, value } of optionValuesOf(userArgs, new Set([ROUTE_EFFORT_OPTION]))) {
+    if (value === undefined || value !== admittedEffort) refuse(flag, "another effort");
+  }
+}
+
 /**
  * The prompt with the write-mode tool hint as its last line. With `--input-format stream-json` stdin is a sequence of JSON
  * messages that plain text would corrupt, and an extra JSON message would be a turn of its own, so the hint is left out.
@@ -1367,6 +1433,7 @@ export class ClaudeAdapter implements CliAdapter {
       writeForbidden: FORBIDDEN_WRITE_BYPASS_ARGS,
     });
     await assertWriteMcpConfigArgs(input, userArgs);
+    assertExtraArgsKeepRoute(userArgs, input.model.cli_model, nativeEffort);
     const launch = requireLaunch(input.harness.binary);
     const managedMcp = await assertManagedMcpPolicy(this.options.managedMcpPath ?? claudeManagedMcpPath(), input);
     // stream-json lets a timed-out job keep its partial progress; extra_args may still pick another format.

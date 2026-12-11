@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { link, lstat, mkdir, open, opendir, rename, unlink, type FileHandle } from "node:fs/promises";
+import { link, lstat, mkdir, open, opendir, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { threadId } from "node:worker_threads";
@@ -12,23 +12,129 @@ import type { NativeSubagentPolicy } from "../config/schema.js";
 import { COHERENCE_NODE_ID, WORKFLOW_KINDS, type WorkflowKind } from "../planner/workflows.js";
 import { getRoleDefinition } from "../roles/registry.js";
 import type {
-  ContractKind, ContractStatus, IsolationMode, JobRecord, JobStatus, RunMode, SelectionSource, SubtaskRequirements,
+  ContractKind, ContractStatus, CostCoverage, ErrorCode, FailureScope, IsolationMode, JobRecord, JobStatus, PlanBudgetMetric,
+  PlanBudgetPolicy, PlanBudgetState, PlanBudgetStatus, PlanBudgetUsage, PlanHaltState, PresetSelectionInfo, RunMode, SelectionSource,
+  SubtaskRequirements, VerificationEvidence,
 } from "../types.js";
 import { CONTRACT_KINDS, VERDICT_DECISIONS } from "./contracts.js";
 import { JobStore, currentHostId } from "./job-store.js";
 import { truncateUtf8 } from "./output.js";
 
+/**
+ * `PlanBudgetUsage` plus the durable bookkeeping that makes admission rollback and cross-process request deduplication exact.
+ * All additions are optional, so plans written before them still load.
+ */
+export interface LedgerBudgetUsage extends PlanBudgetUsage {
+  /** Job whose admission set `first_admitted_at`; rolling it back moves the wall-clock start to the earliest remaining admission. */
+  first_admitted_job_id?: string;
+  /** Admission time of each admitted job ID (bounded like `admitted_job_ids`). */
+  admitted_timestamps?: Record<string, string>;
+  /**
+   * Maps a caller's `client_request_id` to the job it admitted (newest `MAX_BUDGET_REQUEST_IDS`), so a retry in any process counts once.
+   * A legacy entry is the bare job ID; a current one also carries the request's payload fingerprint, so a reused ID with a
+   * different payload is detected.
+   */
+  admitted_request_ids?: Record<string, string | AdmittedRequest>;
+}
+
+/** What a `client_request_id` was admitted as: the job, and (when the caller supplied one) a fingerprint of the request payload. */
+export interface AdmittedRequest {
+  job_id: string;
+  fingerprint?: string;
+}
+
+/** A node's status: its latest job's, or `skipped` once the caller skipped it (terminal; a skipped node is never launched again). */
+export type PlanNodeStatus = JobStatus | "skipped";
+
+/** A pre-spawn admission failure of a node that has not started any attempt yet: the evidence a caller reroute needs. */
+export interface NodeAdmissionError {
+  code: ErrorCode;
+  failure_scope?: FailureScope;
+  harness?: string;
+  model?: string;
+  at: string;
+}
+
+/** A route a node already failed on; `scope` says whether the model or its whole harness failed. */
+export interface FailedRoute {
+  harness: string;
+  model: string;
+  scope?: FailureScope;
+}
+
+/** The job a caller reroute's `client_request_id` was admitted as, with the fingerprint of that request's payload. */
+export interface NodeRerouteRequest {
+  job_id: string;
+  fingerprint?: string;
+}
+
+/**
+ * The MCP restriction a plan or a node's latest attempt ran under: `inherit_mcp: false` (no server) or an allowlist. An empty
+ * object records "ran, with no restriction", which is different from an absent one ("not known").
+ */
+export interface PersistedMcpTightening {
+  inherit_mcp?: boolean;
+  mcp_allowlist?: string[];
+}
+
+/** The process that reserved a node, as `lockOwnerIsDead` judges it: host, PID, thread and process start time. */
+export interface NodeReservationOwner {
+  pid: number;
+  host_id: string;
+  thread_id?: number;
+  process_origin?: number;
+}
+
+/**
+ * Written with the queued state a reservation puts on a node, before the job's own record exists: who holds the slot and
+ * what to restore when that process died first. It lasts only while the node is still queued on `job_id`.
+ */
+export interface NodeReservation extends NodeReservationOwner {
+  job_id: string;
+  kind: "admission" | "reroute";
+  reserved_at: string;
+  /** The node's state from before the reservation (never carrying a reservation of its own). */
+  previous_state: PlanNodeState;
+  /** The node's saved route from before a caller reroute rewrote it. */
+  previous_route?: Pick<PersistedPlanNode, "harness" | "model" | "effort" | "selection_source">;
+}
+
+/**
+ * The runner that owns a node's running attempt: what a node's reservation names while it is queued, kept when the node moves to
+ * `running` and dropped once the attempt settles (any other status) or another attempt replaces it. It is what lets a second
+ * admission or a skip, in this process or any other, tell a running attempt that still has an owner from one whose owner died.
+ */
+export interface NodeActiveAttempt extends NodeReservationOwner {
+  job_id: string;
+}
+
 export interface PlanNodeState {
   latest_job_id?: string;
   job_ids?: string[];
-  status?: JobStatus;
+  status?: PlanNodeStatus;
   contract?: ContractStatus;
   verdict_decision?: "approve" | "request_changes" | "block";
   verification_status?: "passed" | "failed" | "blocked" | "unverified";
+  /** ISO-8601 time of the evidence behind `verification_status`; an older record never overwrites a newer one of the same attempt. */
+  verification_recorded_at?: string;
   integrated?: boolean;
   cleaned?: boolean;
   attempts?: number;
+  /**
+   * Reroutes already spent on this logical subtask, manual (`orch_run` with `reroute: true`) and auto_advance ones alike; capped
+   * by `defaults.max_node_reroutes` under the plan lock. Survives attempts, restarts and `fresh: true`.
+   */
   reroutes?: number;
+  /** Why the node was skipped (redacted, at most 512 bytes); set together with `status: "skipped"`. */
+  skip_reason?: string;
+  /** ISO-8601 time the node was skipped. */
+  skipped_at?: string;
+  /** The latest pre-spawn admission failure of a node that never started an attempt; cleared by its first attempt. */
+  last_admission_error?: NodeAdmissionError;
+  /** Routes this node already failed on (newest last, bounded); a reroute never picks one of them again. */
+  failed_routes?: FailedRoute[];
+  /** Caller reroutes admitted per `client_request_id` (bounded), so a retry in any process answers with the same job. */
+  reroute_requests?: Record<string, NodeRerouteRequest>;
   /** Refusal reroutes already spent on this logical subtask (CONTENT_REFUSAL allows one); survives attempts and restarts. */
   refusal_reroutes?: number;
   /** Blocking must_fix items the latest verdict left open (0 for an approval; absent when no verdict was recorded). */
@@ -59,6 +165,15 @@ export interface PlanNodeState {
   touched_paths?: string[];
   /** Redacted, bounded excerpt of the shared-checkout diff the latest attempt produced. */
   shared_diff_excerpt?: string;
+  /**
+   * The MCP tightening the latest attempt was admitted under, written before its job is spawned, so a reroute in any process
+   * (also after a restart) can only narrow it. Absent when the attempt predates this field: its policy is then not known.
+   */
+  mcp_tightening?: PersistedMcpTightening;
+  /** Set while the node is queued on a job whose own record may not exist yet; see `NodeReservation`. */
+  reservation?: NodeReservation;
+  /** Set while the node is `running` on a job that was reserved first: its owner, until the attempt settles; see `NodeActiveAttempt`. */
+  active_attempt?: NodeActiveAttempt;
 }
 
 /** The durable part of a CONTENT_REFUSAL failure: enough to apply the reroute rules without the job's metadata. */
@@ -167,6 +282,12 @@ export interface PersistedPlanNode {
   effort_pinned?: boolean;
   /** F10a: the routed effort a `delta_review` node was right-sized from; restored while the review still holds a round-1 lineage. */
   base_effort?: string;
+  /** Tournament starting angle of a candidate node; never set on a judge node. */
+  approach_angle?: string;
+  /** A readonly leaf nothing else needs: its failure never gates integration (absent on every other node and on older plans). */
+  optional?: boolean;
+  /** Stage shared with the same node of every peer deliverable; nodes of one `peer_group` were planned on one route. */
+  peer_group?: string;
   state: PlanNodeState;
 }
 
@@ -177,6 +298,28 @@ interface PlanIntegration {
   job_ids: string[];
   status: "staged" | "applied" | "discarded" | "conflict";
   created_at: string;
+  /** Latest recorded verification of this integration's candidate; bound to its `candidate_sha` and `artifact_digest`. */
+  verification?: VerificationEvidence;
+}
+
+/** The gates one write node must pass before its result may be integrated. */
+export interface WriterIntegrationGates {
+  /** Review and verdict nodes connected to the writer (upstream or downstream); judges are listed separately. */
+  required_reviews: string[];
+  /** Judge nodes connected to the writer; those that judge it (`judge_candidates`) must name it the winner. */
+  required_judges: string[];
+  /** Set for a tournament candidate: only the proven winner of this group is integrated. */
+  tournament_group?: string;
+}
+
+/**
+ * Server-owned record of which review and judge nodes gate each write node, computed from the expanded plan when it is saved.
+ * Integration reads it instead of trusting the nodes that happen to survive in the ledger: a gate listed here that is no longer
+ * a node refuses the integration instead of silently dropping out.
+ */
+export interface IntegrationGatesManifest {
+  version: 1;
+  by_writer: Record<string, WriterIntegrationGates>;
 }
 
 export interface PersistedPlanRecord {
@@ -184,7 +327,10 @@ export interface PersistedPlanRecord {
   plan_id: string;
   cwd?: string;
   context_id?: string;
-  preset: string;
+  /** Set only on a plan saved before presets were retired; a new plan omits it and records no preset. */
+  preset?: string;
+  /** How a legacy `preset` was chosen; its `preset` is the concrete preset ID (never "auto"). Never set on a new plan. */
+  preset_selection?: PresetSelectionInfo;
   /** Revision of the configuration the plan was previewed with; a run under a changed config can be refused. */
   config_revision?: string;
   created_at: string;
@@ -203,11 +349,32 @@ export interface PersistedPlanRecord {
   tournament_groups?: PlanPreviewResult["tournament_groups"];
   nodes: Record<string, PersistedPlanNode>;
   node_order: string[];
+  /** Integration gates per write node (see `IntegrationGatesManifest`); absent on plans saved before it existed, then derived from `nodes`. */
+  integration_gates?: IntegrationGatesManifest;
   integrations?: PlanIntegration[];
   /** Review rounds per logical artifact, reserved under the ledger lock. */
   review_rounds?: Record<string, ReviewRoundEntry>;
   /** Workflow tier policy of the plan (absent for plans previewed without a tier); caps the review rounds. */
   workflow_policy?: PersistedWorkflowPolicy;
+  /** Plan-level budget resolved at preview time; absent when no limit applies. */
+  budget_policy?: PlanBudgetPolicy;
+  /** Durable accounting behind `budget_policy` and the consecutive-failure breaker. */
+  budget_usage?: LedgerBudgetUsage;
+  /** Consecutive-failure threshold of the circuit breaker; absent or 0 disables it. */
+  kill_after_consecutive_failures?: number;
+  /** Set once the plan was halted (breaker or exhausted budget); no new work is admitted until the user decides. */
+  halt_state?: PlanHaltState;
+  /**
+   * Recorded with `halt_state`: whether the halt itself flipped `auto_advance_paused` from false to true (true), or the plan was
+   * already paused independently, e.g. by a manual cancel (false). Lifting the halt only un-pauses a pause the halt caused.
+   * Absent on plans written before it: their pause is then never lifted automatically.
+   */
+  paused_by_halt?: boolean;
+  /**
+   * Tightest-wins MCP tightening of every launch of the plan, written before the job that brought it is spawned: later waves
+   * and reroutes, in any process, never get a wider MCP policy. It only ever narrows.
+   */
+  mcp_tightening?: PersistedMcpTightening;
 }
 
 const SAFE_PLAN_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
@@ -220,6 +387,12 @@ const MAX_PROMPT_BYTES = 64 * 1024;
 const MAX_SHARED_DIFF_EXCERPT_BYTES = 16 * 1024;
 /** Most `touched_paths` kept on one plan node. */
 const MAX_NODE_TOUCHED_PATHS = 1_000;
+/** Largest stored `skip_reason` of a node (UTF-8 bytes); also the limit `orch_cancel` applies to the caller's reason. */
+export const MAX_SKIP_REASON_BYTES = 512;
+/** Most failed routes remembered per node (oldest dropped first); the reroute cap (at most 20) keeps real plans far below it. */
+const MAX_NODE_FAILED_ROUTES = 32;
+/** Most caller reroute request IDs remembered per node (oldest dropped first). */
+const MAX_NODE_REROUTE_REQUESTS = 32;
 /** Directory inside the ledger that holds the interprocess write locks; it never holds plan records. */
 const LOCKS_DIR_NAME = ".locks";
 /**
@@ -242,21 +415,37 @@ const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 1_000;
 const DAY_MS = 86_400_000;
 const MAX_NEXT_ACTIONS = 8;
-const FAILED_STATUSES = new Set<JobStatus>(["failed", "timed_out", "cancelled"]);
+const FAILED_STATUSES = new Set<PlanNodeStatus>(["failed", "timed_out", "cancelled"]);
 const VERIFIED_OR_SKIPPED = new Set<string>(["passed", "skipped"]);
 
 const stringList = z.array(z.string());
-const stateSchema = z.object({
+const failureScopeSchema = z.enum(["model", "harness", "job"]);
+const mcpTighteningSchema = z.object({ inherit_mcp: z.boolean().optional(), mcp_allowlist: stringList.optional() });
+/** Everything of a node's state except its reservation, which itself keeps one such state to restore. */
+const settledStateSchema = z.object({
   latest_job_id: z.string().optional(),
   job_ids: stringList.optional(),
-  status: z.enum(["queued", "running", "completed", "failed", "timed_out", "cancelled"]).optional(),
+  status: z.enum(["queued", "running", "completed", "failed", "timed_out", "cancelled", "skipped"]).optional(),
   contract: z.enum(["valid", "invalid", "missing"]).optional(),
   verdict_decision: z.enum(VERDICT_DECISIONS).optional(),
   verification_status: z.enum(["passed", "failed", "blocked", "unverified"]).optional(),
+  verification_recorded_at: z.string().optional(),
   integrated: z.boolean().optional(),
   cleaned: z.boolean().optional(),
   attempts: z.number().optional(),
   reroutes: z.number().optional(),
+  skip_reason: z.string().optional(),
+  skipped_at: z.string().optional(),
+  last_admission_error: z.object({
+    // Any string is accepted, so a plan written by a server that knows a newer error code still loads.
+    code: z.custom<ErrorCode>((value) => typeof value === "string"),
+    failure_scope: failureScopeSchema.optional(),
+    harness: z.string().optional(),
+    model: z.string().optional(),
+    at: z.string(),
+  }).optional(),
+  failed_routes: z.array(z.object({ harness: z.string(), model: z.string(), scope: failureScopeSchema.optional() })).optional(),
+  reroute_requests: keyedSchema(z.object({ job_id: z.string(), fingerprint: z.string().optional() })).optional(),
   refusal_reroutes: z.number().optional(),
   open_blocking: z.number().optional(),
   blocked_reason: z.string().optional(),
@@ -284,6 +473,31 @@ const stateSchema = z.object({
   approval_evidence: z.enum(["verified", "unverified", "unspecified"]).optional(),
   touched_paths: stringList.optional(),
   shared_diff_excerpt: z.string().optional(),
+  mcp_tightening: mcpTighteningSchema.optional(),
+});
+const selectionSourceSchema = z.enum(["override", "route", "pool", "reroute", "preset", "catalog_match", "fallback"]);
+const savedRouteSchema = z.object({
+  harness: z.string(), model: z.string(), effort: z.string(), selection_source: selectionSourceSchema.optional(),
+});
+const stateSchema = settledStateSchema.extend({
+  reservation: z.object({
+    job_id: z.string(),
+    kind: z.enum(["admission", "reroute"]),
+    pid: z.number().int(),
+    host_id: z.string(),
+    thread_id: z.number().optional(),
+    process_origin: z.number().optional(),
+    reserved_at: z.string(),
+    previous_state: settledStateSchema,
+    previous_route: savedRouteSchema.optional(),
+  }).optional(),
+  active_attempt: z.object({
+    job_id: z.string(),
+    pid: z.number().int(),
+    host_id: z.string(),
+    thread_id: z.number().optional(),
+    process_origin: z.number().optional(),
+  }).optional(),
 });
 
 /** Strict on values so a damaged `requires` fails the load instead of silently dropping a capability requirement. */
@@ -318,10 +532,65 @@ const nodeSchema = z.object({
   judge_permutation: z.number().optional(),
   requires: requiresSchema.optional(),
   native_subagents: z.enum(["cli_limit", "off"]).optional(),
-  selection_source: z.enum(["override", "preset", "catalog_match", "fallback"]).optional(),
+  selection_source: selectionSourceSchema.optional(),
   effort_pinned: z.boolean().optional(),
   base_effort: z.string().optional(),
+  approach_angle: z.string().optional(),
+  optional: z.boolean().optional(),
+  peer_group: z.string().optional(),
   state: stateSchema,
+});
+
+const verificationSchema = z.object({
+  status: z.enum(["passed", "failed", "blocked", "unverified"]),
+  source: z.enum(["host", "delegated_sandbox", "self_reported"]),
+  candidate_sha: z.string().optional(),
+  artifact_digest: z.string().optional(),
+  check_id: z.string().optional(),
+  exit_code: z.number().int().optional(),
+  source_job_id: z.string().optional(),
+  summary: z.string().optional(),
+  recorded_at: z.string(),
+});
+
+const budgetMetricSchema = z.enum(["jobs", "wall_clock_sec", "output_tokens", "cost_usd"]);
+const nonNegativeNumber = z.number().min(0);
+
+const budgetPolicySchema = z.object({
+  max_jobs: z.number().int().min(1).optional(),
+  max_wall_clock_sec: z.number().min(1).optional(),
+  max_output_tokens: z.number().min(1).optional(),
+  max_cost_usd: z.number().positive().optional(),
+  wind_down_ratio: z.number().min(0).max(1),
+});
+
+const budgetUsageSchema = z.object({
+  first_admitted_at: z.string().optional(),
+  first_admitted_job_id: z.string().optional(),
+  admitted_timestamps: keyedSchema(z.string()).optional(),
+  admitted_request_ids: keyedSchema(z.union([z.string(), z.object({ job_id: z.string(), fingerprint: z.string().optional() })])).optional(),
+  admitted_jobs: nonNegativeNumber,
+  admitted_job_ids: stringList,
+  counted_job_ids: stringList,
+  output_tokens: nonNegativeNumber,
+  cost_usd: nonNegativeNumber,
+  jobs_with_cost: nonNegativeNumber,
+  jobs_without_cost: nonNegativeNumber,
+  jobs_with_output_tokens: nonNegativeNumber.optional(),
+  jobs_without_output_tokens: nonNegativeNumber.optional(),
+  consecutive_failures: nonNegativeNumber,
+  recent_failure_job_ids: stringList,
+});
+
+const haltStateSchema = z.object({
+  reason: z.enum(["consecutive_failures", "budget_exhausted"]),
+  message: z.string(),
+  threshold: z.number().optional(),
+  count: z.number().optional(),
+  triggering_metric: budgetMetricSchema.optional(),
+  failing_job_ids: stringList.optional(),
+  halted_at: z.string(),
+  next_step: z.literal("ask_user"),
 });
 
 // Subtask and tournament names are opaque keys, including JavaScript property names.
@@ -331,12 +600,34 @@ function keyedSchema<T extends z.ZodType>(value: T) {
   z.array(z.tuple([z.string(), value])).transform((entries) => Object.fromEntries(entries)));
 }
 
+const presetSelectionSchema = z.object({
+  mode: z.enum(["explicit", "default", "auto"]),
+  requested: z.string().nullable(),
+  preset: z.string(),
+  rule: z.string(),
+  reason: z.string(),
+  skipped: z.array(z.object({ preset: z.string(), rule: z.string(), reason: z.string() })),
+  signals: z.object({
+    roles: stringList,
+    write_roles: stringList,
+    workflow_kind: z.string().optional(),
+    tier: z.enum(["fast", "standard", "high_stakes"]).optional(),
+    scope_floor: z.enum(["fast", "standard", "high_stakes"]),
+    visual_review: z.boolean(),
+    author_role: z.string().optional(),
+    complexities: z.array(z.enum(["fast", "standard", "deep"])),
+    all_subtasks_fast: z.boolean(),
+    host_vendor: z.string().optional(),
+  }).optional(),
+});
+
 const planSchema: z.ZodType<PersistedPlanRecord> = z.object({
   schema_version: z.literal(1),
   plan_id: z.string().regex(SAFE_PLAN_ID),
   cwd: z.string().optional(),
   context_id: z.string().optional(),
-  preset: z.string(),
+  preset: z.string().optional(),
+  preset_selection: presetSelectionSchema.optional(),
   config_revision: z.string().optional(),
   created_at: z.string(),
   updated_at: z.string(),
@@ -359,6 +650,14 @@ const planSchema: z.ZodType<PersistedPlanRecord> = z.object({
   })).optional(),
   nodes: keyedSchema(nodeSchema),
   node_order: stringList,
+  integration_gates: z.object({
+    version: z.literal(1),
+    by_writer: keyedSchema(z.object({
+      required_reviews: stringList,
+      required_judges: stringList,
+      tournament_group: z.string().optional(),
+    })),
+  }).optional(),
   integrations: z.array(z.object({
     integration_id: z.string(),
     path: z.string().optional(),
@@ -366,6 +665,7 @@ const planSchema: z.ZodType<PersistedPlanRecord> = z.object({
     job_ids: stringList,
     status: z.enum(["staged", "applied", "discarded", "conflict"]),
     created_at: z.string(),
+    verification: verificationSchema.optional(),
   })).optional(),
   review_rounds: keyedSchema(z.object({
     versions: stringList, holders: keyedSchema(stringList).optional(), refused: z.boolean().optional(),
@@ -375,6 +675,12 @@ const planSchema: z.ZodType<PersistedPlanRecord> = z.object({
     repair_allowance: z.number().int().min(0),
     review_mode: z.string().optional(),
   }).optional(),
+  budget_policy: budgetPolicySchema.optional(),
+  budget_usage: budgetUsageSchema.optional(),
+  kill_after_consecutive_failures: z.number().int().min(0).optional(),
+  halt_state: haltStateSchema.optional(),
+  paused_by_halt: z.boolean().optional(),
+  mcp_tightening: mcpTighteningSchema.optional(),
 }).refine((plan) => {
   const ids = new Set(plan.node_order);
   return ids.size === plan.node_order.length && ids.size === Object.keys(plan.nodes).length &&
@@ -399,6 +705,10 @@ function persistedNode(item: PlanPreviewItem): PersistedPlanNode {
     native_subagents, selection_source,
     ...(item.effort_pinned === true ? { effort_pinned: true } : {}),
     ...(item.base_effort !== undefined ? { base_effort: item.base_effort } : {}),
+    ...(item.optional === true ? { optional: true } : {}),
+    ...(item.peer_group !== undefined ? { peer_group: item.peer_group } : {}),
+    // Only candidate nodes carry a starting angle: a judge must stay blind to how candidates were steered.
+    ...(item.approach_angle !== undefined && !is_judge ? { approach_angle: item.approach_angle } : {}),
     ...(evidence_only_inputs?.length ? { evidence_only_inputs: [...evidence_only_inputs] } : {}),
     state: {},
   };
@@ -410,18 +720,28 @@ export function buildPersistedPlanRecord(
 ): PersistedPlanRecord {
   const {
     plan_id, preset, config_revision, created_at, workflow_kind, auto_advance, intent, host_vendor, exclude_harnesses,
-    exclude_models, explicit_harnesses, explicit_models, waves, tournament_groups, workflow_policy,
+    exclude_models, explicit_harnesses, explicit_models, waves, tournament_groups, workflow_policy, budget_policy,
+    kill_after_consecutive_failures,
   } = plan;
+  const killThreshold = kill_after_consecutive_failures !== undefined && kill_after_consecutive_failures > 0
+    ? kill_after_consecutive_failures : undefined;
   const policy = workflow_policy === undefined ? undefined : {
     tier: workflow_policy.tier, repair_allowance: workflow_policy.repair_allowance,
     ...(workflow_policy.review_mode !== undefined ? { review_mode: workflow_policy.review_mode } : {}),
   };
+  const nodes: Record<string, PersistedPlanNode> = Object.fromEntries(plan.items.map((item) => [item.id, persistedNode(item)]));
+  const nodeOrder = plan.items.map((item) => item.id);
   return structuredClone({
-    schema_version: 1 as const, plan_id, preset, config_revision, created_at, updated_at: created_at, ...opts, workflow_kind,
+    schema_version: 1 as const, plan_id, ...(preset !== undefined ? { preset } : {}), config_revision, created_at, updated_at: created_at, ...opts, workflow_kind,
     auto_advance, intent, host_vendor, exclude_harnesses, exclude_models, explicit_harnesses, explicit_models,
-    waves, tournament_groups, nodes: Object.fromEntries(plan.items.map((item) => [item.id, persistedNode(item)])),
-    node_order: plan.items.map((item) => item.id),
+    waves, tournament_groups, nodes,
+    node_order: nodeOrder,
+    // Computed here, from the server's own expanded nodes, and never taken from a caller.
+    integration_gates: deriveIntegrationGates(nodes, nodeOrder),
     ...(policy ? { workflow_policy: policy } : {}),
+    ...(budget_policy ? { budget_policy } : {}),
+    ...(killThreshold !== undefined ? { kill_after_consecutive_failures: killThreshold } : {}),
+    ...(budget_policy || killThreshold !== undefined ? { budget_usage: emptyBudgetUsage() } : {}),
   });
 }
 
@@ -432,9 +752,13 @@ function sanitizePlan(record: PersistedPlanRecord, extraSecrets: string[]): Pers
   for (const node of Object.values(plan.nodes)) {
     node.title = redact(node.title);
     if (node.prompt !== undefined) node.prompt = truncateUtf8(redact(node.prompt), MAX_PROMPT_BYTES).text;
+    if (node.approach_angle !== undefined) node.approach_angle = redact(node.approach_angle);
     if (node.acceptance !== undefined) node.acceptance = node.acceptance.map(redact);
     if (node.scope !== undefined) node.scope = node.scope.map(redact);
     if (node.state.blocked_reason !== undefined) node.state.blocked_reason = redact(node.state.blocked_reason);
+    if (node.state.skip_reason !== undefined) {
+      node.state.skip_reason = truncateUtf8(redact(node.state.skip_reason), MAX_SKIP_REASON_BYTES).text;
+    }
     if (node.state.touched_paths !== undefined) {
       node.state.touched_paths = node.state.touched_paths.slice(0, MAX_NODE_TOUCHED_PATHS).map(redact);
     }
@@ -444,6 +768,7 @@ function sanitizePlan(record: PersistedPlanRecord, extraSecrets: string[]): Pers
   }
   for (const entry of plan.integrations ?? []) {
     if (entry.path !== undefined) entry.path = redact(entry.path);
+    if (entry.verification?.summary !== undefined) entry.verification.summary = redact(entry.verification.summary);
   }
   return plan;
 }
@@ -499,6 +824,17 @@ async function isRealDirectory(path: string): Promise<boolean> {
   }
 }
 
+/** Size of a regular file at `path`; 0 for a missing file, a symlink or anything that is not a regular file. */
+async function regularFileSize(path: string): Promise<number> {
+  try {
+    const info = await lstat(path);
+    return info.isFile() ? info.size : 0;
+  } catch (error) {
+    if (missing(error)) return 0;
+    throw error;
+  }
+}
+
 /**
  * False only when nothing is at `path` (`ENOENT`); true for a real directory. A symlink, a regular file or anything else in its
  * place throws: a ledger directory that was replaced is never silently read as empty.
@@ -548,7 +884,7 @@ export async function syncDirectory(path: string, platform: NodeJS.Platform = pr
 }
 
 /** Owner record of a ledger lock file. `host_id`, `thread_id` and `process_origin` are absent in locks of older versions. */
-interface PlanLockOwner { pid?: number; token?: string; host_id?: string; thread_id?: number; process_origin?: number }
+export interface PlanLockOwner { pid?: number; token?: string; host_id?: string; thread_id?: number; process_origin?: number }
 
 /** What a lock file is, read without following links: its identity, age, and owner (undefined when unreadable). */
 interface PlanLockSnapshot { dev: number; ino: number; mtimeMs: number; owner?: PlanLockOwner }
@@ -612,7 +948,7 @@ async function readPlanLock(path: string): Promise<PlanLockSnapshot | undefined>
 }
 
 /** True only when the owner is proven gone: it ran on this host and its PID is gone, or it was an earlier process with our PID. */
-function lockOwnerIsDead(owner: PlanLockOwner & { pid: number }): boolean {
+export function lockOwnerIsDead(owner: PlanLockOwner & { pid: number }): boolean {
   // Another host's PID proves nothing here; a lock without a host was written by an older version on this host.
   if (owner.host_id !== undefined && owner.host_id !== currentHostId()) return false;
   if (owner.pid === process.pid) {
@@ -847,6 +1183,613 @@ export async function withLedgerFileLock<T>(
   }
 }
 
+/** Suffix of the interprocess lock that serializes every read-modify-append and delete of one plan's event journal. */
+const EVENTS_LOCK_SUFFIX = ".events" + LOCK_SUFFIX;
+
+/**
+ * Runs `action` while holding `<plansDir>/.locks/<planId>.events.lock`, the interprocess lock of one plan's event journal, so two
+ * server processes can never race on its sequence numbers, byte cap or truncation sentinel (nor on its deletion). The plan ledger's
+ * own lock is a different file: taking both is allowed, always the plan lock first.
+ */
+export async function withPlanEventsLock<T>(plansDir: string, planId: string, waitMs: number, action: () => Promise<T>): Promise<T> {
+  assertPlanId(planId);
+  const dir = resolve(plansDir);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (!(await isRealDirectory(dir))) throw new Error("Plan ledger directory must be a real directory.");
+  const locksDir = join(dir, LOCKS_DIR_NAME);
+  await mkdir(locksDir, { mode: 0o700 }).catch((error: unknown) => {
+    if (!hasCode(error, "EEXIST")) throw error;
+  });
+  if (!(await isRealDirectory(locksDir))) throw new Error("Plan ledger lock directory must be a real directory.");
+  return withLedgerFileLock(join(locksDir, planId + EVENTS_LOCK_SUFFIX), waitMs, `plan event log lock of plan ${planId}`, action);
+}
+
+/** Error codes that only say the provider throttled the call: they never count toward the consecutive-failure breaker. */
+export const THROTTLE_ERROR_CODES = new Set<string>(["RATE_LIMITED", "PROVIDER_OVERLOADED", "QUOTA_EXCEEDED"]);
+/** Directory under the plans directory that holds one `<plan_id>.jsonl` event log per plan. */
+export const PLAN_EVENTS_DIR_NAME = "events";
+const PLAN_EVENTS_SUFFIX = ".jsonl";
+/** Newest admitted and counted job IDs kept for idempotency; bounds the plan file. */
+const MAX_BUDGET_JOB_IDS = 2_000;
+/** Newest failing job IDs kept for the halt report. */
+const MAX_RECENT_FAILURE_JOB_IDS = 20;
+const TERMINAL_STATUSES = new Set<JobStatus>(["completed", "failed", "timed_out", "cancelled"]);
+
+export function emptyBudgetUsage(): LedgerBudgetUsage {
+  return {
+    admitted_jobs: 0, admitted_job_ids: [], counted_job_ids: [], output_tokens: 0, cost_usd: 0, jobs_with_cost: 0,
+    jobs_without_cost: 0, consecutive_failures: 0, recent_failure_job_ids: [],
+  };
+}
+
+/** Aggregate ceilings: a sum that would pass them is clamped, so counters stay finite and exactly representable. */
+export const MAX_AGGREGATE_COST_USD = 1e9;
+export const MAX_AGGREGATE_OUTPUT_TOKENS = 1e12;
+const MICRO_USD_PER_USD = 1_000_000;
+/** Newest `client_request_id` mappings kept for cross-process idempotency. */
+const MAX_BUDGET_REQUEST_IDS = 256;
+/** Request IDs longer than this are stored as their SHA-256 digest. */
+const MAX_REQUEST_KEY_LENGTH = 128;
+
+/** Whole microdollars of `usd` (non-finite and negative amounts count as 0, huge ones are clamped to the aggregate ceiling). */
+export function toMicroUsd(usd: number): number {
+  if (!Number.isFinite(usd) || usd <= 0) return 0;
+  return Math.round(Math.min(usd, MAX_AGGREGATE_COST_USD) * MICRO_USD_PER_USD);
+}
+
+export function fromMicroUsd(micro: number): number {
+  return micro / MICRO_USD_PER_USD;
+}
+
+/** `current + add` in exact integer microdollars, clamped to `MAX_AGGREGATE_COST_USD`: ten times 0.1 is exactly 1. */
+function addCostUsd(current: number, add: number): number {
+  const sumMicro = toMicroUsd(current) + toMicroUsd(add);
+  return fromMicroUsd(Math.min(sumMicro, toMicroUsd(MAX_AGGREGATE_COST_USD)));
+}
+
+function addOutputTokens(current: number, add: number): number {
+  const sum = current + add;
+  return Number.isFinite(sum) ? Math.min(sum, MAX_AGGREGATE_OUTPUT_TOKENS) : MAX_AGGREGATE_OUTPUT_TOKENS;
+}
+
+function requestKey(clientRequestId: string): string {
+  return clientRequestId.length <= MAX_REQUEST_KEY_LENGTH
+    ? clientRequestId : `sha256:${createHash("sha256").update(clientRequestId).digest("hex")}`;
+}
+
+/** Own-property read of a keyed record (job and request IDs are opaque keys, `__proto__` included). */
+function ownValue(record: Record<string, string> | undefined, key: string): string | undefined {
+  return record !== undefined && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+function setOwn<T>(record: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(record, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/** The job and fingerprint of an admitted request entry, whether stored as a legacy bare job ID or as an `AdmittedRequest`. */
+function admittedRequestOf(entry: string | AdmittedRequest | undefined): AdmittedRequest | undefined {
+  if (entry === undefined) return undefined;
+  return typeof entry === "string" ? { job_id: entry } : entry;
+}
+
+/**
+ * Halts `plan`: pauses auto-advance and records whether the halt caused that pause. A plan that was already paused (manually) keeps
+ * `paused_by_halt: false`, so lifting the halt later never clears a pause the user set.
+ */
+function haltPlan(plan: PersistedPlanRecord, halt: PlanHaltState): void {
+  plan.paused_by_halt = plan.auto_advance_paused !== true;
+  plan.auto_advance_paused = true;
+  plan.halt_state = halt;
+}
+
+function isActiveLimit(value: number | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function activeBudgetLimits(policy: PlanBudgetPolicy): PlanBudgetStatus["limits"] {
+  return {
+    ...(isActiveLimit(policy.max_jobs) ? { max_jobs: policy.max_jobs } : {}),
+    ...(isActiveLimit(policy.max_wall_clock_sec) ? { max_wall_clock_sec: policy.max_wall_clock_sec } : {}),
+    ...(isActiveLimit(policy.max_output_tokens) ? { max_output_tokens: policy.max_output_tokens } : {}),
+    ...(isActiveLimit(policy.max_cost_usd) ? { max_cost_usd: policy.max_cost_usd } : {}),
+  };
+}
+
+function costCoverageOf(withCost: number, withoutCost: number): CostCoverage {
+  if (withCost + withoutCost === 0 || withoutCost === 0) return "complete";
+  return withCost === 0 ? "none" : "partial";
+}
+
+/**
+ * Where a plan stands against its budget, or undefined when it has none (no policy or no active limit). The state follows the
+ * highest used/limit ratio across the active limits: `exhausted` from 1, `wind_down` from the policy's ratio. Wall clock runs
+ * from the first admitted job. `cost_coverage` says how much of the spend the CLIs reported: cost is best effort.
+ * `token_coverage` says the same for `usage.output_tokens`.
+ */
+export function evaluatePlanBudget(
+  plan: Pick<PersistedPlanRecord, "budget_policy" | "budget_usage">, nowMs: number = Date.now(),
+): PlanBudgetStatus | undefined {
+  const policy = plan.budget_policy;
+  if (!policy) return undefined;
+  const limits = activeBudgetLimits(policy);
+  if (Object.keys(limits).length === 0) return undefined;
+  const usage = plan.budget_usage;
+  const firstAdmittedMs = usage?.first_admitted_at ? Date.parse(usage.first_admitted_at) : Number.NaN;
+  const used = {
+    jobs: usage?.admitted_jobs ?? 0,
+    wall_clock_sec: Number.isFinite(firstAdmittedMs) ? Math.max(0, (nowMs - firstAdmittedMs) / 1000) : 0,
+    output_tokens: usage?.output_tokens ?? 0,
+    cost_usd: fromMicroUsd(toMicroUsd(usage?.cost_usd ?? 0)),
+  };
+  const checks: Array<[PlanBudgetMetric, number | undefined]> = [
+    ["jobs", limits.max_jobs], ["wall_clock_sec", limits.max_wall_clock_sec],
+    ["output_tokens", limits.max_output_tokens], ["cost_usd", limits.max_cost_usd],
+  ];
+  let maxRatio = 0;
+  let triggeringMetric: PlanBudgetMetric | undefined;
+  for (const [metric, limit] of checks) {
+    if (limit === undefined) continue;
+    // Cost is compared as whole microdollars, so a sum of exact cents never lands a hair below its cap.
+    const ratio = metric === "cost_usd"
+      ? toMicroUsd(used.cost_usd) / Math.max(1, toMicroUsd(limit))
+      : used[metric] / limit;
+    if (ratio > maxRatio) {
+      maxRatio = ratio;
+      triggeringMetric = metric;
+    }
+  }
+  const state: PlanBudgetState = maxRatio >= 1 ? "exhausted" : maxRatio >= policy.wind_down_ratio ? "wind_down" : "ok";
+  const jobsWithCost = usage?.jobs_with_cost ?? 0;
+  const jobsWithoutCost = usage?.jobs_without_cost ?? 0;
+  const jobsWithTokens = usage?.jobs_with_output_tokens ?? 0;
+  const jobsWithoutTokens = usage?.jobs_without_output_tokens ?? 0;
+  return {
+    state, limits, wind_down_ratio: policy.wind_down_ratio, used, max_ratio: maxRatio,
+    ...(triggeringMetric !== undefined ? { triggering_metric: triggeringMetric } : {}),
+    cost_coverage: costCoverageOf(jobsWithCost, jobsWithoutCost),
+    jobs_with_cost: jobsWithCost, jobs_without_cost: jobsWithoutCost,
+    token_coverage: costCoverageOf(jobsWithTokens, jobsWithoutTokens),
+    jobs_with_output_tokens: jobsWithTokens, jobs_without_output_tokens: jobsWithoutTokens,
+  };
+}
+
+function budgetExhaustedHalt(budget: PlanBudgetStatus, nowMs: number): PlanHaltState {
+  const metric = budget.triggering_metric;
+  const detail = metric === undefined ? "a limit was reached" : `${metric} used ${budget.used[metric]} of ${budget.limits[BUDGET_LIMIT_KEYS[metric]]}`;
+  return {
+    reason: "budget_exhausted",
+    message: `Plan budget exhausted (${detail}); no new work is started until the user decides how to continue.`,
+    ...(metric !== undefined ? { triggering_metric: metric } : {}),
+    halted_at: new Date(nowMs).toISOString(), next_step: "ask_user",
+  };
+}
+
+const BUDGET_LIMIT_KEYS = {
+  jobs: "max_jobs", wall_clock_sec: "max_wall_clock_sec", output_tokens: "max_output_tokens", cost_usd: "max_cost_usd",
+} as const satisfies Record<PlanBudgetMetric, keyof PlanBudgetStatus["limits"]>;
+
+function appendBounded(list: string[], value: string, max: number): string[] {
+  const next = [...list, value];
+  return next.length > max ? next.slice(next.length - max) : next;
+}
+
+/**
+ * Keeps the per-job admission records exactly as bounded as `admitted_job_ids`, and the request-ID map to the newest
+ * `MAX_BUDGET_REQUEST_IDS` admissions (a request ID lives and dies with the job it admitted, so no insertion order is needed).
+ */
+function boundAdmissionBookkeeping(usage: LedgerBudgetUsage): void {
+  const admitted = new Set(usage.admitted_job_ids);
+  if (usage.admitted_timestamps !== undefined) {
+    for (const key of Object.keys(usage.admitted_timestamps)) if (!admitted.has(key)) delete usage.admitted_timestamps[key];
+  }
+  if (usage.admitted_request_ids !== undefined) {
+    const recent = new Set(usage.admitted_job_ids.slice(-MAX_BUDGET_REQUEST_IDS));
+    for (const key of Object.keys(usage.admitted_request_ids)) {
+      const jobId = admittedRequestOf(usage.admitted_request_ids[key])?.job_id;
+      if (jobId === undefined || !recent.has(jobId)) delete usage.admitted_request_ids[key];
+    }
+  }
+}
+
+/**
+ * Takes the admission of `jobId` out of the plan's budget bookkeeping, in the caller's locked write: its count, its admission
+ * time and every `client_request_id` it was admitted under. The wall clock moves to the earliest admission that still stands,
+ * and a `budget_exhausted` halt that only this admission caused (the jobs limit it filled) is lifted. Auto-advance is un-paused
+ * only when that halt itself caused the pause (`paused_by_halt`): a pause the user set independently stays. Returns undefined
+ * (nothing changed) when the job holds no admission.
+ */
+function releaseBudgetAdmission(plan: PersistedPlanRecord, jobId: string): PlanAdmissionRollbackResult | undefined {
+  const usage = plan.budget_usage;
+  if (!usage || !usage.admitted_job_ids.includes(jobId)) return undefined;
+  const timestamps = usage.admitted_timestamps;
+  const admittedAt = ownValue(timestamps, jobId);
+  const startedClock = usage.first_admitted_job_id === jobId ||
+    (usage.first_admitted_job_id === undefined && admittedAt !== undefined && admittedAt === usage.first_admitted_at);
+  usage.admitted_job_ids = usage.admitted_job_ids.filter((id) => id !== jobId);
+  usage.admitted_jobs = Math.max(0, usage.admitted_jobs - 1);
+  if (timestamps !== undefined) delete timestamps[jobId];
+  const requestIds = usage.admitted_request_ids;
+  if (requestIds !== undefined) {
+    for (const key of Object.keys(requestIds)) if (admittedRequestOf(requestIds[key])?.job_id === jobId) delete requestIds[key];
+  }
+  if (usage.admitted_jobs === 0) {
+    delete usage.first_admitted_at;
+    delete usage.first_admitted_job_id;
+  } else if (startedClock) {
+    // The wall clock starts at the first admission that still stands.
+    let earliest: { id: string; at: string; time: number } | undefined;
+    for (const id of usage.admitted_job_ids) {
+      const at = ownValue(timestamps, id);
+      const time = timestamp(at);
+      if (at !== undefined && time !== undefined && (earliest === undefined || time < earliest.time)) earliest = { id, at, time };
+    }
+    if (earliest) {
+      usage.first_admitted_at = earliest.at;
+      usage.first_admitted_job_id = earliest.id;
+    } else {
+      // Legacy bookkeeping without per-job times: the recorded start stays the best remaining evidence.
+      delete usage.first_admitted_job_id;
+    }
+  }
+  const halt = plan.halt_state;
+  const maxJobs = plan.budget_policy?.max_jobs;
+  const clearedHalt = halt?.reason === "budget_exhausted" && halt.triggering_metric === "jobs" && maxJobs !== undefined &&
+    usage.admitted_jobs < maxJobs && evaluatePlanBudget(plan)?.state !== "exhausted";
+  let restoredAutoAdvance = false;
+  if (clearedHalt) {
+    delete plan.halt_state;
+    // Only a pause the halt itself caused is lifted; a manual pause (or a legacy plan without the marker) stays.
+    if (plan.paused_by_halt === true) {
+      plan.auto_advance_paused = false;
+      restoredAutoAdvance = true;
+    }
+    delete plan.paused_by_halt;
+  }
+  return { cleared_halt: clearedHalt, restored_auto_advance: restoredAutoAdvance };
+}
+
+/** What `reserveNodeReroute` needs to spend one reroute of a node. */
+export interface NodeRerouteOptions {
+  /** The job the reroute is admitted as; the node is marked queued on it. */
+  jobId: string;
+  /** `defaults.max_node_reroutes`; 0 refuses every reroute. */
+  maxReroutes: number;
+  /** The failed attempt being rerouted, as the caller judged it; `undefined` for a node that never started an attempt. */
+  expectedLatestJobId?: string;
+  /** The route that failed; remembered in the node's `failed_routes`. */
+  failedRoute?: FailedRoute;
+  /**
+   * The route the rerouted attempt runs on. It replaces the node's saved route in the same write, for a caller reroute and an
+   * auto_advance reroute alike, so the plan always says where each node really runs (a tournament judges its diversity on it).
+   */
+  route?: { harness: string; model: string; effort: string };
+  /** The caller's idempotency key and the fingerprint of its payload (caller reroutes only). */
+  clientRequestId?: string;
+  requestFingerprint?: string;
+  /** The MCP tightening the rerouted attempt runs under, persisted with the reservation. */
+  mcp?: NodeMcpRecord;
+  /** Who reserves; defaults to this process. */
+  owner?: NodeReservationOwner;
+}
+
+/** The MCP tightening an attempt is admitted under, written in the same locked write that marks its node queued. */
+export interface NodeMcpRecord {
+  /** Stored on the node as its latest attempt's tightening; an empty object records "no restriction". */
+  node: PersistedMcpTightening;
+  /** Folds the attempt's tightening into the plan's own (tightest wins); it must never return a wider value than it was given. */
+  foldIntoPlan?: (current: PersistedMcpTightening | undefined) => PersistedMcpTightening | undefined;
+}
+
+/** What `releaseNodeReroute` restores: the node's state and saved route from before the reservation. */
+export interface NodeRerouteSnapshot {
+  state: PlanNodeState;
+  route: Pick<PersistedPlanNode, "harness" | "model" | "effort" | "selection_source">;
+}
+
+/** What `reserveNodeAdmission` needs to mark a node queued on an ordinary (not rerouted) attempt. */
+export interface NodeAdmissionOptions {
+  jobId: string;
+  /** Refusal reroutes this process already counted for the subtask; the larger of it and the stored count is kept. */
+  refusalReroutes?: number;
+  mcp?: NodeMcpRecord;
+  /** Who reserves; defaults to this process. */
+  owner?: NodeReservationOwner;
+  /**
+   * An explicit `fresh: true` start may run beside the attempt that is already RUNNING on the node (it is the caller's deliberate
+   * parallel run); it still never replaces an attempt that is only queued or being admitted, whose reservation it would overwrite.
+   */
+  supersedeRunning?: boolean;
+}
+
+/**
+ * Outcome of `reserveNodeAdmission`: the node is queued on the job, or the plan does not track it, or it is skipped, or another
+ * job's reservation still holds it (`active`).
+ */
+export type NodeAdmissionReservation =
+  | { ok: true; snapshot: PlanNodeState; plan_mcp_tightening?: PersistedMcpTightening; integration_gated: boolean }
+  | { ok: false; reason: "plan_missing" | "unknown_node" }
+  | { ok: false; reason: "skipped"; state: PlanNodeState }
+  | { ok: false; reason: "active"; job_id: string };
+
+/** A queued reservation whose owning process is provably gone; see `deadNodeReservations`. */
+export interface DeadNodeReservation {
+  subtask_id: string;
+  job_id: string;
+  kind: NodeReservation["kind"];
+}
+
+/** Outcome of `rollbackDeadNodeReservation`; the halt fields say what giving the dead job's budget admission back lifted. */
+export interface DeadReservationRollbackResult extends PlanAdmissionRollbackResult {
+  /** The node went back to its state from before the dead reservation. */
+  rolled_back: boolean;
+  /** The dead job had a place in the plan budget (and maybe a `client_request_id`), given back in the same write. */
+  admission_released: boolean;
+}
+
+/** Outcome of `reserveNodeReroute`: the spent slot, or why nothing was spent. */
+export type NodeRerouteReservation =
+  | {
+    ok: true; reroutes_used: number; max_reroutes: number; snapshot: NodeRerouteSnapshot; plan_mcp_tightening?: PersistedMcpTightening;
+    /** Whether an integration gate of the plan binds the node's result (see `JobRecord.integration_gated`). */
+    integration_gated: boolean;
+  }
+  | { ok: false; reason: "plan_missing" | "unknown_node" | "skipped" | "completed" | "active" | "state_changed" }
+  /** The new route would put two candidates of the node's tournament on one model (see `tournamentModelClash`). */
+  | { ok: false; reason: "tournament_diversity" }
+  | { ok: false; reason: "limit"; reroutes_used: number }
+  /** The `client_request_id` was already admitted as `job_id`: with the same payload (`replay`) or a different one. */
+  | { ok: false; reason: "replay" | "idempotency_conflict"; job_id: string };
+
+/** Why a node may not be skipped whatever its state: only an optional readonly leaf outside every integration gate may. */
+export type SkipIneligibility = "not_optional" | "write_node" | "judge" | "tournament_participant" | "has_dependents" | "required_gate";
+
+/** Outcome of `skipNode`. */
+export type NodeSkipResult =
+  | { ok: true; already_skipped: boolean; skip_reason: string; skipped_at: string }
+  | { ok: false; reason: "plan_missing" | "unknown_node" | "completed" | SkipIneligibility }
+  | { ok: false; reason: "active"; job_id?: string };
+
+/**
+ * Whether a caller reroute's `client_request_id` was already admitted on this node: as the same request (`replay`) or with a
+ * different payload (`idempotency_conflict`). A missing fingerprint on either side counts as the same request.
+ */
+export function nodeRerouteReplay(
+  state: PlanNodeState, clientRequestId: string | undefined, fingerprint: string | undefined,
+): { kind: "replay" | "idempotency_conflict"; job_id: string } | undefined {
+  const requests = state.reroute_requests;
+  if (clientRequestId === undefined || requests === undefined || !Object.hasOwn(requests, clientRequestId)) return undefined;
+  const admitted = requests[clientRequestId];
+  const samePayload = admitted.fingerprint === undefined || fingerprint === undefined || admitted.fingerprint === fingerprint;
+  return { kind: samePayload ? "replay" : "idempotency_conflict", job_id: admitted.job_id };
+}
+
+/**
+ * Whether integrating the result of `subtaskId` is bound to a gate of the plan: a required review or judge, or a tournament the
+ * node takes part in. Judged like the integration itself does (the manifest, else derived as for a write node).
+ */
+function nodeIntegrationGated(plan: PersistedPlanRecord, subtaskId: string): boolean {
+  const node = plan.nodes[subtaskId];
+  const manifest = effectiveIntegrationGates(plan);
+  const gates = Object.hasOwn(manifest.by_writer, subtaskId) ? manifest.by_writer[subtaskId]
+    : deriveIntegrationGates({ ...plan.nodes, [subtaskId]: { ...node, mode: "write" } }, plan.node_order).by_writer[subtaskId];
+  return (gates?.required_reviews.length ?? 0) > 0 || (gates?.required_judges.length ?? 0) > 0 || gates?.tournament_group !== undefined ||
+    node.tournament_group !== undefined || node.candidate_index !== undefined;
+}
+
+/** This process as a durable owner (of a node reservation or a checkout writer lease): the same identity a plan lock records. */
+export function currentReservationOwner(): NodeReservationOwner {
+  return { pid: process.pid, host_id: currentHostId(), thread_id: threadId, process_origin: PROCESS_ORIGIN };
+}
+
+/** A node's state without its reservation or active-attempt marker: what a reservation keeps to restore, and what a settled node carries. */
+function withoutReservation(state: PlanNodeState): PlanNodeState {
+  const { reservation: _reservation, active_attempt: _active, ...settled } = state;
+  return settled;
+}
+
+/**
+ * The marker a node's ownership carries after a write: a reservation that moved on to `running` on its own job hands its owner
+ * over as the active attempt; a running attempt keeps the marker it has; anything else (queued without a reservation, terminal,
+ * replaced) carries none.
+ */
+function settledOwnership(state: PlanNodeState): PlanNodeState {
+  const { reservation, active_attempt: active, ...rest } = state;
+  if (liveReservation(state) !== undefined) return { ...rest, ...(reservation !== undefined ? { reservation } : {}) };
+  if (state.status !== "running" || state.latest_job_id === undefined) return rest;
+  if (reservation?.job_id === state.latest_job_id) return { ...rest, active_attempt: ownerOf(reservation) };
+  return active?.job_id === state.latest_job_id ? { ...rest, active_attempt: active } : rest;
+}
+
+/** The owner a reservation names, as the active-attempt marker keeps it. */
+function ownerOf(reservation: NodeReservation): NodeActiveAttempt {
+  return {
+    job_id: reservation.job_id, pid: reservation.pid, host_id: reservation.host_id,
+    ...(reservation.thread_id !== undefined ? { thread_id: reservation.thread_id } : {}),
+    ...(reservation.process_origin !== undefined ? { process_origin: reservation.process_origin } : {}),
+  };
+}
+
+/**
+ * The owner of the attempt that still holds the node: the reservation it is queued on, or the active attempt it is running on.
+ * Undefined for a settled node, and for a running node whose attempt was never reserved (written before ownership was kept):
+ * its owner is unknown, so nothing is held against.
+ */
+function activeAttemptOf(state: PlanNodeState): NodeActiveAttempt | undefined {
+  const reservation = liveReservation(state);
+  if (reservation !== undefined) return ownerOf(reservation);
+  const active = state.active_attempt;
+  return state.status === "running" && active !== undefined && active.job_id === state.latest_job_id ? active : undefined;
+}
+
+/** The reservation a node is still queued on, or undefined once its job moved on (running, terminal, or replaced). */
+function liveReservation(state: PlanNodeState): NodeReservation | undefined {
+  const reservation = state.reservation;
+  return reservation !== undefined && state.status === "queued" && state.latest_job_id === reservation.job_id ? reservation : undefined;
+}
+
+/**
+ * The attempt of another job that still holds the node: queued on its reservation, or running on its active-attempt marker, with
+ * an owner that is not proven gone. While it stands, no second attempt reserves the node: one node never carries two pre-job
+ * reservations, a release restores exactly what one reservation replaced, and no second attempt starts on a node by accident (the
+ * `queued -> running` move keeps the owner, so a running attempt holds the node as a queued one does; only an explicit `fresh`
+ * start may run beside a RUNNING attempt, see `NodeAdmissionOptions.supersedeRunning`). A dead owner's attempt
+ * holds nothing (`deadNodeReservations` lists a queued one for rollback; a dead running one is replaced by the new attempt).
+ */
+function heldByAnotherJob(state: PlanNodeState, jobId: string): NodeActiveAttempt | undefined {
+  const held = activeAttemptOf(state);
+  return held !== undefined && held.job_id !== jobId && !lockOwnerIsDead(held) ? held : undefined;
+}
+
+/**
+ * Whether moving tournament candidate `node` to `modelId` would run two candidates of its tournament on one model. Siblings are
+ * compared on their saved route, which every reroute rewrites, so it is the route each one really runs on. A tournament whose
+ * candidates already shared the node's model is left alone: the move does not make it worse.
+ */
+export function tournamentModelClash(nodes: Readonly<Record<string, PersistedPlanNode>>, node: PersistedPlanNode, modelId: string): boolean {
+  if (node.tournament_group === undefined || node.candidate_index === undefined) return false;
+  const siblings = Object.values(nodes).filter((other) =>
+    other.id !== node.id && other.tournament_group === node.tournament_group && other.candidate_index !== undefined);
+  return siblings.every((other) => other.model !== node.model) && siblings.some((other) => other.model === modelId);
+}
+
+/** Builds the marker a reservation leaves on the node it queues. */
+function nodeReservation(
+  kind: NodeReservation["kind"], jobId: string, owner: NodeReservationOwner | undefined, previous: PlanNodeState,
+  previousRoute?: NodeReservation["previous_route"],
+): NodeReservation {
+  return {
+    job_id: jobId, kind, ...(owner ?? currentReservationOwner()), reserved_at: new Date().toISOString(),
+    previous_state: structuredClone(withoutReservation(previous)),
+    ...(previousRoute !== undefined ? { previous_route: previousRoute } : {}),
+  };
+}
+
+/** Applies an attempt's MCP record under the plan lock: the node keeps its own tightening, the plan's only ever narrows. */
+function applyMcpRecord(plan: PersistedPlanRecord, mcp: NodeMcpRecord | undefined): PersistedMcpTightening | undefined {
+  if (mcp?.foldIntoPlan) {
+    const folded = mcp.foldIntoPlan(plan.mcp_tightening ? structuredClone(plan.mcp_tightening) : undefined);
+    if (folded !== undefined) plan.mcp_tightening = structuredClone(folded);
+  }
+  return plan.mcp_tightening ? structuredClone(plan.mcp_tightening) : undefined;
+}
+
+/**
+ * Puts a node back as it was before a reservation queued it: its state, and the saved route a reroute rewrote. A reservation
+ * that `state` itself carries (a dead owner's, which the released one had replaced) comes back with it, so it can still be
+ * rolled back; `writePlan` drops it when the node is no longer queued on it.
+ */
+function restoreReservedNode(node: PersistedPlanNode, state: PlanNodeState, route: NodeReservation["previous_route"]): void {
+  node.state = structuredClone(state);
+  if (route === undefined) return;
+  node.harness = route.harness;
+  node.model = route.model;
+  node.effort = route.effort;
+  if (route.selection_source !== undefined) node.selection_source = route.selection_source;
+  else delete node.selection_source;
+}
+
+function withFailedRoute(routes: FailedRoute[] | undefined, failed: FailedRoute | undefined): FailedRoute[] | undefined {
+  if (failed === undefined) return routes;
+  const others = (routes ?? []).filter((route) => route.harness !== failed.harness || route.model !== failed.model);
+  return [...others, failed].slice(-MAX_NODE_FAILED_ROUTES);
+}
+
+function withRerouteRequest(
+  requests: Record<string, NodeRerouteRequest> | undefined,
+  { clientRequestId, requestFingerprint, jobId }: NodeRerouteOptions,
+): Record<string, NodeRerouteRequest> | undefined {
+  if (clientRequestId === undefined) return requests;
+  // Request IDs are opaque keys (including JavaScript property names); insertion order is the admission order.
+  const kept = Object.entries(requests ?? {}).filter(([id]) => id !== clientRequestId).slice(-(MAX_NODE_REROUTE_REQUESTS - 1));
+  const next: Record<string, NodeRerouteRequest> = Object.create(null);
+  for (const [id, entry] of kept) setOwn(next, id, entry);
+  setOwn(next, clientRequestId, { job_id: jobId, ...(requestFingerprint !== undefined ? { fingerprint: requestFingerprint } : {}) });
+  return next;
+}
+
+/** Why `node` can never be skipped, or `undefined` when its definition allows it (its state is judged separately). */
+function skipIneligibility(plan: PersistedPlanRecord, node: PersistedPlanNode): SkipIneligibility | undefined {
+  if (node.optional !== true) return "not_optional";
+  if (node.mode !== "readonly") return "write_node";
+  if (isJudgeNode(node)) return "judge";
+  if (node.tournament_group !== undefined || node.candidate_index !== undefined) return "tournament_participant";
+  const hasDependents = Object.values(plan.nodes).some((other) => other.id !== node.id && producersOf(other).includes(node.id));
+  if (hasDependents) return "has_dependents";
+  const gated = Object.values(effectiveIntegrationGates(plan).by_writer).some((gates) =>
+    gates.required_reviews.includes(node.id) || gates.required_judges.includes(node.id));
+  return gated ? "required_gate" : undefined;
+}
+
+/** Outcome of `reservePlanAdmission`: admitted (possibly again), or refused with the reason and the evidence behind it. */
+export type PlanAdmissionResult =
+  | {
+    allowed: true; already_counted: boolean; budget?: PlanBudgetStatus; entered_wind_down: boolean;
+    /** Set when a `client_request_id` was already admitted: the job that admission counted. */
+    existing_job_id?: string;
+  }
+  | {
+    allowed: false; reason: "plan_halted" | "budget_exhausted" | "budget_wind_down" | "plan_missing" | "idempotency_conflict";
+    halt_state?: PlanHaltState; budget?: PlanBudgetStatus;
+    /** `idempotency_conflict`: the job the reused `client_request_id` was first admitted for. */
+    existing_job_id?: string;
+  };
+
+/** Outcome of `recordPlanTerminalUsage`. */
+export interface PlanTerminalUsageResult {
+  budget?: PlanBudgetStatus;
+  halt_state?: PlanHaltState;
+  newly_halted: boolean;
+  entered_wind_down: boolean;
+}
+
+export interface PlanAdmissionOptions {
+  jobId: string;
+  /** The job continues work a node already started (a repair or retry): wind-down never refuses it. */
+  isContinuation?: boolean;
+  /** The job starts a node that has never been started. */
+  isNewNode?: boolean;
+  /** Refuse brand-new nodes once the plan is in wind-down (`launch: "ready"` and `auto_advance`). */
+  respectWindDown?: boolean;
+  /** The caller's idempotency key: a retry that carries it (even in another process) is never counted twice. */
+  clientRequestId?: string;
+  /**
+   * Fingerprint of the request payload behind `clientRequestId`. A retry that reuses the ID with a different fingerprint is refused
+   * with `idempotency_conflict` instead of being counted as the same request.
+   */
+  requestFingerprint?: string;
+  /** Test clock; by default the time is sampled inside the ledger lock. */
+  nowMs?: number;
+}
+
+/** Result of `rollbackPlanAdmission`: what the rollback lifted. Callers that only need the rollback may ignore it. */
+export interface PlanAdmissionRollbackResult {
+  /** A `budget_exhausted` halt that only the given-back admission caused was lifted. */
+  cleared_halt: boolean;
+  /** The lifted halt had also paused auto-advance and that pause was undone (an independent manual pause is never undone). */
+  restored_auto_advance: boolean;
+}
+
+export interface PlanTerminalUsageOptions {
+  jobId: string;
+  status: JobStatus;
+  errorCode?: string;
+  outputTokens?: number;
+  costUsd?: number;
+  /** Test clock; by default the time is sampled inside the ledger lock. */
+  nowMs?: number;
+}
+
+/** Guards `recordNodeVerification`: the write is a no-op when the node moved on from the attempt that was verified. */
+export interface NodeVerificationGuard {
+  expectedJobId?: string;
+  expectedCommit?: string;
+  /**
+   * When the evidence was recorded (ISO-8601). Under the ledger lock a write whose `recordedAt` is strictly OLDER than the node's
+   * `verification_recorded_at` is refused, so two verifications of one attempt never land in the order they finished writing.
+   */
+  recordedAt?: string;
+}
+
 export interface PlanLedgerOptions {
   /** How long a write waits for another process's lock on the same plan before it fails; defaults to 10 seconds. */
   lockWaitMs?: number;
@@ -913,6 +1856,11 @@ export class PlanLedger {
   /** Sanitizes the record and writes it; the caller holds `exclusive` for the plan. */
   private async writePlan(record: PersistedPlanRecord, extraSecrets: string[]): Promise<PersistedPlanRecord> {
     const plan = sanitizePlan(record, extraSecrets);
+    // A reservation lasts only while its node is still queued on the reserving job; once that job runs, its owner stays as the
+    // node's active attempt until the attempt settles; any other write of the node ends both.
+    for (const node of Object.values(plan.nodes)) {
+      if (node.state.reservation !== undefined || node.state.active_attempt !== undefined) node.state = settledOwnership(node.state);
+    }
     await this.writeContent(plan.plan_id, validateSerializedPlanSize(plan));
     return plan;
   }
@@ -989,8 +1937,10 @@ export class PlanLedger {
    * `EIO`, `EMFILE`, a symlink or non-file in its place, an oversized, changing, unparsable or invalid record), so a caller that must
    * never mistake an unreadable plan for an absent one (giving back a review-round hold) keeps its retry state instead.
    */
-  private async loadPlanStrict(planId: string): Promise<PersistedPlanRecord | undefined> {
+  async loadPlanStrict(planId: string): Promise<PersistedPlanRecord | undefined> {
     const path = this.filePath(planId);
+    // A symlink or a file where the plans directory belongs throws (fail closed); a directory that does not exist yet is simply absent.
+    if (!(await this.realDirectoryExists())) return undefined;
     let entry: Stats;
     try {
       entry = await lstat(path);
@@ -1074,8 +2024,9 @@ export class PlanLedger {
     planId: string,
     updater: (plan: PersistedPlanRecord) => PersistedPlanRecord | void,
     extraSecrets: string[] = [],
+    strict = false,
   ): Promise<PersistedPlanRecord | undefined> {
-    return this.updateStoredPlan(planId, updater, extraSecrets, false);
+    return this.updateStoredPlan(planId, updater, extraSecrets, strict);
   }
 
   /**
@@ -1111,6 +2062,8 @@ export class PlanLedger {
     return this.updatePlan(planId, (plan) => {
       const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
       if (!node) throw new Error("Unknown plan subtask ID.");
+      // A skipped node is terminal: a late write of an earlier attempt never revives it.
+      if (node.state.status === "skipped") return;
       const priorJob = latestJobId(node.state);
       const state = { ...node.state, ...edit };
       if (edit.job_ids || edit.latest_job_id) {
@@ -1125,6 +2078,8 @@ export class PlanLedger {
         ...(priorJob !== undefined && nextJob !== priorJob ? {
           latest_job_id: state.latest_job_id, attempts: state.attempts, reroutes: state.reroutes,
           refusal_reroutes: state.refusal_reroutes,
+          ...(state.failed_routes !== undefined ? { failed_routes: state.failed_routes } : {}),
+          ...(state.reroute_requests !== undefined ? { reroute_requests: state.reroute_requests } : {}),
           ...edit,
           job_ids: state.job_ids,
         } : state),
@@ -1152,18 +2107,7 @@ export class PlanLedger {
     if (planId === undefined || subtaskId === undefined || !SAFE_PLAN_ID.test(planId) || record.status !== "failed") return false;
     let changed = false;
     await this.updatePlan(planId, (plan) => {
-      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
-      if (!node) return;
-      // F9 (R2): a newer attempt replacing the node's latest job never traps the interrupted job's review holds: they are given
-      // back before the latest-attempt check (the node itself is left alone).
-      if (latestJobId(node.state) !== record.job_id) {
-        if (releaseJobReviewHolds(plan, record.job_id, maxRounds)) changed = true;
-        return;
-      }
-      if (node.state.status !== undefined && node.state.status !== "queued" && node.state.status !== "running") return;
-      node.state = { ...node.state, status: "failed", updated_at: record.finished_at ?? new Date().toISOString() };
-      releaseJobReviewHolds(plan, record.job_id, maxRounds);
-      changed = true;
+      changed = applyInterruptedJobReconcile(plan, { ...record, plan_id: planId, subtask_id: subtaskId }, maxRounds);
     });
     return changed;
   }
@@ -1275,6 +2219,254 @@ export class PlanLedger {
     });
   }
 
+  /**
+   * Atomically spends one reroute of a logical subtask and marks the node queued on the rerouted job. Manual reroutes (`orch_run`
+   * with `reroute: true`) and auto_advance reroutes share the node's one `reroutes` counter; the check against `maxReroutes` and
+   * the increment happen under the plan's cross-process lock, so concurrent (or restarted) admissions can never spend the last
+   * slot twice. Marking the node queued on `jobId` in the same write makes a second reroute of the same failed attempt see a
+   * changed node. Nothing is written when the reservation is refused; `releaseNodeReroute` undoes a reservation whose admission
+   * failed afterwards.
+   */
+  async reserveNodeReroute(planId: string, subtaskId: string, opts: NodeRerouteOptions): Promise<NodeRerouteReservation> {
+    return this.editPlanLocked<NodeRerouteReservation>(planId, { ok: false, reason: "plan_missing" }, (plan) => {
+      const refuse = (result: NodeRerouteReservation) => ({ result, changed: false });
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      if (!node) return refuse({ ok: false, reason: "unknown_node" });
+      const prior = node.state;
+      const replay = nodeRerouteReplay(prior, opts.clientRequestId, opts.requestFingerprint);
+      if (replay) return refuse({ ok: false, reason: replay.kind, job_id: replay.job_id });
+      if (prior.status === "skipped") return refuse({ ok: false, reason: "skipped" });
+      const priorJob = latestJobId(prior);
+      if (priorJob !== opts.expectedLatestJobId) {
+        // Another attempt replaced the one being rerouted: a live one is still running, a finished one must be judged again.
+        const live = prior.status === "queued" || prior.status === "running";
+        return refuse({ ok: false, reason: live ? "active" : "state_changed" });
+      }
+      if (heldByAnotherJob(prior, opts.jobId)) return refuse({ ok: false, reason: "active" });
+      if (prior.status === "completed") return refuse({ ok: false, reason: "completed" });
+      const used = prior.reroutes ?? 0;
+      if (used >= opts.maxReroutes) return refuse({ ok: false, reason: "limit", reroutes_used: used });
+      // Judged here, under the plan lock, against the routes the siblings hold right now: two candidates that are rerouted at
+      // the same moment can never both be given the same model.
+      if (opts.route !== undefined && tournamentModelClash(plan.nodes, node, opts.route.model)) {
+        return refuse({ ok: false, reason: "tournament_diversity" });
+      }
+      const snapshot: NodeRerouteSnapshot = {
+        state: structuredClone(prior),
+        route: {
+          harness: node.harness, model: node.model, effort: node.effort,
+          ...(node.selection_source !== undefined ? { selection_source: node.selection_source } : {}),
+        },
+      };
+      const failedRoutes = withFailedRoute(prior.failed_routes, opts.failedRoute);
+      const requests = withRerouteRequest(prior.reroute_requests, opts);
+      const planMcp = applyMcpRecord(plan, opts.mcp);
+      // A new attempt keeps the history and counters only, exactly like `updateNode`. The reservation names its owner and what to
+      // restore, so a process that dies before the job's own record exists never strands the node as queued.
+      node.state = {
+        latest_job_id: opts.jobId,
+        job_ids: [...new Set([...(prior.job_ids ?? []), ...(priorJob !== undefined ? [priorJob] : []), opts.jobId])],
+        status: "queued",
+        ...(prior.attempts !== undefined ? { attempts: prior.attempts } : {}),
+        reroutes: used + 1,
+        ...(prior.refusal_reroutes !== undefined ? { refusal_reroutes: prior.refusal_reroutes } : {}),
+        ...(failedRoutes !== undefined ? { failed_routes: failedRoutes } : {}),
+        ...(requests !== undefined ? { reroute_requests: requests } : {}),
+        ...(opts.mcp !== undefined ? { mcp_tightening: structuredClone(opts.mcp.node) } : {}),
+        reservation: nodeReservation("reroute", opts.jobId, opts.owner, prior, snapshot.route),
+        updated_at: new Date().toISOString(),
+      };
+      if (opts.route !== undefined) {
+        node.harness = opts.route.harness;
+        node.model = opts.route.model;
+        node.effort = opts.route.effort;
+        node.selection_source = "reroute";
+      }
+      return {
+        result: {
+          ok: true, reroutes_used: used + 1, max_reroutes: opts.maxReroutes, snapshot,
+          integration_gated: nodeIntegrationGated(plan, subtaskId),
+          ...(planMcp !== undefined ? { plan_mcp_tightening: planMcp } : {}),
+        },
+        changed: true,
+      };
+    });
+  }
+
+  /**
+   * Gives a reserved node reroute back when the admission failed before any job was queued: the node's state and saved route are
+   * restored, so a denied reroute never burns a slot. Nothing happens once another attempt replaced the reserved job.
+   */
+  async releaseNodeReroute(planId: string, subtaskId: string, jobId: string, snapshot: NodeRerouteSnapshot): Promise<void> {
+    await this.editPlanLocked<void>(planId, undefined, (plan) => {
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      if (!node || node.state.latest_job_id !== jobId || node.state.status !== "queued") return { result: undefined, changed: false };
+      restoreReservedNode(node, snapshot.state, snapshot.route);
+      return { result: undefined, changed: true };
+    });
+  }
+
+  /**
+   * Atomically admits an ordinary attempt of a node: under the plan's cross-process lock (the one `skipNode` writes under) the
+   * node is checked not to be skipped and marked queued on `jobId`, so a skip and an admission can never both win. A node that
+   * another job's attempt still holds (queued on its reservation, or running with its owner kept as the active attempt, the owner
+   * not proven gone) is refused as `active`: a second reservation
+   * would replace the first one's owner marker, and giving either back would then leave the node queued on a job nobody owns or
+   * free for a skip while the other attempt is still being admitted. The attempt's MCP tightening is written in the same write,
+   * before any job exists. A plan or node the ledger does not track is not an error: there is nothing to reserve.
+   * `releaseNodeAdmission` undoes the write when the admission is refused afterwards.
+   */
+  async reserveNodeAdmission(planId: string, subtaskId: string, opts: NodeAdmissionOptions): Promise<NodeAdmissionReservation> {
+    return this.editPlanLocked<NodeAdmissionReservation>(planId, { ok: false, reason: "plan_missing" }, (plan) => {
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      if (!node) return { result: { ok: false, reason: "unknown_node" }, changed: false };
+      const prior = node.state;
+      if (prior.status === "skipped") return { result: { ok: false, reason: "skipped", state: structuredClone(prior) }, changed: false };
+      const holder = heldByAnotherJob(prior, opts.jobId);
+      if (holder && !(opts.supersedeRunning === true && prior.status === "running")) {
+        return { result: { ok: false, reason: "active", job_id: holder.job_id }, changed: false };
+      }
+      const priorJob = latestJobId(prior);
+      const refusals = Math.max(prior.refusal_reroutes ?? 0, opts.refusalReroutes ?? 0);
+      const planMcp = applyMcpRecord(plan, opts.mcp);
+      // A new attempt keeps the history and the logical subtask's counters, and starts with its own outcome.
+      node.state = {
+        latest_job_id: opts.jobId,
+        job_ids: [...new Set([...(prior.job_ids ?? []), ...(priorJob !== undefined ? [priorJob] : []), opts.jobId])],
+        status: "queued",
+        ...(prior.attempts !== undefined ? { attempts: prior.attempts } : {}),
+        ...(prior.reroutes !== undefined ? { reroutes: prior.reroutes } : {}),
+        ...(prior.failed_routes !== undefined ? { failed_routes: prior.failed_routes } : {}),
+        ...(prior.reroute_requests !== undefined ? { reroute_requests: prior.reroute_requests } : {}),
+        ...(refusals > 0 ? { refusal_reroutes: refusals } : {}),
+        ...(opts.mcp !== undefined ? { mcp_tightening: structuredClone(opts.mcp.node) } : {}),
+        reservation: nodeReservation("admission", opts.jobId, opts.owner, prior),
+        updated_at: new Date().toISOString(),
+      };
+      return {
+        result: {
+          // A dead owner's reservation this one replaced stays in the snapshot: a release puts it back for its own rollback.
+          ok: true, snapshot: structuredClone(prior), integration_gated: nodeIntegrationGated(plan, subtaskId),
+          ...(planMcp !== undefined ? { plan_mcp_tightening: planMcp } : {}),
+        },
+        changed: true,
+      };
+    });
+  }
+
+  /** Gives a node admission back when the run was refused before its job was queued; a no-op once another attempt owns the node. */
+  async releaseNodeAdmission(planId: string, subtaskId: string, jobId: string, snapshot: PlanNodeState): Promise<void> {
+    await this.editPlanLocked<void>(planId, undefined, (plan) => {
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      if (!node || node.state.latest_job_id !== jobId || node.state.status !== "queued") return { result: undefined, changed: false };
+      restoreReservedNode(node, snapshot, undefined);
+      return { result: undefined, changed: true };
+    });
+  }
+
+  /**
+   * Folds a tightening into the plan's own MCP tightening for a job that is bound to the plan but to none of its nodes. Returns
+   * the plan's tightening after the write (undefined for an absent plan or when nothing narrows).
+   */
+  async tightenPlanMcp(
+    planId: string, fold: NonNullable<NodeMcpRecord["foldIntoPlan"]>,
+  ): Promise<PersistedMcpTightening | undefined> {
+    return this.editPlanLocked<PersistedMcpTightening | undefined>(planId, undefined, (plan) => {
+      const before = JSON.stringify(plan.mcp_tightening ?? null);
+      const result = applyMcpRecord(plan, { node: {}, foldIntoPlan: fold });
+      return { result, changed: JSON.stringify(plan.mcp_tightening ?? null) !== before };
+    });
+  }
+
+  /**
+   * Queued reservations of a plan (or of one node) whose owner is proven gone: it ran on this host and its PID no longer exists
+   * (see `lockOwnerIsDead`). Another host's owner, a live PID and a node whose job moved on are never listed. Read without the
+   * lock: `rollbackDeadNodeReservation` judges each one again under it.
+   */
+  async deadNodeReservations(planId: string, subtaskId?: string): Promise<DeadNodeReservation[]> {
+    const plan = await this.loadPlan(planId);
+    if (!plan) return [];
+    const ids = subtaskId === undefined ? plan.node_order : Object.hasOwn(plan.nodes, subtaskId) ? [subtaskId] : [];
+    return ids.flatMap((id) => {
+      const reservation = liveReservation(plan.nodes[id].state);
+      return reservation && lockOwnerIsDead(reservation)
+        ? [{ subtask_id: id, job_id: reservation.job_id, kind: reservation.kind }] : [];
+    });
+  }
+
+  /**
+   * Rolls back the reservation `jobId` left on a node when its owner died before the job's own record was written (the caller
+   * verified that no such record exists): the node's earlier state comes back, with its `reroutes` count, its saved route and
+   * without the phantom `client_request_id` entry. Judged again under the plan lock; a live owner's reservation, a node that is
+   * no longer queued on `jobId`, and a reservation without an owner are left alone.
+   *
+   * The dead job's place in the plan budget goes back in the same write (`releaseBudgetAdmission`): it was counted before the
+   * node was reserved and no job ever used it. Left behind, it would spend a `max_jobs` slot on nothing and answer every retry
+   * of its `client_request_id` with a job that does not exist.
+   */
+  async rollbackDeadNodeReservation(planId: string, subtaskId: string, jobId: string): Promise<DeadReservationRollbackResult> {
+    const untouched: DeadReservationRollbackResult = {
+      rolled_back: false, admission_released: false, cleared_halt: false, restored_auto_advance: false,
+    };
+    return this.editPlanLocked<DeadReservationRollbackResult>(planId, untouched, (plan) => {
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      const reservation = node && liveReservation(node.state);
+      if (!node || !reservation || reservation.job_id !== jobId || !lockOwnerIsDead(reservation)) return { result: untouched, changed: false };
+      restoreReservedNode(node, reservation.previous_state, reservation.previous_route);
+      const released = releaseBudgetAdmission(plan, jobId);
+      return {
+        result: { rolled_back: true, admission_released: released !== undefined, ...(released ?? { cleared_halt: false, restored_auto_advance: false }) },
+        changed: true,
+      };
+    });
+  }
+
+  /**
+   * Remembers a pre-spawn admission failure on a node that has not started any attempt: the evidence a later caller reroute needs
+   * for a node with no failed job. A node that already has an attempt, or is skipped, is left alone. Returns whether it was recorded.
+   */
+  async recordAdmissionError(planId: string, subtaskId: string, error: Omit<NodeAdmissionError, "at">): Promise<boolean> {
+    return this.editPlanLocked<boolean>(planId, false, (plan) => {
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      if (!node || node.state.status !== undefined || latestJobId(node.state) !== undefined) return { result: false, changed: false };
+      const at = new Date().toISOString();
+      node.state = {
+        ...node.state,
+        last_admission_error: { harness: node.harness, model: node.model, ...error, at },
+        updated_at: at,
+      };
+      return { result: true, changed: true };
+    });
+  }
+
+  /**
+   * Durably skips an idle optional readonly leaf: the node becomes terminal (`status: "skipped"`) and is never launched again. Only
+   * a node nothing reads from and no writer's integration gate lists may be skipped, so a skip never stands in for a completed
+   * dependency, an approval or a quorum member. Skipping an already skipped node answers with the first skip's reason and time.
+   * `reason` must already be redacted by the caller; it is cut to `MAX_SKIP_REASON_BYTES`.
+   */
+  async skipNode(planId: string, subtaskId: string, reason: string): Promise<NodeSkipResult> {
+    return this.editPlanLocked<NodeSkipResult>(planId, { ok: false, reason: "plan_missing" }, (plan) => {
+      const refuse = (result: NodeSkipResult) => ({ result, changed: false });
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      if (!node) return refuse({ ok: false, reason: "unknown_node" });
+      const ineligible = skipIneligibility(plan, node);
+      if (ineligible !== undefined) return refuse({ ok: false, reason: ineligible });
+      const prior = node.state;
+      if (prior.status === "skipped") {
+        return refuse({ ok: true, already_skipped: true, skip_reason: prior.skip_reason ?? "", skipped_at: prior.skipped_at ?? prior.updated_at ?? "" });
+      }
+      if (prior.status === "completed") return refuse({ ok: false, reason: "completed" });
+      if (prior.status === "queued" || prior.status === "running") {
+        return refuse({ ok: false, reason: "active", job_id: latestJobId(prior) });
+      }
+      const skippedAt = new Date().toISOString();
+      const skipReason = truncateUtf8(reason, MAX_SKIP_REASON_BYTES).text;
+      node.state = { ...prior, status: "skipped", skip_reason: skipReason, skipped_at: skippedAt, updated_at: skippedAt };
+      return { result: { ok: true, already_skipped: false, skip_reason: skipReason, skipped_at: skippedAt }, changed: true };
+    });
+  }
+
   async markIntegrated(
     planId: string,
     jobIds: string[],
@@ -1304,6 +2496,275 @@ export class PlanLedger {
   }
 
   /**
+   * Reads the plan strictly (an unreadable plan throws, it is never mistaken for an absent one), lets `edit` change it under the
+   * plan's cross-process lock, and writes it back only when `edit` says it changed. An absent plan yields `fallback`.
+   */
+  private async editPlanLocked<T>(
+    planId: string, fallback: T, edit: (plan: PersistedPlanRecord) => { result: T; changed: boolean },
+  ): Promise<T> {
+    assertPlanId(planId);
+    if (!(await this.realDirectoryExists())) return fallback;
+    return this.exclusive(planId, async () => {
+      const plan = await this.loadPlanStrict(planId);
+      if (!plan) return fallback;
+      const { result, changed } = edit(plan);
+      if (changed) await this.writePlan({ ...plan, updated_at: new Date().toISOString() }, []);
+      return result;
+    });
+  }
+
+  /**
+   * Atomically decides whether the plan may start one more job and, if so, counts it. A halted plan and an exhausted budget
+   * refuse (an exhausted budget also halts the plan and pauses auto-advance); in wind-down only a brand-new node is refused when
+   * the caller respects wind-down. A job ID that was already counted is admitted again without counting twice. A plan with
+   * neither a budget nor a circuit breaker is always admitted and nothing is written. A `clientRequestId` is remembered durably
+   * on budgeted and breaker-only plans alike; reusing it with a different `requestFingerprint` is an `idempotency_conflict`.
+   */
+  async reservePlanAdmission(planId: string, opts: PlanAdmissionOptions): Promise<PlanAdmissionResult> {
+    const unlimited: PlanAdmissionResult = { allowed: true, already_counted: false, entered_wind_down: false };
+    // A lost ledger fails closed: the limits it carried cannot be checked, so nothing is admitted against it.
+    const missingPlan: PlanAdmissionResult = { allowed: false, reason: "plan_missing" };
+    return this.editPlanLocked<PlanAdmissionResult>(planId, missingPlan, (plan) => {
+      // Sampled here, inside the ledger lock: a caller that waited for another process must not stamp a stale time.
+      const nowMs = opts.nowMs ?? Date.now();
+      const budget = evaluatePlanBudget(plan, nowMs);
+      const withBudget = budget ? { budget } : {};
+      const requestId = opts.clientRequestId !== undefined && opts.clientRequestId !== "" ? requestKey(opts.clientRequestId) : undefined;
+      const admittedRequests = plan.budget_usage?.admitted_request_ids;
+      const existing = requestId === undefined ? undefined
+        : admittedRequestOf(Object.hasOwn(admittedRequests ?? {}, requestId) ? admittedRequests?.[requestId] : undefined);
+      if (existing !== undefined) {
+        // The same ID carrying a different payload is a different request, not a retry: never silently count it as admitted.
+        if (existing.fingerprint !== undefined && opts.requestFingerprint !== undefined && existing.fingerprint !== opts.requestFingerprint) {
+          return {
+            result: { allowed: false, reason: "idempotency_conflict", existing_job_id: existing.job_id, ...withBudget }, changed: false,
+          };
+        }
+        // A retry of an admitted request (possibly from another server process) never counts twice, even once the plan is halted.
+        return {
+          result: { allowed: true, already_counted: true, existing_job_id: existing.job_id, entered_wind_down: false, ...withBudget },
+          changed: false,
+        };
+      }
+      if (plan.halt_state) {
+        return { result: { allowed: false, reason: "plan_halted", halt_state: plan.halt_state, ...withBudget }, changed: false };
+      }
+      // A budgeted plan and a breaker-only plan both keep durable admission bookkeeping (the request-ID map included).
+      const tracked = budget !== undefined || (plan.kill_after_consecutive_failures ?? 0) > 0;
+      if (!tracked) return { result: unlimited, changed: false };
+      if (budget?.state === "exhausted") {
+        haltPlan(plan, budgetExhaustedHalt(budget, nowMs));
+        return { result: { allowed: false, reason: "budget_exhausted", halt_state: plan.halt_state, budget }, changed: true };
+      }
+      if (opts.respectWindDown === true && opts.isNewNode === true && opts.isContinuation !== true && budget?.state === "wind_down") {
+        return { result: { allowed: false, reason: "budget_wind_down", budget }, changed: false };
+      }
+      const usage = plan.budget_usage ??= emptyBudgetUsage();
+      if (usage.admitted_job_ids.includes(opts.jobId)) {
+        return { result: { allowed: true, already_counted: true, ...withBudget, entered_wind_down: false }, changed: false };
+      }
+      const admittedAt = new Date(nowMs).toISOString();
+      if (usage.first_admitted_at === undefined) {
+        usage.first_admitted_at = admittedAt;
+        usage.first_admitted_job_id = opts.jobId;
+      }
+      usage.admitted_jobs += 1;
+      usage.admitted_job_ids = appendBounded(usage.admitted_job_ids, opts.jobId, MAX_BUDGET_JOB_IDS);
+      setOwn(usage.admitted_timestamps ??= Object.create(null) as Record<string, string>, opts.jobId, admittedAt);
+      if (requestId !== undefined) {
+        const entry: AdmittedRequest = { job_id: opts.jobId, ...(opts.requestFingerprint !== undefined ? { fingerprint: opts.requestFingerprint } : {}) };
+        setOwn(usage.admitted_request_ids ??= Object.create(null) as Record<string, string | AdmittedRequest>, requestId, entry);
+      }
+      boundAdmissionBookkeeping(usage);
+      const after = evaluatePlanBudget(plan, nowMs);
+      return {
+        result: {
+          allowed: true, already_counted: false, ...(after ? { budget: after } : {}),
+          entered_wind_down: after?.state === "wind_down" && budget?.state === "ok",
+        },
+        changed: true,
+      };
+    });
+  }
+
+  /**
+   * Read-only admission probe: what `reservePlanAdmission` would answer now, without counting anything or writing a halt. A
+   * wind-down is reported as allowed (the caller's node kind decides). An unreadable plan throws; a missing one is `plan_missing`.
+   */
+  async checkPlanAdmissionState(planId: string, nowMs: number = Date.now()): Promise<PlanAdmissionResult> {
+    assertPlanId(planId);
+    const plan = (await this.realDirectoryExists()) ? await this.loadPlanStrict(planId) : undefined;
+    if (!plan) return { allowed: false, reason: "plan_missing" };
+    const budget = evaluatePlanBudget(plan, nowMs);
+    const withBudget = budget ? { budget } : {};
+    if (plan.halt_state) return { allowed: false, reason: "plan_halted", halt_state: plan.halt_state, ...withBudget };
+    if (budget?.state === "exhausted") {
+      return { allowed: false, reason: "budget_exhausted", halt_state: budgetExhaustedHalt(budget, nowMs), budget };
+    }
+    return { allowed: true, already_counted: false, entered_wind_down: false, ...withBudget };
+  }
+
+  /**
+   * Gives back an admission whose job never started (it failed before it was queued). Unknown job IDs are ignored. The wall clock
+   * moves to the earliest admission that still stands, and a `budget_exhausted` halt that only the given-back job caused (the jobs
+   * limit it filled) is lifted. Auto-advance is un-paused only when that halt itself caused the pause (`paused_by_halt`): a pause
+   * the user set independently stays.
+   */
+  async rollbackPlanAdmission(planId: string, jobId: string): Promise<PlanAdmissionRollbackResult> {
+    const untouched: PlanAdmissionRollbackResult = { cleared_halt: false, restored_auto_advance: false };
+    return this.editPlanLocked<PlanAdmissionRollbackResult>(planId, untouched, (plan) => {
+      const released = releaseBudgetAdmission(plan, jobId);
+      return released ? { result: released, changed: true } : { result: untouched, changed: false };
+    });
+  }
+
+  /**
+   * Records what a terminal job used, once per job ID, and runs the circuit breaker: `kill_after_consecutive_failures` failures in
+   * a row (a failed or timed-out job whose error is not a throttle; a completed job resets the count; a cancelled job changes
+   * nothing) halt the plan, as does a budget that reached 100%. Cost is best effort: a job without a reported cost is counted in
+   * `jobs_without_cost` so `cost_coverage` stays truthful.
+   */
+  async recordPlanTerminalUsage(planId: string, opts: PlanTerminalUsageOptions): Promise<PlanTerminalUsageResult> {
+    const idle: PlanTerminalUsageResult = { newly_halted: false, entered_wind_down: false };
+    return this.editPlanLocked<PlanTerminalUsageResult>(planId, idle, (plan) => this.applyTerminalUsage(plan, opts));
+  }
+
+  /**
+   * Commits a job's terminal node state AND its budget/breaker usage in ONE locked read-modify-write, so a crash or a concurrent
+   * writer can never observe the node finished but the usage unrecorded (or the reverse). `update` receives the node's state and
+   * returns its next state, or undefined to leave it alone (a newer attempt owns the node). Resolves undefined for an absent plan.
+   * A skipped node stays skipped: skipping is a terminal operator decision, so a job that reports late (or a replayed
+   * settlement) never turns it back into failed or completed. Its usage is still counted, once per job ID.
+   */
+  async settlePlanNodeTerminal(
+    planId: string, subtaskId: string, update: (state: PlanNodeState) => PlanNodeState | undefined, usage: PlanTerminalUsageOptions,
+    extraSecrets: string[] = [], interrupted?: InterruptedJobReconcile,
+  ): Promise<{ node_updated: boolean; usage: PlanTerminalUsageResult } | undefined> {
+    let settled: { node_updated: boolean; usage: PlanTerminalUsageResult } | undefined;
+    const stored = await this.updatePlan(planId, (plan) => {
+      // An interrupted job gives its review holds back (and fails its node) inside this same transaction as its usage.
+      if (interrupted) applyInterruptedJobReconcile(plan, interrupted.record, interrupted.maxRounds);
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      const next = node && node.state.status !== "skipped" ? update(node.state) : undefined;
+      if (node && next) node.state = { ...next, updated_at: new Date().toISOString() };
+      settled = { node_updated: Boolean(node && next), usage: this.applyTerminalUsage(plan, usage).result };
+    }, extraSecrets, interrupted !== undefined);
+    return stored ? settled : undefined;
+  }
+
+  /** Counts one terminal job in `plan` (once per job ID) and runs the breaker and the budget halt; the caller holds the plan lock. */
+  private applyTerminalUsage(
+    plan: PersistedPlanRecord, opts: PlanTerminalUsageOptions,
+  ): { result: PlanTerminalUsageResult; changed: boolean } {
+      // Sampled inside the ledger lock the caller holds.
+      const nowMs = opts.nowMs ?? Date.now();
+      const before = evaluatePlanBudget(plan, nowMs);
+      const current = (): PlanTerminalUsageResult => ({
+        ...(before ? { budget: before } : {}), ...(plan.halt_state ? { halt_state: plan.halt_state } : {}),
+        newly_halted: false, entered_wind_down: false,
+      });
+      const tracked = plan.budget_policy !== undefined || (plan.kill_after_consecutive_failures ?? 0) > 0;
+      if (!tracked || !TERMINAL_STATUSES.has(opts.status)) return { result: current(), changed: false };
+      const usage = plan.budget_usage ??= emptyBudgetUsage();
+      if (usage.counted_job_ids.includes(opts.jobId)) return { result: current(), changed: false };
+      usage.counted_job_ids = appendBounded(usage.counted_job_ids, opts.jobId, MAX_BUDGET_JOB_IDS);
+      if (typeof opts.outputTokens === "number" && Number.isFinite(opts.outputTokens) && opts.outputTokens >= 0) {
+        usage.output_tokens = addOutputTokens(usage.output_tokens, opts.outputTokens);
+        usage.jobs_with_output_tokens = (usage.jobs_with_output_tokens ?? 0) + 1;
+      } else {
+        usage.jobs_without_output_tokens = (usage.jobs_without_output_tokens ?? 0) + 1;
+      }
+      if (typeof opts.costUsd === "number" && Number.isFinite(opts.costUsd) && opts.costUsd >= 0) {
+        // Exact integer microdollars: ten jobs of 0.1 against a cap of 1 sum to 1, never to 0.9999999999999999.
+        usage.cost_usd = addCostUsd(usage.cost_usd, opts.costUsd);
+        usage.jobs_with_cost += 1;
+      } else {
+        usage.jobs_without_cost += 1;
+      }
+      if (opts.status === "completed") {
+        usage.consecutive_failures = 0;
+        usage.recent_failure_job_ids = [];
+      } else if ((opts.status === "failed" || opts.status === "timed_out") &&
+        (opts.errorCode === undefined || opts.errorCode === "" || !THROTTLE_ERROR_CODES.has(opts.errorCode))) {
+        usage.consecutive_failures += 1;
+        usage.recent_failure_job_ids = appendBounded(usage.recent_failure_job_ids, opts.jobId, MAX_RECENT_FAILURE_JOB_IDS);
+      }
+      let newlyHalted = false;
+      const threshold = plan.kill_after_consecutive_failures;
+      if (threshold !== undefined && threshold > 0 && usage.consecutive_failures >= threshold && !plan.halt_state) {
+        haltPlan(plan, {
+          reason: "consecutive_failures",
+          message: `Plan halted: ${usage.consecutive_failures} consecutive job failures reached the threshold of ${threshold}; ` +
+            "no new work is started until the user decides how to continue.",
+          threshold, count: usage.consecutive_failures, failing_job_ids: [...usage.recent_failure_job_ids],
+          halted_at: new Date(nowMs).toISOString(), next_step: "ask_user",
+        });
+        newlyHalted = true;
+      }
+      const after = evaluatePlanBudget(plan, nowMs);
+      if (after?.state === "exhausted" && !plan.halt_state) {
+        haltPlan(plan, budgetExhaustedHalt(after, nowMs));
+        newlyHalted = true;
+      }
+      return {
+        result: {
+          ...(after ? { budget: after } : {}), ...(plan.halt_state ? { halt_state: plan.halt_state } : {}),
+          newly_halted: newlyHalted, entered_wind_down: before?.state === "ok" && after?.state === "wind_down",
+        },
+        changed: true,
+      };
+  }
+
+  /**
+   * Records the verification status of one write node, which takes it out of `plan_progress.unverified`; `undefined` clears it.
+   * Returns whether the node exists and was written. With `expectedJobId` / `expectedCommit` the write is conditional under the
+   * ledger lock: a node whose latest attempt or captured commit is no longer the verified one (a missing captured commit included)
+   * is left alone (returns false), so a slow verification can never stamp a newer attempt.
+   */
+  async recordNodeVerification(
+    planId: string, subtaskId: string, status: VerificationEvidence["status"] | undefined, guard: NodeVerificationGuard = {},
+  ): Promise<boolean> {
+    return this.editPlanLocked(planId, false, (plan) => {
+      const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      if (!node) return { result: false, changed: false };
+      if (guard.expectedJobId !== undefined && latestJobId(node.state) !== guard.expectedJobId) return { result: false, changed: false };
+      // Strict: a node that never captured a commit (or lost it) is not the attempt that was verified either.
+      if (guard.expectedCommit !== undefined && node.state.captured_commit !== guard.expectedCommit) {
+        return { result: false, changed: false };
+      }
+      // A newer evidence record of this attempt already holds the status: a late-landing older one must not overwrite it.
+      if (guard.recordedAt !== undefined && node.state.verification_recorded_at !== undefined) {
+        const incoming = Date.parse(guard.recordedAt);
+        const current = Date.parse(node.state.verification_recorded_at);
+        if (Number.isFinite(incoming) && Number.isFinite(current) && current > incoming) return { result: false, changed: false };
+      }
+      const { verification_status: _previous, verification_recorded_at: _previousAt, ...rest } = node.state;
+      node.state = {
+        ...rest,
+        ...(status !== undefined ? { verification_status: status, ...(guard.recordedAt !== undefined ? { verification_recorded_at: guard.recordedAt } : {}) } : {}),
+        updated_at: new Date().toISOString(),
+      };
+      return { result: true, changed: true };
+    });
+  }
+
+  /** Drops a node's recorded verification status (its evidence no longer applies); same guard as `recordNodeVerification`. */
+  async clearNodeVerification(planId: string, subtaskId: string, guard: NodeVerificationGuard = {}): Promise<boolean> {
+    return this.recordNodeVerification(planId, subtaskId, undefined, guard);
+  }
+
+  /** Attaches verification evidence to one recorded integration; apply later checks it against the staged candidate. Returns whether the integration exists. */
+  async recordIntegrationVerification(planId: string, integrationId: string, verification: VerificationEvidence): Promise<boolean> {
+    const evidence = structuredClone(verification);
+    return this.editPlanLocked(planId, false, (plan) => {
+      const entry = plan.integrations?.find((integration) => integration.integration_id === integrationId);
+      if (!entry) return { result: false, changed: false };
+      entry.verification = evidence;
+      return { result: true, changed: true };
+    });
+  }
+
+  /**
    * Removes expired plans (past `expires_at` or older than `retentionDays`), then the oldest ones while the ledger exceeds
    * `maxTotalBytes`. `activePlanIds` are never removed. A plan whose `context_id` is in `activeContextIds` (its task still has
    * recent jobs) never counts as expired, so a multi-hour workstream keeps its plan and review-round state; it can still be
@@ -1315,18 +2776,22 @@ export class PlanLedger {
     contextScanComplete?: boolean; now?: number;
   }): Promise<{ removed: number; freedBytes: number }> {
     const now = opts.now ?? Date.now();
-    const candidates: Array<{ id: string; info: Stats; date: number; expired: boolean }> = [];
+    const candidates: Array<{ id: string; info: Stats; date: number; expired: boolean; journalBytes: number }> = [];
     let totalBytes = 0;
     let removed = 0;
     let freedBytes = 0;
     const activeIds = new Set(Array.from(opts.activePlanIds ?? [], (id) => id.toLowerCase()));
+    // The event journals count against the ledger's byte budget like the plans they belong to.
+    const eventsDir = join(this.plansDir, PLAN_EVENTS_DIR_NAME);
+    const journalDirectory = await isRealDirectory(eventsDir).catch(() => false);
     for await (const id of this.planIds()) {
       const info = await lstat(this.filePath(id)).catch((error: unknown) => {
         if (missing(error)) return undefined;
         throw error;
       });
       if (!info?.isFile()) continue;
-      totalBytes += info.size;
+      const journalBytes = journalDirectory ? await regularFileSize(join(eventsDir, id + PLAN_EVENTS_SUFFIX)) : 0;
+      totalBytes += info.size + journalBytes;
       if (activeIds.has(id.toLowerCase())) continue;
       const plan = await this.loadPlan(id);
       const date = planTimestamp(plan, info.mtimeMs);
@@ -1334,10 +2799,10 @@ export class PlanLedger {
         (opts.contextScanComplete === false || opts.activeContextIds?.has(plan.context_id) === true);
       const expired = !contextActive && ((timestamp(plan?.expires_at) ?? Infinity) <= now ||
         (opts.retentionDays > 0 && now - date > opts.retentionDays * DAY_MS));
-      candidates.push({ id, date, info, expired });
+      candidates.push({ id, date, info, expired, journalBytes });
     }
     candidates.sort((a, b) => Number(b.expired) - Number(a.expired) || a.date - b.date || a.id.localeCompare(b.id));
-    for (const { id, info, expired } of candidates) {
+    for (const { id, info, expired, journalBytes } of candidates) {
       if (!expired && !(opts.maxTotalBytes > 0 && totalBytes > opts.maxTotalBytes)) break;
       await this.serialize(id, async () => {
         if (!(await this.realDirectoryExists()) || opts.activePlanIds?.has(id)) return;
@@ -1353,13 +2818,77 @@ export class PlanLedger {
             if (missing(error)) return;
             throw error;
           }
+          // The plan's event log has no use without the plan; removing it is best effort and never fails the prune.
+          const removedJournalBytes = await this.removeJournal(id).catch(() => 0);
           removed++;
-          freedBytes += info.size;
-          totalBytes -= info.size;
+          freedBytes += info.size + removedJournalBytes;
+          totalBytes -= info.size + Math.max(journalBytes, removedJournalBytes);
         });
       });
     }
+    freedBytes += await this.pruneOrphanJournals();
     return { removed, freedBytes };
+  }
+
+  /**
+   * Deletes one plan's journal under the journal lock; only a regular file inside a real (non-symlink) events directory is ever
+   * unlinked. Returns the bytes freed (0 when there was nothing to delete).
+   */
+  private async removeJournal(planId: string): Promise<number> {
+    const eventsDir = join(this.plansDir, PLAN_EVENTS_DIR_NAME);
+    if (!(await isRealDirectory(eventsDir))) return 0;
+    return withPlanEventsLock(this.plansDir, planId, this.lockWaitMs, async () => {
+      // Revalidated under the lock, before the lstat and the unlink: either directory may have been swapped for a symlink while
+      // this call waited for the lock. A swapped directory means nothing is touched.
+      if (!(await this.realDirectoryExists()) || !(await isRealDirectory(eventsDir))) return 0;
+      const path = join(eventsDir, planId + PLAN_EVENTS_SUFFIX);
+      const info = await lstat(path).catch((error: unknown) => {
+        if (missing(error)) return undefined;
+        throw error;
+      });
+      if (!info?.isFile()) return 0;
+      await unlink(path).catch((error: unknown) => {
+        if (!missing(error)) throw error;
+      });
+      return info.size;
+    });
+  }
+
+  /** Removes `<events>/<id>.jsonl` files whose plan record no longer exists (a plan deleted by hand or by an older prune). */
+  private async pruneOrphanJournals(): Promise<number> {
+    const eventsDir = join(this.plansDir, PLAN_EVENTS_DIR_NAME);
+    let names: string[];
+    try {
+      if (!(await this.realDirectoryExists()) || !(await isRealDirectory(eventsDir))) return 0;
+      names = await readdir(eventsDir);
+    } catch (error) {
+      if (missing(error)) return 0;
+      throw error;
+    }
+    let freed = 0;
+    for (const name of names) {
+      if (!name.endsWith(PLAN_EVENTS_SUFFIX)) continue;
+      const id = name.slice(0, -PLAN_EVENTS_SUFFIX.length);
+      if (!SAFE_PLAN_ID.test(id)) continue;
+      const planExists = await lstat(this.filePath(id)).then(() => true, (error: unknown) => {
+        if (missing(error)) return false;
+        throw error;
+      });
+      if (planExists) continue;
+      freed += await this.serialize(id, () => this.removeJournalIfOrphan(id)).catch(() => 0);
+    }
+    return freed;
+  }
+
+  /** Re-checks under the plan lock that the plan is still absent (it may have been saved since the scan), then removes its journal. */
+  private async removeJournalIfOrphan(planId: string): Promise<number> {
+    return this.withPlanLock(planId, async () => {
+      const stillMissing = await lstat(this.filePath(planId)).then(() => false, (error: unknown) => {
+        if (missing(error)) return true;
+        throw error;
+      });
+      return stillMissing ? this.removeJournal(planId) : 0;
+    });
   }
 }
 
@@ -1375,11 +2904,43 @@ function markJobs(plan: PersistedPlanRecord, jobs: ReadonlySet<string>, patch: P
   }
 }
 
+/** The interrupted job a plan reconciliation gives back: its review holds are released and its node is marked failed. */
+export interface InterruptedJobReconcile {
+  record: Pick<JobRecord, "job_id" | "plan_id" | "subtask_id" | "finished_at">;
+  maxRounds?: number;
+}
+
+/**
+ * Reconciles one interrupted (orphaned) job inside a plan the caller already holds locked: its review holds go back, and its node is
+ * marked failed while the job is still the node's latest attempt. Returns whether anything changed.
+ */
+function applyInterruptedJobReconcile(
+  plan: PersistedPlanRecord, record: InterruptedJobReconcile["record"], maxRounds: number = DEFAULT_MAX_REVIEW_ROUNDS,
+): boolean {
+  const subtaskId = record.subtask_id;
+  const node = subtaskId !== undefined && Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+  if (!node) return false;
+  // F9 (R2): a newer attempt replacing the node's latest job never traps the interrupted job's review holds: they are given
+  // back before the latest-attempt check (the node itself is left alone).
+  if (latestJobId(node.state) !== record.job_id) return releaseJobReviewHolds(plan, record.job_id, maxRounds);
+  if (node.state.status !== undefined && node.state.status !== "queued" && node.state.status !== "running") return false;
+  node.state = { ...node.state, status: "failed", updated_at: record.finished_at ?? new Date().toISOString() };
+  releaseJobReviewHolds(plan, record.job_id, maxRounds);
+  return true;
+}
+
 function upsertIntegration(plan: PersistedPlanRecord, entry: PlanIntegration): void {
   const integrations = plan.integrations ??= [];
   const index = integrations.findIndex((prior) => prior.integration_id === entry.integration_id);
-  if (index === -1) integrations.push(entry);
-  else integrations[index] = entry;
+  if (index === -1) {
+    integrations.push(entry);
+    return;
+  }
+  // A status update of the same candidate keeps the verification recorded for it; a different candidate starts unverified.
+  const prior = integrations[index];
+  const keepsVerification = entry.verification === undefined && prior.verification !== undefined &&
+    prior.candidate_sha === entry.candidate_sha;
+  integrations[index] = keepsVerification ? { ...entry, verification: prior.verification } : entry;
 }
 
 /**
@@ -1488,6 +3049,10 @@ export interface PlanProgressSummary {
   queued_nodes: number;
   failed_nodes: number;
   pending_nodes: number;
+  /** Nodes the caller skipped (`orch_cancel` with `skip: true`): terminal, and never counted as completed or approved. */
+  skipped_nodes: number;
+  /** The skipped nodes' IDs, in plan order. */
+  skipped: string[];
   waves: string[][];
   ready: string[];
   blocked: Record<string, string[]>;
@@ -1508,6 +3073,10 @@ export interface PlanProgressSummary {
   /** Rounds spent per reviewed artifact; present when any review round was reserved. */
   review_rounds?: Record<string, { round: number; max_rounds: number }>;
   next_actions: PlanNextAction[];
+  /** Plan budget position (state, usage, `cost_coverage`); present only when the plan has an active budget limit. */
+  budget?: PlanBudgetStatus;
+  /** Present once the plan was halted by its circuit breaker or an exhausted budget; the next step is to ask the user. */
+  halted?: PlanHaltState;
 }
 
 /** Optional evidence `computePlanProgress` and `evaluateNodePrerequisite` cannot read from the plan alone. */
@@ -1525,6 +3094,8 @@ export interface PlanProgressOptions {
    * integration. Artifacts not tracked by a lineage keep the plan's own decision.
    */
   lineageExhaustion?: { tracked: readonly string[]; exhausted: readonly string[] };
+  /** Clock for the budget's wall-clock figure; defaults to now. */
+  nowMs?: number;
 }
 
 /** Whether a dependency lets its dependents start; `blocking` means it can only change by running it again. */
@@ -1578,6 +3149,8 @@ function planJobs(
 }
 
 function overlayNode(node: PersistedPlanNode, jobs: ReadonlyMap<string, JobRecord> | undefined): NodeProgress {
+  // A skipped node is terminal: no job of an earlier attempt is ever laid over it.
+  if (node.state.status === "skipped") return { node, state: node.state };
   const recordedId = latestJobId(node.state);
   const recorded = recordedId === undefined ? undefined : jobs?.get(recordedId);
   const olderIds = new Set(node.state.job_ids);
@@ -1590,12 +3163,18 @@ function overlayNode(node: PersistedPlanNode, jobs: ReadonlyMap<string, JobRecor
   }
   if (!job) return { node, state: node.state };
   const saved = recordedId === undefined || job.job_id === recordedId ? node.state : {};
+  // A stored verification belongs to the attempt it was recorded for: a different or newer attempt (or a different captured
+  // commit) never inherits it, and a job's own verification always wins.
+  const sameAttempt = recordedId !== undefined && job.job_id === recordedId;
+  const resultCommit = job.worktree?.result_commit;
+  const inheritsVerification = sameAttempt &&
+    !(saved.captured_commit !== undefined && resultCommit !== undefined && saved.captured_commit !== resultCommit);
   return {
     node, job,
     state: {
       ...saved, latest_job_id: job.job_id, status: job.status, contract: job.result?.contract ?? saved.contract,
       verdict_decision: verdictDecision(job) ?? saved.verdict_decision,
-      verification_status: job.verification?.status ?? saved.verification_status,
+      verification_status: job.verification?.status ?? (inheritsVerification ? saved.verification_status : undefined),
       integrated: saved.integrated || job.worktree?.integrated,
     },
   };
@@ -1708,6 +3287,8 @@ function prerequisiteOf(
   const { node, state } = dependency;
   const failures = dependencyFailure(id, state);
   if (failures.length > 0) return { satisfied: false, reason: failures.join(" "), blocking: true };
+  // A skipped node never stands in for a completed dependency, an approval or a quorum member.
+  if (state.status === "skipped") return { satisfied: false, reason: `Dependency ${id} was skipped.`, blocking: false };
   if (state.status !== "completed") {
     return { satisfied: false, reason: `Dependency ${id} is ${state.status ?? "pending"}.`, blocking: false };
   }
@@ -1774,6 +3355,7 @@ function evidencePrerequisiteOf(id: string, nodes: ReadonlyMap<string, NodeProgr
   if (state.status && FAILED_STATUSES.has(state.status)) {
     return { satisfied: false, reason: `Dependency ${node.id} ${state.status}.`, blocking: true };
   }
+  if (state.status === "skipped") return { satisfied: false, reason: `Dependency ${node.id} was skipped.`, blocking: false };
   if (state.status !== "completed") {
     return { satisfied: false, reason: `Dependency ${node.id} is ${state.status ?? "pending"}.`, blocking: false };
   }
@@ -1864,6 +3446,8 @@ function reviewBlockedNodes(nodes: ReadonlyMap<string, NodeProgress>, stale: Rea
   }
   const blocked = new Set<string>();
   for (const [id, { node, state }] of nodes) {
+    // Only an optional leaf outside every integration gate can be skipped: it approves nothing and gates nothing.
+    if (state.status === "skipped") continue;
     const isStale = stale.has(id);
     const needsVerdict = node.output === "verdict" || state.verdict_decision !== undefined;
     if (!isStale && !needsVerdict && (node.mode !== "readonly" || getRoleDefinition(node.task_type)?.category !== "review")) continue;
@@ -1901,6 +3485,96 @@ function runAction(plan: PersistedPlanRecord, id: string, node: PersistedPlanNod
 /** A node that reviews or judges other work (the nodes whose rounds are counted). */
 export function isReviewNode(node: Pick<PersistedPlanNode, "output" | "mode" | "task_type">): boolean {
   return node.output === "verdict" || (node.mode === "readonly" && getRoleDefinition(node.task_type)?.category === "review");
+}
+
+/** A blind tournament judge node. */
+export function isJudgeNode(node: Pick<PersistedPlanNode, "output" | "is_judge">): boolean {
+  return node.output === "judge" || node.is_judge === true;
+}
+
+/**
+ * The candidates a judge node decides between: its declared `judge_candidates`, or (a hand-built plan without them) the write
+ * candidates it directly depends on.
+ */
+export function judgedCandidatesOf(
+  nodes: Readonly<Record<string, PersistedPlanNode>>, judge: Pick<PersistedPlanNode, "judge_candidates" | "depends_on">,
+): string[] {
+  if (judge.judge_candidates !== undefined) return [...judge.judge_candidates];
+  return (judge.depends_on ?? []).filter((id) =>
+    Object.hasOwn(nodes, id) && nodes[id].mode === "write" && nodes[id].candidate_index !== undefined);
+}
+
+/** Every producer of `start`, direct or transitive, over all producer edges (`producersOf`); `start` itself is not included. */
+function producerClosure(nodes: Readonly<Record<string, PersistedPlanNode>>, start: string): Set<string> {
+  const closure = new Set<string>();
+  const pending = Object.hasOwn(nodes, start) ? producersOf(nodes[start]) : [];
+  while (pending.length > 0) {
+    const id = pending.pop()!;
+    if (id === start || closure.has(id)) continue;
+    closure.add(id);
+    if (Object.hasOwn(nodes, id)) pending.push(...producersOf(nodes[id]));
+  }
+  return closure;
+}
+
+/**
+ * The integration gates of every write node, derived from the plan's nodes alone, so the same nodes always yield the same
+ * manifest. A review, verdict or judge node gates a writer when one is a producer of the other, directly or transitively (the
+ * review inspects the writer's result, or the writer builds on what the review approved). Lists follow `nodeOrder`, and a node
+ * saved as `optional` never appears in them.
+ */
+export function deriveIntegrationGates(
+  nodes: Readonly<Record<string, PersistedPlanNode>>, nodeOrder: readonly string[],
+): IntegrationGatesManifest {
+  const ids = nodeOrder.filter((id) => Object.hasOwn(nodes, id));
+  const closures = new Map(ids.map((id) => [id, producerClosure(nodes, id)]));
+  const connected = (a: string, b: string): boolean => closures.get(a)!.has(b) || closures.get(b)!.has(a);
+  // An optional node is a readonly leaf nothing waits for: its failure or absence never gates a writer's integration.
+  const gating = ids.filter((id) => nodes[id].optional !== true);
+  const judges = gating.filter((id) => isJudgeNode(nodes[id]));
+  const reviews = gating.filter((id) => !isJudgeNode(nodes[id]) && isReviewNode(nodes[id]));
+  const byWriter: Array<[string, WriterIntegrationGates]> = [];
+  for (const id of ids) {
+    const node = nodes[id];
+    if (node.mode !== "write") continue;
+    const isCandidate = node.tournament_group !== undefined || node.candidate_index !== undefined;
+    byWriter.push([id, {
+      required_reviews: reviews.filter((review) => review !== id && connected(review, id)),
+      required_judges: judges.filter((judge) => judge !== id && connected(judge, id)),
+      // A candidate saved without its group name still belongs to the group its ID names (`<group>@<n>`).
+      ...(isCandidate ? { tournament_group: node.tournament_group ?? id.replace(/@\d+$/, "") } : {}),
+    }]);
+  }
+  // Subtask IDs are opaque keys (including JavaScript property names): `Object.fromEntries` defines each as an own property.
+  return { version: 1, by_writer: Object.fromEntries(byWriter) };
+}
+
+/**
+ * The gates integration enforces for a plan: the persisted manifest united with the gates its current nodes derive. The union
+ * only ever adds gates: a node dropped from the ledger stays required through the manifest, and a review added to the ledger
+ * later gates as well. A plan saved before the manifest existed is gated by its derived gates alone.
+ */
+export function effectiveIntegrationGates(
+  plan: Pick<PersistedPlanRecord, "nodes" | "node_order" | "integration_gates">,
+): IntegrationGatesManifest {
+  const derived = deriveIntegrationGates(plan.nodes, plan.node_order);
+  const persisted = plan.integration_gates;
+  if (persisted === undefined) return derived;
+  const writers = [...new Set([...Object.keys(persisted.by_writer), ...Object.keys(derived.by_writer)])];
+  const union = (a: readonly string[] = [], b: readonly string[] = []): string[] => [...new Set([...a, ...b])];
+  return {
+    version: 1,
+    by_writer: Object.fromEntries(writers.map((id): [string, WriterIntegrationGates] => {
+      const saved = Object.hasOwn(persisted.by_writer, id) ? persisted.by_writer[id] : undefined;
+      const current = Object.hasOwn(derived.by_writer, id) ? derived.by_writer[id] : undefined;
+      const group = saved?.tournament_group ?? current?.tournament_group;
+      return [id, {
+        required_reviews: union(saved?.required_reviews, current?.required_reviews),
+        required_judges: union(saved?.required_judges, current?.required_judges),
+        ...(group !== undefined ? { tournament_group: group } : {}),
+      }];
+    })),
+  };
 }
 
 const MAX_ARTIFACT_CHAIN = 16;
@@ -2008,7 +3682,7 @@ export function computePlanProgress(
   const staleIds: ReadonlySet<string> = new Set(stale.keys());
   const progress: PlanProgressSummary = {
     plan_id: plan.plan_id, total_nodes: nodes.size, completed_nodes: 0, running_nodes: 0, queued_nodes: 0,
-    failed_nodes: 0, pending_nodes: 0, waves: plan.waves.map((wave) => [...wave]), ready: [],
+    failed_nodes: 0, pending_nodes: 0, skipped_nodes: 0, skipped: [], waves: plan.waves.map((wave) => [...wave]), ready: [],
     blocked: Object.create(null), failed_blocking: [], unintegrated: [], unverified: [], stalled_jobs: [...stalled].sort(),
     stale_reviews: [...stale.keys()], next_actions: [],
   };
@@ -2048,6 +3722,8 @@ export function computePlanProgress(
       case "failed":
       case "timed_out":
       case "cancelled": progress.failed_nodes++; continue;
+      // Terminal, but never completed: a skipped node is counted and listed on its own.
+      case "skipped": progress.skipped_nodes++; progress.skipped.push(id); continue;
       case "completed": {
         progress.completed_nodes++;
         if (node.mode !== "write") continue;
@@ -2096,7 +3772,11 @@ export function computePlanProgress(
   // No rerun is proposed for a review of an artifact that is out of rounds: that is an escalation, not a retry.
   const rerunnable = [...stale.keys()].filter((id) => exhaustedReviewOf(nodes.get(id)!.node) === undefined &&
     (nodes.get(id)!.node.depends_on ?? []).every((dep) => edgePrerequisiteOf(nodes.get(id)!.node, dep, nodes, stale).satisfied));
-  const runLimit = MAX_NEXT_ACTIONS - Number(integrationJobs.size > 0);
+  const budget = evaluatePlanBudget(plan, options.nowMs);
+  // A halted plan or an exhausted budget admits no new work: suggesting `orch_run` would only invite a refused call. Integration
+  // of work that already finished stays suggested.
+  const admitsNewWork = plan.halt_state === undefined && budget?.state !== "exhausted";
+  const runLimit = admitsNewWork ? MAX_NEXT_ACTIONS - Number(integrationJobs.size > 0) : 0;
   for (const id of progress.ready.slice(0, runLimit)) {
     progress.next_actions.push(runAction(plan, id, nodes.get(id)!.node, "The subtask is ready and its prerequisites are complete."));
   }
@@ -2117,6 +3797,8 @@ export function computePlanProgress(
     progress.review_exhausted = reviewExhausted;
   }
   if (reviewExhausted.length > 0 || options.lineageExhaustion !== undefined) progress.review_exhausted = reviewExhausted;
+  if (budget) progress.budget = budget;
+  if (plan.halt_state) progress.halted = plan.halt_state;
   return progress;
 }
 

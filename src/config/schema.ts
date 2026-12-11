@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DRIVER_KINDS, DRIVER_METADATA, LEGACY_WRITE_PERMISSION_MODES } from "../drivers.js";
+import { ROLES, resolveRoleId } from "../roles/registry.js";
 
 /** Longest MCP server name an allowlist entry may hold. */
 export const MAX_MCP_ALLOWLIST_NAME_CHARS = 128;
@@ -10,6 +11,35 @@ export const MAX_MCP_ALLOWLIST_ENTRIES = 64;
 function dedupePreservingOrder(names: readonly string[]): string[] {
   return [...new Set(names)];
 }
+
+/**
+ * The canonical effort levels, weakest first. An effort outside this list (for example a CLI's "default") is opaque: it has no
+ * rank unless the model card maps it onto a level through `effort_profile.<effort>.rank`.
+ */
+export const EFFORT_LADDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type EffortLadderLevel = (typeof EFFORT_LADDER)[number];
+/** Strength of each ladder level; "off" and "none" both mean no reasoning and share the lowest rank. */
+export const EFFORT_RANK: Readonly<Record<EffortLadderLevel, number>> = Object.freeze({
+  off: 0, none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6,
+});
+
+/** Model cost tiers, cheapest first. */
+export const COST_TIERS = ["low", "medium", "high", "premium"] as const;
+/** What a model can do, as structured tags the router can filter on (the prose `strengths` stay free text). */
+export const MODEL_CAPABILITIES = [
+  "code", "tool_use", "structured_output", "vision", "long_context", "web_search", "reasoning", "image_generation",
+] as const;
+/** Input kinds a model accepts. */
+export const MODEL_MODALITIES = ["text", "image", "pdf", "audio", "video"] as const;
+export const MODEL_SPEED_TIERS = ["fast", "medium", "slow"] as const;
+
+/** Most models one role may list in `prefer_models`. */
+export const MAX_ROLE_PREFERRED_MODELS = 8;
+/** Most benchmark records one model card may hold. */
+export const MAX_MODEL_BENCHMARKS = 12;
+/** Bounds of `defaults.max_node_reroutes`. */
+export const MAX_NODE_REROUTES_LIMIT = 20;
+export const DEFAULT_MAX_NODE_REROUTES = 4;
 
 /**
  * MCP server names a write-mode worker may load (every other server is switched off). Entries are trimmed; an empty or
@@ -23,6 +53,46 @@ export const McpAllowlistSchema = z.array(z.string().trim().min(1).max(MAX_MCP_A
 /** How a CLI's native subagents behave for one job: "cli_limit" keeps the CLI's own limits, "off" disables them. */
 export const NativeSubagentPolicySchema = z.enum(["cli_limit", "off"]);
 export type NativeSubagentPolicy = z.output<typeof NativeSubagentPolicySchema>;
+
+/** How role briefs are chosen: none at all, the built-in charter only, or operator-configured files where present. */
+export const ROLE_PERSONA_MODES = ["off", "builtin", "configured"] as const;
+export type RolePersonaMode = (typeof ROLE_PERSONA_MODES)[number];
+/** Most skill names one role may hint at. */
+export const MAX_ROLE_SKILL_HINTS = 8;
+/** A skill hint is a bare skill name: never a path, a command, or free text. */
+export const ROLE_SKILL_HINT_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
+
+/**
+ * One `[roles.<role>]` table of the operator's config. `persona`: "builtin" forces the built-in charter, "file" requires a
+ * custom file (`persona_file`, else `<config_dir>/roles/<role>.md`), "none" disables the brief for this role.
+ */
+export const RoleOverrideSchema = z.strictObject({
+  persona: z.enum(["builtin", "file", "none"]).optional(),
+  persona_file: z.string().min(1).optional(),
+  skill_hints: z.array(z.string().regex(ROLE_SKILL_HINT_PATTERN)).max(MAX_ROLE_SKILL_HINTS).optional(),
+  /** Model ids or aliases the role prefers, best first; entries are trimmed and must not repeat. */
+  prefer_models: z.array(z.string().trim().min(1)).max(MAX_ROLE_PREFERRED_MODELS).optional(),
+}).superRefine((role, ctx) => {
+  addDuplicateIssues(role.prefer_models, "prefer_models", ctx);
+});
+/** The `[roles.<role>]` table under the name the routing code uses for it. */
+export const RoleConfigSchema = RoleOverrideSchema;
+export type RoleOverrideConfig = z.output<typeof RoleOverrideSchema>;
+
+/** Optional `[roles.<role>]` fields a sparse override may clear again through `_unset`. */
+export const ROLE_UNSETTABLE_FIELDS = ["persona", "persona_file", "skill_hints", "prefer_models"] as const;
+export const RoleUnsetSchema = z.array(z.enum(ROLE_UNSETTABLE_FIELDS));
+
+/** Reports every repeated entry of a list field at its own position. */
+function addDuplicateIssues(values: readonly string[] | undefined, field: string, ctx: z.RefinementCtx): void {
+  const seen = new Set<string>();
+  values?.forEach((value, position) => {
+    if (seen.has(value)) {
+      ctx.addIssue({ code: "custom", path: [field, position], message: `${field} entry ${JSON.stringify(value)} is listed more than once` });
+    }
+    seen.add(value);
+  });
+}
 
 export const DefaultsSchema = z.strictObject({
   locale: z.enum(["en", "ru"]).default("en"),
@@ -80,6 +150,42 @@ export const DefaultsSchema = z.strictObject({
   max_extensions: z.number().int().min(0).max(10).default(2),
   /** Untracked or ignored paths (relative to the source checkout) copied into every new job worktree. */
   worktree_seed: z.array(z.string().min(1)).default([]),
+  /**
+   * When true, `orch_integrate(action: "apply")` requires a passing recorded verification bound to the staged integration's
+   * exact `candidate_sha` and `artifact_digest`; otherwise apply is refused with VERIFICATION_REQUIRED.
+   */
+  require_verified_apply: z.boolean().default(false),
+  /** Most jobs one plan may admit; 0 disables the cap. */
+  max_jobs_per_plan: z.number().int().min(0).max(1000).default(0),
+  /** Most wall-clock seconds a plan may run, counted from its first admitted job; 0 disables the cap. */
+  max_wall_clock_sec_per_plan: z.number().int().min(0).max(604800).default(0),
+  /** Best-effort USD ceiling per plan from CLI-reported costs (always reported with `cost_coverage`); 0 disables the cap. */
+  max_cost_usd_per_plan: z.number().min(0).max(10000).default(0),
+  /** Fraction of any plan cap at which `launch: "ready"` and `auto_advance` stop starting new unstarted nodes so in-flight work finishes. */
+  plan_wind_down_ratio: z.number().min(0.5).max(0.99).default(0.9),
+  /** Halt a plan after this many consecutive non-throttle, non-cancelled terminal job failures; 0 disables the breaker. */
+  max_consecutive_plan_failures: z.number().int().min(0).max(50).default(0),
+  /**
+   * Specialist role brief injected ahead of a role-bound job's system context: "off" injects none, "builtin" always uses the
+   * built-in charter, "configured" also honors `[roles.<role>]` persona files and `<config_dir>/roles/<role>.md`.
+   */
+  role_personas: z.enum(ROLE_PERSONA_MODES).default("configured"),
+  /**
+   * Hard block, on by default: a verdict role (review, spec_review, security, judge) routed below its quality floor, or any role
+   * routed to a model whose `avoid_roles` lists it, is refused with CAPABILITY_MISMATCH in the preview and before any spawn.
+   * Only an unchanged pick of a plan stored before presets were retired stays exempt. Set false to only warn about breaches.
+   */
+  enforce_role_floors: z.boolean().default(true),
+  /** Most times one plan node may be moved to another route after a failure; 0 disables rerouting. */
+  max_node_reroutes: z.number().int().min(0).max(MAX_NODE_REROUTES_LIMIT).default(DEFAULT_MAX_NODE_REROUTES),
+  /** Operator ceiling: a route on a model above this cost tier is refused. Unset means no ceiling. */
+  max_cost_tier: z.enum(COST_TIERS).optional(),
+  /** Operator ceiling: a route above this effort, or at an effort with no known rank, is refused. Unset means no ceiling. */
+  max_effort: z.enum(EFFORT_LADDER).optional(),
+  /** Operator allowlist of model ids or aliases; every other model is refused. Unset allows all, an empty list allows none. */
+  allowed_models: z.array(z.string().min(1)).optional(),
+  /** Operator allowlist of vendor families (compared in lower case); a model of another or unknown vendor is refused. An empty list allows none. */
+  allowed_vendors: z.array(z.string().min(1).max(64)).optional(),
 });
 
 const entityMetadata = {
@@ -225,16 +331,106 @@ function mayOmitCardFacts(model: { source?: string; metadata_quality?: string })
   return model.source === "discovered" && model.metadata_quality !== "reviewed";
 }
 
+/** What is known about one effort of one model: where it sits on the ladder, what it costs relative to the default, and whether to avoid it. */
+export const EffortProfileEntrySchema = z.strictObject({
+  /** Maps an opaque effort name (for example "default") onto the canonical ladder; a ladder name always keeps its own rank. */
+  rank: z.enum(EFFORT_LADDER).optional(),
+  rel_cost: z.number().finite().positive().optional(),
+  rel_latency: z.number().finite().positive().optional(),
+  /** True when the effort should not be routed to; never allowed on the model's `default_effort`. */
+  avoid: z.boolean().optional(),
+  note: z.string().max(200).optional(),
+});
+
+/** One measured benchmark result with where and when it was measured. */
+export const ModelBenchmarkSchema = z.strictObject({
+  name: z.string().min(1).max(64),
+  score: z.number().finite(),
+  unit: z.string().min(1).max(32),
+  source: z.string().min(1).max(200),
+  measured_at: IsoDateSchema,
+  harness: z.string().min(1).max(64).optional(),
+  effort: z.string().min(1).max(32).optional(),
+});
+
+/** List prices in USD per million tokens as of a date; at least one rate must be given. */
+export const ModelPriceSchema = z.strictObject({
+  input_usd_per_mtok: z.number().finite().nonnegative().optional(),
+  output_usd_per_mtok: z.number().finite().nonnegative().optional(),
+  cached_input_usd_per_mtok: z.number().finite().nonnegative().optional(),
+  as_of: IsoDateSchema,
+  source: z.string().min(1).max(200).optional(),
+});
+const MODEL_PRICE_RATE_FIELDS = ["input_usd_per_mtok", "output_usd_per_mtok", "cached_input_usd_per_mtok"] as const;
+
+/** How well a model fits a role: 1 = weak, 2 = adequate, 3 = strong. */
+const RoleFitScoreSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
+
+/** Why `role` cannot key a per-role model field, or undefined when it is a canonical role id. */
+function canonicalRoleProblem(field: string, role: string): string | undefined {
+  if (Object.hasOwn(ROLES, role)) return undefined;
+  const canonical = resolveRoleId(role);
+  const hint = Object.hasOwn(ROLES, canonical) && canonical !== role ? `; "${role}" is an alias, use "${canonical}"` : "";
+  return `${field} entry ${JSON.stringify(role)} is not a canonical role${hint}; use one of ${Object.keys(ROLES).join(", ")}`;
+}
+
+type ModelPoolFields = {
+  efforts: string[];
+  default_effort: string;
+  role_fit?: Record<string, 1 | 2 | 3> | undefined;
+  capabilities?: string[] | undefined;
+  modalities?: string[] | undefined;
+  effort_profile?: Record<string, z.output<typeof EffortProfileEntrySchema>> | undefined;
+  benchmarks?: Array<z.output<typeof ModelBenchmarkSchema>> | undefined;
+  price?: z.output<typeof ModelPriceSchema> | undefined;
+};
+
+/** Cross-field rules of the structured model-pool fields; each one is checked against the efforts the (merged) card supports. */
+function validateModelPoolFields(model: ModelPoolFields, ctx: z.RefinementCtx): void {
+  for (const role of Object.keys(model.role_fit ?? {})) {
+    const problem = canonicalRoleProblem("role_fit", role);
+    if (problem) ctx.addIssue({ code: "custom", path: ["role_fit", role], message: problem });
+  }
+  addDuplicateIssues(model.capabilities, "capabilities", ctx);
+  addDuplicateIssues(model.modalities, "modalities", ctx);
+  for (const effort of Object.keys(model.effort_profile ?? {})) {
+    if (model.efforts.includes(effort)) continue;
+    ctx.addIssue({
+      code: "custom", path: ["effort_profile", effort],
+      message: `effort_profile entry ${JSON.stringify(effort)} is not one of the model's efforts (${model.efforts.join(", ")})`,
+    });
+  }
+  const profile = model.effort_profile;
+  if (profile && Object.hasOwn(profile, model.default_effort) && profile[model.default_effort].avoid === true) {
+    ctx.addIssue({
+      code: "custom", path: ["effort_profile", model.default_effort, "avoid"],
+      message: `effort_profile marks the default effort ${JSON.stringify(model.default_effort)} as avoid; pick another default_effort or drop avoid`,
+    });
+  }
+  model.benchmarks?.forEach((benchmark, position) => {
+    if (benchmark.effort === undefined || model.efforts.includes(benchmark.effort)) return;
+    ctx.addIssue({
+      code: "custom", path: ["benchmarks", position, "effort"],
+      message: `benchmarks effort ${JSON.stringify(benchmark.effort)} is not one of the model's efforts (${model.efforts.join(", ")})`,
+    });
+  });
+  if (model.price && MODEL_PRICE_RATE_FIELDS.every((field) => model.price?.[field] === undefined)) {
+    ctx.addIssue({ code: "custom", path: ["price"], message: `price needs at least one of ${MODEL_PRICE_RATE_FIELDS.join(", ")}` });
+  }
+}
+
 export const ModelSchema = z.strictObject({
   harness: z.string().min(1),
   cli_model: z.string().min(1).optional(),
   cli_provider: z.string().min(1).optional(),
   vendor_family: z.string().min(1).max(64).optional(),
   display_name: z.string().min(1),
+  /** One or two sentences on what the model is; shown next to the card, never parsed. */
+  description: z.string().max(280).optional(),
   tier: z.enum(["deep", "standard", "light", "specialist"]),
   efforts: z.array(z.string().min(1)).min(1),
   default_effort: z.string().min(1),
-  cost_tier: z.enum(["low", "medium", "high", "premium"]),
+  cost_tier: z.enum(COST_TIERS),
   cost_note: z.string().default(""),
   speed_note: z.string().default(""),
   context_window: z.number().int().positive().optional(),
@@ -242,6 +438,17 @@ export const ModelSchema = z.strictObject({
   weaknesses: z.array(z.string()).default([]),
   best_for: z.array(z.string()).default([]),
   avoid_for: z.array(z.string()).default([]),
+  /** Structured counterpart of the prose `avoid_for`: canonical role ids this model must not be routed to (checked against `ROLES`). */
+  avoid_roles: z.array(z.string().min(1)).optional(),
+  /** Per canonical role id, how well the model fits it (1 weak, 2 adequate, 3 strong). */
+  role_fit: z.record(z.string(), RoleFitScoreSchema).optional(),
+  capabilities: z.array(z.enum(MODEL_CAPABILITIES)).optional(),
+  modalities: z.array(z.enum(MODEL_MODALITIES)).optional(),
+  /** Per effort the model supports: its ladder rank, relative cost and latency, and whether to avoid it. */
+  effort_profile: z.record(z.string(), EffortProfileEntrySchema).optional(),
+  benchmarks: z.array(ModelBenchmarkSchema).max(MAX_MODEL_BENCHMARKS).optional(),
+  price: ModelPriceSchema.optional(),
+  speed_tier: z.enum(MODEL_SPEED_TIERS).optional(),
   checked_at: IsoDateSchema.optional(),
   source: z.enum(MODEL_SOURCES).optional(),
   metadata_quality: z.enum(METADATA_QUALITIES).optional(),
@@ -252,6 +459,11 @@ export const ModelSchema = z.strictObject({
   if (!model.efforts.includes(model.default_effort)) {
     ctx.addIssue({ code: "custom", path: ["default_effort"], message: "default_effort must be included in efforts" });
   }
+  model.avoid_roles?.forEach((role, position) => {
+    const problem = canonicalRoleProblem("avoid_roles", role);
+    if (problem) ctx.addIssue({ code: "custom", path: ["avoid_roles", position], message: problem });
+  });
+  validateModelPoolFields(model, ctx);
   if (mayOmitCardFacts(model)) return;
   for (const field of ["context_window", "checked_at"] as const) {
     if (model[field] === undefined) {
@@ -271,39 +483,13 @@ export const HARNESS_UNSETTABLE_FIELDS = [
 ] as const;
 export const MODEL_UNSETTABLE_FIELDS = [
   "cli_model", "cli_provider", "vendor_family", "context_window", "checked_at", "source", "metadata_quality", "discovered_at",
-  "template_id",
+  "template_id", "avoid_roles",
+  "description", "role_fit", "capabilities", "modalities", "effort_profile", "benchmarks", "price", "speed_tier",
 ] as const;
 
 /** `_unset` exists only in the sparse user file: the resolver applies it and strips it from the resolved entity. */
 export const HarnessUnsetSchema = z.array(z.enum(HARNESS_UNSETTABLE_FIELDS));
 export const ModelUnsetSchema = z.array(z.enum(MODEL_UNSETTABLE_FIELDS));
-
-export const PresetRoleSchema = z.strictObject({
-  harness: z.string(),
-  model: z.string(),
-  effort: z.string(),
-});
-
-/** Partial route replacing a preset role's route for one effort tier; omitted fields keep the role's own value. */
-export const PresetRoleOverrideSchema = z.strictObject({
-  harness: z.string().optional(),
-  model: z.string().optional(),
-  effort: z.string().optional(),
-});
-
-/** Per role: the route to use for fast and for deep subtasks instead of the role's standard route. */
-export const EffortTiersSchema = z.strictObject({
-  fast: PresetRoleOverrideSchema.optional(),
-  deep: PresetRoleOverrideSchema.optional(),
-});
-
-export const PresetSchema = z.strictObject({
-  description: z.string(),
-  roles: z.record(z.string(), PresetRoleSchema),
-  /** Optional per-role routes for fast and deep subtasks; a preset without it routes every subtask through `roles`. */
-  effort_tiers: z.record(z.string(), EffortTiersSchema).optional(),
-  ...entityMetadata,
-});
 
 /** Measured typical run times of one model in seconds; a planning hint, never a limit. */
 export const ModelLatencySchema = z.strictObject({
@@ -319,47 +505,63 @@ export const CatalogSchema = z.strictObject({
   aliases: z.record(z.string(), z.string().min(1)).default({}),
   harnesses: z.record(z.string(), HarnessSchema).default({}),
   models: z.record(z.string(), ModelSchema).default({}),
-  presets: z.record(z.string(), PresetSchema).default({}),
   /** Optional latency hints by model id. */
   latency: z.record(z.string(), ModelLatencySchema).optional(),
+  /** Per canonical role: persona source and skill hints (keys are checked against the role registry when resolved). */
+  roles: z.record(z.string(), RoleOverrideSchema).default({}),
 });
 
 /** The v0.4.0 defaults keys: always present in parsed output, optional for callers that build a legacy `DefaultsConfig` by hand. */
 type V040DefaultsKeys = "dirty_worktree_snapshot" | "max_review_rounds" | "max_extensions" | "worktree_seed";
-export type DefaultsConfig = Omit<z.output<typeof DefaultsSchema>, V040DefaultsKeys> & Partial<Pick<z.output<typeof DefaultsSchema>, V040DefaultsKeys>>;
+/** The swarm-control defaults keys: always present in parsed output, optional for callers that build a legacy `DefaultsConfig` by hand. */
+type SwarmControlDefaultsKeys =
+  | "require_verified_apply"
+  | "max_jobs_per_plan"
+  | "max_wall_clock_sec_per_plan"
+  | "max_cost_usd_per_plan"
+  | "plan_wind_down_ratio"
+  | "max_consecutive_plan_failures";
+/** The role-persona defaults keys: always present in parsed output, optional for callers that build a legacy `DefaultsConfig` by hand. */
+type RolePersonaDefaultsKeys = "role_personas";
+/** The role-floor defaults keys: always present in parsed output, optional for callers that build a legacy `DefaultsConfig` by hand. */
+type RoleFloorDefaultsKeys = "enforce_role_floors";
+/** The routing-policy defaults keys that carry a schema default: always present in parsed output, optional for a hand-built `DefaultsConfig`. */
+type RoutingPolicyDefaultsKeys = "max_node_reroutes";
+type OptionalDefaultsKeys =
+  | V040DefaultsKeys | SwarmControlDefaultsKeys | RolePersonaDefaultsKeys | RoleFloorDefaultsKeys | RoutingPolicyDefaultsKeys;
+export type DefaultsConfig = Omit<z.output<typeof DefaultsSchema>, OptionalDefaultsKeys> & Partial<Pick<z.output<typeof DefaultsSchema>, OptionalDefaultsKeys>>;
 export type HarnessConfig = z.output<typeof HarnessSchema>;
 export type ModelConfig = z.output<typeof ModelSchema> & { cli_model: string };
-export type PresetRole = z.output<typeof PresetRoleSchema>;
-export type PresetRoleOverride = z.output<typeof PresetRoleOverrideSchema>;
 export type ModelLatency = z.output<typeof ModelLatencySchema>;
-export type PresetConfig = z.output<typeof PresetSchema>;
 /** `defaults` stays source-compatible with legacy callers that omit the v0.4.0 keys; parsing through `CatalogSchema` always fills them. */
-export type Catalog = Omit<z.output<typeof CatalogSchema>, "models" | "defaults"> & {
+export type Catalog = Omit<z.output<typeof CatalogSchema>, "models" | "defaults" | "roles"> & {
   models: Record<string, ModelConfig>;
   defaults: DefaultsConfig;
+  /** Always filled when parsed through `CatalogSchema`; optional for callers that build a legacy catalog by hand. */
+  roles?: Record<string, RoleOverrideConfig>;
 };
 
 export type DefaultsPatch = Partial<DefaultsConfig>;
 export type HarnessPatch = Partial<HarnessConfig> & { _unset?: Array<(typeof HARNESS_UNSETTABLE_FIELDS)[number]> };
 export type ModelPatch = Partial<ModelConfig> & { _unset?: Array<(typeof MODEL_UNSETTABLE_FIELDS)[number]> };
-export type PresetPatch = Partial<Omit<PresetConfig, "roles">> & {
-  roles?: Record<string, Partial<PresetRole> | null>;
-};
+export type RolePatch = Partial<RoleOverrideConfig> & { _unset?: Array<(typeof ROLE_UNSETTABLE_FIELDS)[number]> };
 
 // Entity values stay `unknown` here so one malformed entity (for example `models.broken = false`) cannot fail the whole
 // file; the resolver checks each entity on its own and quarantines only the broken one.
 const entityOverrides = z.record(z.string(), z.unknown());
 
-// Validate entities after merging, so an override only has to supply changed fields.
+// Validate entities after merging, so an override only has to supply changed fields. Strict on purpose: every key here is
+// active. The retired preset keys of an old user file are taken out by the resolver before this schema sees the file.
 export const OverridesSchema = z.strictObject({
   schema_version: z.literal(1).optional(),
   defaults: z.record(z.string(), z.unknown()).optional(),
   aliases: z.record(z.string(), z.unknown()).optional(),
   harnesses: entityOverrides.optional(),
   models: entityOverrides.optional(),
-  presets: entityOverrides.optional(),
   /** Optional latency hints by model id; entries are validated per model when the config is resolved. */
   latency: z.record(z.string(), z.unknown()).optional(),
+  /** Sparse `[roles.<role>]` tables; each is validated (and quarantined on its own) when the config is resolved. */
+  roles: entityOverrides.optional(),
 });
 
 export type ConfigOverrides = z.output<typeof OverridesSchema>;

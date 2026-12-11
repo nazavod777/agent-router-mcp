@@ -83,6 +83,29 @@ export type ErrorCode =
   | "CONTENT_REFUSAL"
   /** A multi-round review ran out of rounds before it approved. */
   | "REVIEW_EXHAUSTED"
+  /** Apply refused: `defaults.require_verified_apply` is on and a matching passing verification is missing or stale. */
+  | "VERIFICATION_REQUIRED"
+  /** The plan reached 100% of a configured plan budget limit. */
+  | "BUDGET_EXHAUSTED"
+  /** The plan was halted by its consecutive-failure circuit breaker. */
+  | "PLAN_HALTED"
+  /**
+   * A shared write (or an apply) targets a checkout that an earlier job's unconfirmed process tree may still be changing. Durable
+   * across restarts and runners; only the local operator clears it (`agrmcp worktrees quarantine clear`). Never retryable.
+   */
+  | "CHECKOUT_QUARANTINED"
+  /** Integration refused: a server-owned review or judge gate of the candidate is missing, skipped, or its plan ledger is gone. */
+  | "INTEGRATION_GATE_BLOCKED"
+  /** Integration refused: the candidate is not the proven, unanimous winner of its tournament. */
+  | "TOURNAMENT_NOT_WINNER"
+  /** A node-level reroute (`orch_run` with `reroute: true`) is not possible for the node's current state or the requested route. */
+  | "REROUTE_NOT_ALLOWED"
+  /** The node already spent `defaults.max_node_reroutes` reroutes (manual and auto_advance ones share the counter). */
+  | "REROUTE_LIMIT_EXCEEDED"
+  /** `orch_cancel` with `skip: true` named a node that may not be skipped (not an idle optional readonly leaf, or already completed). */
+  | "SKIP_NOT_ALLOWED"
+  /** The plan node was skipped (`orch_cancel` with `skip: true`); it is terminal and is never launched again. */
+  | "NODE_SKIPPED"
   | "INTERNAL_ERROR";
 
 /** What to do after a CONTENT_REFUSAL: reroute to one independent model once, or stop and tell the user. */
@@ -96,8 +119,21 @@ export type ReviewMode = "sequential" | "parallel" | "unified";
 export type WorkflowTier = "fast" | "standard" | "high_stakes";
 /** How hard a subtask is, which steers the effort tier it is routed to. */
 export type SubtaskComplexity = "fast" | "standard" | "deep";
-/** Why a route was picked for a subtask. */
-export type SelectionSource = "override" | "preset" | "catalog_match" | "fallback";
+/**
+ * Why a route was picked for a subtask. New plans use "override" (the subtask named it), "route" (the plan's `routes[role]` or a
+ * tournament's `candidate_routes`), "pool" (picked from the model pool) and "reroute" (a runtime replacement).
+ */
+export type PlanSelectionSource = "override" | "route" | "pool" | "reroute";
+/** Sources only plans stored before pool-first routing carry; still read, never written by a new preview. */
+export type LegacySelectionSource = "preset" | "catalog_match" | "fallback";
+export type SelectionSource = PlanSelectionSource | LegacySelectionSource;
+/**
+ * Why a route is being judged at admission. Only the legacy "preset" (an unchanged preset pick of a historical plan) is exempt
+ * from role floors; a new preview never produces it.
+ */
+export type RouteAdmissionSource = SelectionSource;
+/** Whether a model card's facts are current: checked within `stale_after_days`, older than that, or never dated. */
+export type ModelFreshness = "fresh" | "stale" | "unknown";
 /** What an `orch_status` hold waits for; `quorum` wakes once enough of the selected jobs are terminal. */
 export type StatusWaitUntil = "any_change" | "any_terminal" | "all_terminal" | "quorum";
 /** Severity of one reviewer finding. */
@@ -138,11 +174,142 @@ export type VerificationEvidence = {
   status: "passed" | "failed" | "blocked" | "unverified";
   source: "host" | "delegated_sandbox" | "self_reported";
   candidate_sha?: string;
+  /** Digest of the exact artifact the check ran against; evidence with a different digest than the staged integration is stale. */
+  artifact_digest?: string;
   check_id?: string;
+  /** Exit code of the verification command, when it produced one. */
+  exit_code?: number;
+  /** Job that ran the check, when it ran as a delegated job. */
+  source_job_id?: string;
   summary?: string;
   /** ISO-8601 timestamp. */
   recorded_at: string;
 };
+
+/** How much of a plan's spend is covered by CLI-reported cost: every job, some jobs, or none. */
+export type CostCoverage = "complete" | "partial" | "none";
+/** The plan-level resource a budget limit measures. */
+export type PlanBudgetMetric = "jobs" | "wall_clock_sec" | "output_tokens" | "cost_usd";
+/** Plan budget position: under the wind-down ratio, between wind-down and the limit, or at/over a limit. */
+export type PlanBudgetState = "ok" | "wind_down" | "exhausted";
+
+/** Resolved plan-level budget; an absent limit is not enforced. */
+export interface PlanBudgetPolicy {
+  max_jobs?: number;
+  max_wall_clock_sec?: number;
+  max_output_tokens?: number;
+  max_cost_usd?: number;
+  /** Fraction of any limit at which unstarted nodes stop being launched so in-flight work finishes cleanly. */
+  wind_down_ratio: number;
+}
+
+/** Durable accounting behind a plan budget and its consecutive-failure circuit breaker. */
+export interface PlanBudgetUsage {
+  first_admitted_at?: string;
+  admitted_jobs: number;
+  admitted_job_ids: string[];
+  counted_job_ids: string[];
+  output_tokens: number;
+  cost_usd: number;
+  jobs_with_cost: number;
+  jobs_without_cost: number;
+  /** Terminal jobs that reported `usage.output_tokens`; absent in plans recorded before token coverage existed. */
+  jobs_with_output_tokens?: number;
+  /** Terminal jobs that reported no `usage.output_tokens`; absent in plans recorded before token coverage existed. */
+  jobs_without_output_tokens?: number;
+  consecutive_failures: number;
+  recent_failure_job_ids: string[];
+}
+
+/** Derived budget position of a plan, reported in `plan_progress.budget`. */
+export interface PlanBudgetStatus {
+  state: PlanBudgetState;
+  limits: Omit<PlanBudgetPolicy, "wind_down_ratio">;
+  wind_down_ratio: number;
+  used: { jobs: number; wall_clock_sec: number; output_tokens: number; cost_usd: number };
+  max_ratio: number;
+  triggering_metric?: PlanBudgetMetric;
+  cost_coverage: CostCoverage;
+  jobs_with_cost: number;
+  jobs_without_cost: number;
+  /** How many terminal jobs reported `usage.output_tokens`, computed like `cost_coverage`: output tokens are best effort too. */
+  token_coverage: CostCoverage;
+  jobs_with_output_tokens: number;
+  jobs_without_output_tokens: number;
+}
+
+/** Why a plan stopped launching work; it stays halted until the user decides. */
+export interface PlanHaltState {
+  reason: "consecutive_failures" | "budget_exhausted";
+  message: string;
+  threshold?: number;
+  count?: number;
+  triggering_metric?: PlanBudgetMetric;
+  failing_job_ids?: string[];
+  /** ISO-8601 timestamp. */
+  halted_at: string;
+  next_step: "ask_user";
+}
+
+/**
+ * A notice that an old user config still carries retired keys. They are ignored, never an error: the config loads as if they
+ * were absent, and `config_warnings` and `quarantined` stay untouched.
+ */
+export interface ConfigDeprecation {
+  code: "LEGACY_PRESETS_IGNORED";
+  /** The retired keys found in the user file: `presets.<id>` per preset table, `defaults.default_preset`, `defaults.auto_presets`. */
+  keys: string[];
+  message: string;
+}
+
+/**
+ * How a plan stored before presets were retired chose its preset. The `PresetSelection*` types below describe such stored plans
+ * only; a new plan never records a preset.
+ */
+export type PresetSelectionMode = "explicit" | "default" | "auto";
+
+/** A candidate preset that a selection rule considered and passed over, with why. */
+export interface PresetSelectionSkipped {
+  preset: string;
+  rule: string;
+  reason: string;
+}
+
+/** The structured plan facts auto selection classifies on; never the prompt text or the title. */
+export interface PresetSelectionSignals {
+  /** Sorted unique resolved role IDs of every expanded subtask (plus the workflow's author role). */
+  roles: string[];
+  /** Sorted unique resolved role IDs of the subtasks that run in write mode. */
+  write_roles: string[];
+  workflow_kind?: string;
+  /** The workflow tier in force (the caller's, or the computed floor when a tier policy applies). */
+  tier?: WorkflowTier;
+  /** Floor computed from the declared product scope paths and the security role only. */
+  scope_floor: WorkflowTier;
+  visual_review: boolean;
+  /** Resolved role ID of the workflow's author (`workflow.author_task_type`), when the caller set one. */
+  author_role?: string;
+  /** Sorted unique `complexity` values the expanded subtasks declare. */
+  complexities: SubtaskComplexity[];
+  /** True when there is at least one expanded subtask and every one declares complexity "fast". */
+  all_subtasks_fast: boolean;
+  /** Normalized host vendor family, when known. */
+  host_vendor?: string;
+}
+
+/** Why the plan runs on its preset; `preset` is always the concrete preset ID, never "auto". */
+export interface PresetSelectionInfo {
+  mode: PresetSelectionMode;
+  /** What the caller passed as `preset` (trimmed), or null when it was omitted. */
+  requested: string | null;
+  preset: string;
+  /** The rule that picked the preset ("explicit", "default_preset", an auto class, or "first_enabled"). */
+  rule: string;
+  reason: string;
+  skipped: PresetSelectionSkipped[];
+  /** Present for auto selection only: the signals the rules were evaluated on. */
+  signals?: PresetSelectionSignals;
+}
 
 export type ConcurrencyScope = DefaultsConfig["concurrency_scope"];
 
@@ -410,6 +577,31 @@ export interface JobTimeoutInfo {
   output_mode: "streaming" | "buffered";
 }
 
+/** Which role brief a job ran with: never the text itself, only its source and fingerprint. */
+export interface JobPersonaMeta {
+  /** Canonical role whose brief was injected. */
+  role: string;
+  /** "builtin": the shipped charter; "file": an operator-owned persona file from the user config directory. */
+  source: "builtin" | "file";
+  /** SHA-256 (hex) of the exact text inside `<role_brief>`. */
+  sha256: string;
+  /** UTF-8 size of that text. */
+  bytes: number;
+  /** Set when a persona file was cut to its size cap. */
+  truncated?: boolean;
+  /** Skill hints that reached the brief; absent when none were configured or the harness cannot load skills natively. */
+  skill_hints_applied?: string[];
+}
+
+/** A plan node whose integration gates a continuation inherited from a job it continues (see `JobRecord.origin_gate_targets`). */
+export interface OriginGateTarget {
+  plan_id: string;
+  /** Absent when the continued job ran under the plan but named none of its nodes. */
+  subtask_id?: string;
+  /** The continued job that ran under that node: the attempt the node's gates are judged on. */
+  job_id: string;
+}
+
 export interface JobRecord {
   job_id: string;
   version: number;
@@ -419,6 +611,11 @@ export interface JobRecord {
   model: string;
   cli_model: string;
   effort: string;
+  /**
+   * Only when the model name pins another effort (Antigravity `<model>-high`): the effort the CLI really runs at, which the
+   * admission gate judged. Absent when it equals `effort`. The same value `orch_plan_preview` shows on the row.
+   */
+  native_effort?: string;
   mode: RunMode;
   isolation: IsolationMode;
   security_guarantee: SecurityGuarantee;
@@ -426,6 +623,8 @@ export interface JobRecord {
   role?: string;
   /** The role exactly as the caller passed it; present only when it differs from the canonical `role`. */
   role_requested?: string;
+  /** The role brief injected ahead of the system context; absent for role-less jobs or when briefs are off. */
+  persona?: JobPersonaMeta;
   /** Why the route differs from the planned or inherited one; absent when the job runs the route it was given. */
   override_reason?: OverrideReason;
   /**
@@ -435,6 +634,32 @@ export interface JobRecord {
   owner?: { pid: number; host_id: string };
   label?: string;
   plan_id?: string;
+  /**
+   * Set (true or false) on every plan-bound job. True: the plan had a durable budget or failure circuit breaker. False: the plan was
+   * read and carried neither. Propagated to continuations: only an explicit `false` lets a bare continuation outlive an absent plan
+   * ledger; `true` or an absent value (unknown, such as a legacy record) fails closed.
+   */
+  plan_governed?: boolean;
+  /**
+   * Whether the plan node this job runs binds its result to an integration gate (a required review or judge, a tournament), read
+   * from the plan ledger under its lock at admission. Only an explicit `false` lets the job's result be integrated after the
+   * plan ledger aged out; `true` or an absent value (a job of no node, a legacy record) fails closed. Says nothing about budgets:
+   * that is `plan_governed`.
+   */
+  integration_gated?: boolean;
+  /**
+   * Set (possibly empty) on every continuation: the plan nodes of the jobs it continues, other than the node it runs itself,
+   * nearest ancestor first and one entry per node. A continuation carries the work of those jobs (it may run in their worktree),
+   * so integrating it needs every listed job to pass the integration gates of its own node as well. Written at admission from the
+   * parent's record and never rebuilt from a parent that may be gone later; a continuation record without it (saved by an older
+   * version) is resolved by walking `continued_from`, and fails closed when that chain cannot be read.
+   */
+  origin_gate_targets?: OriginGateTarget[];
+  /**
+   * The Git checkout a delegated readonly/testing job ran in and verified unchanged from its start to its finish: the real working
+   * directory with the HEAD commit and working-tree digest it observed. `record_verification` binds a delegated source to it.
+   */
+  verified_checkout?: { cwd: string; head: string; tree: string };
   subtask_id?: string;
   /** Task-scoped ID shared by plans of one user prompt; gates opt-in `continue_from_job_id` handoffs. */
   context_id?: string;

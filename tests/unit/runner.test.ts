@@ -2162,10 +2162,13 @@ describe("OrchestratorRunner", () => {
       expect(job.warnings.join(" ")).toContain("fixture: cannot kill");
       expect(job.error).not.toHaveProperty("resume");
       expect(performance.now() - started).toBeLessThan(5_000);
-      // The slot is free again (max_concurrency = 1) and the checkout is marked as possibly still being written to.
-      const next = await runner.run({ ...runRequest, cwd, mode: "write", isolation: "shared" });
-      expect(next.status).toBe("completed");
-      expect(next.warnings.join(" ")).toContain("could not terminate its process tree");
+      // The checkout is quarantined: the next shared write is refused, not merely warned.
+      await expect(runner.run({ ...runRequest, cwd, mode: "write", isolation: "shared" })).rejects.toMatchObject({
+        code: "CHECKOUT_QUARANTINED", retryable: false, safe_to_reroute: false, details: { quarantined_job_id: job.job_id },
+        message: expect.stringContaining("could not terminate its process tree"),
+      });
+      // The slot is free again (max_concurrency = 1): a run that does not write into the checkout still starts.
+      expect((await runner.run({ ...runRequest, cwd })).status).toBe("completed");
     } finally {
       terminate.mockRestore();
       if (survivor !== undefined && isLive(survivor)) process.kill(-survivor, "SIGKILL");
@@ -2246,6 +2249,42 @@ describe("OrchestratorRunner", () => {
     expect(await outcome).toMatchObject({ name: "AbortError" });
     expect(isLive(pid)).toBe(false);
     expect(runner.getJob(queued.job_id)?.status).toBe("cancelled");
+  });
+
+  it("keeps the live child when a detached synchronous run loses its request signal", async () => {
+    await configure();
+    const abort = new AbortController();
+    const pending = runner.run({ ...runRequest, prompt: IDLE_SCRIPT, signal: abort.signal, detachOnAbort: true });
+    const outcome = pending.catch((error: unknown) => error);
+    const [queued] = await runner.waitForStatus({ sinceVersion: 0, waitMs: 2_000 });
+    const pid = await waitUntilSpawned(queued.job_id);
+    abort.abort();
+    expect(await outcome).toMatchObject({ name: "AbortError" });
+    // The wait ended, the job did not: it is still running and its process is alive until someone cancels it.
+    expect(runner.getJob(queued.job_id)?.status).toBe("running");
+    expect(isLive(pid)).toBe(true);
+    await runner.cancelJob(queued.job_id);
+    expect(isLive(pid)).toBe(false);
+  });
+
+  it("bounds admission and the wait by one wait_ms deadline, so a slow admission cannot hold the call past it", async () => {
+    await configure();
+    let finishAdmission!: () => void;
+    const admissionGate = new Promise<void>((resolve) => { finishAdmission = resolve; });
+    const store = (runner as unknown as { store: { initialize(jobId: string): Promise<void> } }).store;
+    const initialize = store.initialize.bind(store);
+    vi.spyOn(store, "initialize").mockImplementation(async (jobId) => {
+      await admissionGate;
+      return initialize(jobId);
+    });
+    const startedAt = performance.now();
+    const job = await runner.run({ ...runRequest, prompt: IDLE_SCRIPT, wait_ms: 100 });
+    // Admission is still pending after wait_ms: the call returns the queued job instead of waiting for the admission to finish.
+    expect(performance.now() - startedAt).toBeLessThan(2_000);
+    expect(job.status).toBe("queued");
+    finishAdmission();
+    expect(isLive(await waitUntilSpawned(job.job_id))).toBe(true);
+    await runner.cancelJob(job.job_id);
   });
 
   it("returns from an explicit sync wait while leaving the running job available", async () => {
@@ -2960,7 +2999,7 @@ describe("OrchestratorRunner", () => {
     } as const;
     const POISON_WARNING = "could not terminate its process tree";
 
-    it("only warns after a clean self-exit and leaves the checkout usable", async () => {
+    it("keeps a clean self-exit completed with a warning, but never treats its unverified tree as stopped: the leased checkout is quarantined", async () => {
       await configure();
       const cwd = await createRepo();
       const terminate = vi.spyOn(processTree, "terminateProcessTree").mockResolvedValue(UNREADABLE_TABLE);
@@ -2970,8 +3009,11 @@ describe("OrchestratorRunner", () => {
         expect(job.warnings.join(" ")).toContain("Could not verify that the process tree ended after a clean exit");
         expect(job.warnings.join(" ")).not.toContain("Could not terminate the process tree");
         expect(terminate).toHaveBeenCalledWith(expect.objectContaining({ rootExited: true }));
-        const next = await runner.run({ ...runRequest, cwd, mode: "write", isolation: "shared" });
-        expect(next.warnings.join(" ")).not.toContain(POISON_WARNING);
+        // The lease is not released: nothing proves no child is left writing, so it became a durable quarantine entry.
+        await expect(runner.run({ ...runRequest, cwd, mode: "write", isolation: "shared" })).rejects.toMatchObject({
+          code: "CHECKOUT_QUARANTINED", retryable: false, safe_to_reroute: false, details: { quarantined_job_id: job.job_id },
+          message: expect.stringContaining(POISON_WARNING),
+        });
       } finally {
         terminate.mockRestore();
       }
@@ -2985,8 +3027,10 @@ describe("OrchestratorRunner", () => {
         const job = await runner.run({ ...runRequest, cwd, mode: "write", isolation: "shared", prompt: "setTimeout(() => {}, 1_300)", timeout_sec: 1 });
         expect(job.status).toBe("timed_out");
         expect(job.warnings.join(" ")).toContain("Could not terminate the process tree");
-        const next = await runner.run({ ...runRequest, cwd, mode: "write", isolation: "shared" });
-        expect(next.warnings.join(" ")).toContain(POISON_WARNING);
+        await expect(runner.run({ ...runRequest, cwd, mode: "write", isolation: "shared" })).rejects.toMatchObject({
+          code: "CHECKOUT_QUARANTINED", retryable: false, safe_to_reroute: false, details: { quarantined_job_id: job.job_id },
+          message: expect.stringContaining(POISON_WARNING),
+        });
       } finally {
         terminate.mockRestore();
       }
@@ -3008,7 +3052,7 @@ describe("OrchestratorRunner", () => {
       }
     }
 
-    it("offers no resume call, refuses a continuation and warns a plain second writer", async () => {
+    it("offers no resume call and refuses both a continuation and a plain second writer", async () => {
       await configure();
       const cwd = await createRepo();
       const poisoned = await timeOutPoisoned(cwd);
@@ -3018,11 +3062,14 @@ describe("OrchestratorRunner", () => {
 
       const request = { ...runRequest, cwd, mode: "write", isolation: "shared" } as const;
       await expect(runner.run({ ...request, continue_from_job_id: poisoned.job_id }))
-        .rejects.toMatchObject({ code: "CONCURRENCY_LIMIT", retryable: false, message: expect.stringContaining("could not terminate its process tree") });
-      const next = await runner.run(request);
-      expect(next).toMatchObject({ status: "completed" });
-      expect(next.continued_from).toBeUndefined();
-      expect(next.warnings.join(" ")).toContain("could not terminate its process tree");
+        .rejects.toMatchObject({
+          code: "CHECKOUT_QUARANTINED", retryable: false, safe_to_reroute: false,
+          message: expect.stringContaining("continuation of a shared write is refused"),
+        });
+      await expect(runner.run(request)).rejects.toMatchObject({
+        code: "CHECKOUT_QUARANTINED", retryable: false, safe_to_reroute: false, details: { quarantined_job_id: poisoned.job_id },
+        message: expect.stringContaining("could not terminate its process tree"),
+      });
       // Another isolation mode never touches the poisoned checkout.
       const readonly = await runner.run({ ...runRequest, cwd, continue_from_job_id: poisoned.job_id });
       expect(readonly.warnings.join(" ")).not.toContain("could not terminate its process tree");
@@ -3035,10 +3082,11 @@ describe("OrchestratorRunner", () => {
       runner.savePlan({ plan_id: "poisoned-plan", cwd, items: [item] });
       const poisoned = await timeOutPoisoned(cwd, "poisoned-plan");
       expect(poisoned.status).toBe("timed_out");
-      const retry = await runner.run({ plan_id: "poisoned-plan", subtask_id: "write", prompt: OK_SCRIPT });
-      expect(retry).toMatchObject({ status: "completed" });
-      expect(retry.continued_from).toBeUndefined();
-      expect(retry.warnings.join(" ")).toContain("could not terminate its process tree");
+      // Neither continued nor restarted: the retry is refused before any job exists, so the node's latest attempt stays the poisoned one.
+      await expect(runner.run({ plan_id: "poisoned-plan", subtask_id: "write", prompt: OK_SCRIPT })).rejects.toMatchObject({
+        code: "CHECKOUT_QUARANTINED", retryable: false, safe_to_reroute: false, details: { quarantined_job_id: poisoned.job_id },
+      });
+      expect(runner.listJobs().filter((job) => job.plan_id === "poisoned-plan").map((job) => job.job_id)).toEqual([poisoned.job_id]);
     }, 15_000);
   });
 

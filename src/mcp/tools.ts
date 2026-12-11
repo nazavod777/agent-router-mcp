@@ -16,14 +16,17 @@ import { resolveModelAlias, type ConfigManager, type ConfigSnapshot, type Resolv
 import { createSecretRedactor, logger, redactSecrets } from "../logging.js";
 import {
   ARTIFACT_INPUT_PARTS, buildPlanPreview, COMPLEXITY_LEVELS, delegationAvailability, MAX_CANDIDATES, MAX_SHARDS, PlanPreviewError,
-  suggestRuntimeAlternatives, TOURNAMENT_DIVERSITIES, type DelegationAvailability,
-  type PlanLiveConcurrency, type PlanPreviewResult, type PlanSubtaskInput,
+  legacyPresetDeprecation, suggestRuntimeAlternatives, TOURNAMENT_DIVERSITIES, type DelegationAvailability,
+  type PlanLiveConcurrency, type PlanPreviewResult, type PlanRouteInput, type PlanSubtaskInput,
 } from "../planner/preview.js";
+import { rankPoolCandidates } from "../planner/pool.js";
 import {
   DELIVERABLE_ROUTING_KEYS, MAX_DELIVERABLES, MIN_DELIVERABLES, REVIEW_MODES, WORKFLOW_KINDS, WORKFLOW_LAYOUTS, WORKFLOW_TIERS,
   type WorkflowDeliverable, type WorkflowSpec,
 } from "../planner/workflows.js";
-import { ROLES, UNKNOWN_VENDOR, getRoleDefinition, inferVendorFamily, keywordsForRole, resolveRoleId } from "../roles/registry.js";
+import {
+  ROLES, ROLE_FLOORS, UNKNOWN_VENDOR, defaultModeForRole, getRoleDefinition, inferVendorFamily, keywordsForRole, resolveRoleId,
+} from "../roles/registry.js";
 import { resolveHarnessConcurrency } from "../runtime/concurrency.js";
 import { CONTRACT_KINDS } from "../runtime/contracts.js";
 import { allowedRootsFromEnv, checkRecursionLimit, revalidateCwd, validateCwd, type ValidatedCwd } from "../runtime/guard.js";
@@ -32,12 +35,12 @@ import { truncateUtf8 } from "../runtime/output.js";
 import type { PlanProgressSummary } from "../runtime/plan-ledger.js";
 import { deriveSessionKey, sessionDisplayId } from "../runtime/session-key.js";
 import {
-  defaultFailureScope, type IntegrateResponse, type JobActivity, type OrchestratorRunner, type QueueExplanation,
+  assertSystemContextFits, defaultFailureScope, type IntegrateResponse, type JobActivity, type OrchestratorRunner, type QueueExplanation,
   type RunJobRequest, type WaitForStatusOptions, type WaitForStatusResult,
 } from "../runtime/runner.js";
 import type {
-  EcosystemEnvelope, ErrorCode, HarnessConcurrencyInfo, HarnessHealth, JobRecord, ReviewExhaustedDetails, RunMode, StructuredError,
-  SubtaskRequirements,
+  ConfigDeprecation, EcosystemEnvelope, ErrorCode, HarnessConcurrencyInfo, HarnessHealth, JobRecord, ReviewExhaustedDetails, RunMode,
+  StructuredError, SubtaskRequirements,
 } from "../types.js";
 import { RunIdempotencyLedger, canonicalMcpRequest, runFingerprint, type IdempotentRun } from "./idempotency.js";
 import {
@@ -51,7 +54,7 @@ export interface ToolDependencies {
   runner: Pick<OrchestratorRunner<PlanPreviewResult>, "savePlan" | "getPlan" | "getRuntimeDegradations" | "clearRuntimeDegradations" | "run" | "getJob" | "listJobs" |
     "waitForStatus" | "readLogs" | "cancelJob" | "shutdown"> &
     Partial<Pick<OrchestratorRunner<PlanPreviewResult>, "waitForStatusDetailed" | "getJobActivity" | "getConcurrencySnapshot" | "explainQueue" |
-      "savePlanDurable" | "getPersistedPlan" | "getPlanProgress" | "integrate" | "launchReady" | "cancelPlan" | "getJudgeLabelMap" | "getJobSavedSubtaskRef" | "recursionLimitError">>;
+      "savePlanDurable" | "getPersistedPlan" | "getPlanProgress" | "integrate" | "launchReady" | "cancelPlan" | "skipNode" | "getJudgeLabelMap" | "getJobSavedSubtaskRef" | "recursionLimitError">>;
   /** Interval between `notifications/progress` heartbeats while orch_status holds (default 15000). */
   progressIntervalMs?: number;
   /** Hold cap for clients that send no progress token, and the first ramp step for those that do (default 40000). */
@@ -67,18 +70,26 @@ export interface ToolDependencies {
 type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 
 const BRIEF_CATALOG_BYTES = 8_000;
+/** Bounds of the `orch_catalog` filters `roles`, `top` and `models`. */
+const MAX_CATALOG_ROLES = 25;
+const MAX_CATALOG_TOP = 20;
+const MAX_CATALOG_MODELS = 12;
+/** Page size of a full catalog when the caller sets no `limit` (a brief page defaults to every matching model). */
+const DEFAULT_FULL_CATALOG_LIMIT = 20;
 const PLAN_TTL_MS = 60 * 60 * 1_000;
 const DEFAULT_OUTPUT_BYTES = 24_000;
 /** Top-level note of a full catalog page that had to drop the per-harness ecosystem tables to fit its byte budget. */
 const ECOSYSTEM_OMITTED_HINT =
   'Per-harness ecosystem_envelopes did not fit this page; pass harness: "<id>" (or run agrmcp doctor --json) to see them.';
-/** Top-level note of a full catalog page whose preset details were cut to their first sentence to fit its byte budget. */
-const PRESETS_COMPACTED_HINT = 'Preset details did not fit this page; pass preset: "<id>" for one preset\'s roles.';
 const DIAGNOSTICS_TRIMMED_HINT = 'Probe diagnostics and model card prose did not fit this page; pass harness: "<id>" or run agrmcp doctor --json for them.';
 /** Optional probe diagnostics a full catalog row sheds before its ecosystem tables (top level and inside `concurrency`). */
 const TRIMMABLE_ROW_DIAGNOSTICS: readonly string[] = ["binary_path", "note", "reason", "warnings", "config_files"];
 /** Free-text fields of a full model card, shed together with the probe diagnostics. */
-const TRIMMABLE_MODEL_PROSE: readonly string[] = ["cost_note", "speed_note", "strengths", "weaknesses", "best_for", "avoid_for"];
+const TRIMMABLE_MODEL_PROSE: readonly string[] = ["description", "cost_note", "speed_note", "strengths", "weaknesses", "best_for", "avoid_for"];
+/** A model's `role_fit` score (0..3) at or above which a `task_type` filter counts it as made for the role. */
+const STRONG_ROLE_FIT = 3;
+/** Hint of a brief catalog page: where the rest of a model's card, and a ranking by role, come from. */
+const BRIEF_CATALOG_HINT = 'detail: "full" or models: [ids] give full cards; roles: [ids] with top ranks the pool per role.';
 
 function withoutKeys<T extends object>(value: T, keys: readonly string[]): T {
   return Object.fromEntries(Object.entries(value).filter(([key]) => !keys.includes(key))) as T;
@@ -101,6 +112,29 @@ function slimConfigWarnings(warnings: readonly string[]): { config_warnings: str
   return {
     config_warnings: warnings.slice(0, SLIM_CONFIG_WARNINGS).map(clip),
     ...(warnings.length > SLIM_CONFIG_WARNINGS ? { config_warnings_total: warnings.length } : {}),
+  };
+}
+
+/** A tool reply names at most this many retired keys per notice (fewer once it sheds metadata); `agrmcp config show --json` lists them all. */
+const TOOL_DEPRECATION_KEYS = 8;
+const SLIM_TOOL_DEPRECATION_KEYS = 3;
+const TOOL_DEPRECATION_KEY_BYTES = 80;
+
+/**
+ * The `config_deprecations` field of a tool reply: absent when the user config carries no retired keys, so a clean config
+ * costs no bytes. `slim` drops the message (the code and the keys say the same) for a reply that is shedding detail to fit.
+ */
+function configDeprecationNote(deprecations: readonly ConfigDeprecation[], slim = false): { config_deprecations?: object[] } {
+  if (deprecations.length === 0) return {};
+  const maxKeys = slim ? SLIM_TOOL_DEPRECATION_KEYS : TOOL_DEPRECATION_KEYS;
+  const clip = (key: string) => Buffer.byteLength(key) <= TOOL_DEPRECATION_KEY_BYTES ? key : `${clipBytes(key, TOOL_DEPRECATION_KEY_BYTES - 3)}...`;
+  return {
+    config_deprecations: deprecations.map(({ code, keys, message }) => ({
+      code,
+      keys: keys.slice(0, maxKeys).map(clip),
+      ...(keys.length > maxKeys ? { keys_total: keys.length } : {}),
+      ...(slim ? {} : { message }),
+    })),
   };
 }
 
@@ -215,15 +249,26 @@ const CATALOG_SHAPE = {
   detail: looseEnum(["brief", "full"], { compact: "brief", short: "brief", summary: "brief", verbose: "full", detailed: "full" }, "brief"),
   search: optStr(),
   task_type: optStr(),
-  preset: optStr().describe("Return only this preset, with its full role map."),
-  include_preset_roles: optBool(false).describe("Return full role maps for all presets."),
+  preset: optStr().describe("Retired: accepted and ignored (the reply reports deprecations: LEGACY_PRESET_ARGUMENT_IGNORED). The catalog lists models, not presets."),
+  include_preset_roles: optBool().describe("Retired: accepted and ignored, like preset."),
   harness: optStr(),
   tier: looseEnum(["deep", "standard", "light", "specialist"]),
   include_unavailable: optBool(),
   refresh_health: optBool(false),
-  limit: optInt({ min: 1, max: 100, clampMax: 100, default: 20 }),
+  roles: optStrList().describe(`Role ids or aliases (at most ${MAX_CATALOG_ROLES}): keep only models eligible for at least one, best first.`),
+  top: optInt({ min: 1, max: MAX_CATALOG_TOP }).describe(`With roles: keep only the best ${MAX_CATALOG_TOP} or fewer models per role.`),
+  models: optStrList().describe(`Model ids or aliases (at most ${MAX_CATALOG_MODELS}): return their full cards.`),
+  limit: optInt({ min: 1, max: 100, clampMax: 100 })
+    .describe("Most models per page. Omitted: 20 for detail full, every matching model for brief (until its byte budget)."),
   offset: optInt({ min: 0, default: 0 }).describe("Skip this many matching models (use next_offset to paginate)."),
 };
+
+/** JSON schema of one explicit route, shared by `routes` (per role) and `candidate_routes` (per tournament candidate). */
+const ROUTE_JSON_SCHEMA = {
+  type: "object",
+  properties: { model: { type: "string" }, harness: { type: "string" }, effort: { type: "string" } },
+  required: ["model"],
+} as const;
 
 const OVERRIDE_SHAPE = { harness: optStr(), model: optStr(), effort: optStr() };
 const OVERRIDE_KEYS = Object.keys(OVERRIDE_SHAPE);
@@ -234,6 +279,14 @@ const TOURNAMENT_SHAPE = {
   candidates: optInt().describe(`Number of competing write attempts, ${MIN_CANDIDATES}..${MAX_CANDIDATES}.`),
   diversity: looseEnum(TOURNAMENT_DIVERSITIES),
   judge_permutations: optInt().describe("One or two blind judges."),
+  // Strict, never coerced: `optStrList` would drop a null element and split a string on commas, silently shifting every later angle
+  // onto the wrong candidate. The raw value reaches `tournamentOptions`, which refuses anything but an array of non-blank strings.
+  angles: z.unknown().optional().meta({ type: "array", items: { type: "string" } })
+    .describe("Distinct starting approach angle per tournament candidate (JSON array of non-blank strings, length must equal candidates, each <= 300 chars); never shown to the blind judge."),
+  // Strict, never coerced, for the same reason as `angles`: the list is positional (`candidate_routes[i]` runs candidate i + 1).
+  candidate_routes: z.unknown().optional().meta({ type: "array", items: ROUTE_JSON_SCHEMA })
+    .describe("Tournament only: one explicit route { model, harness?, effort? } per candidate (JSON array, length must equal candidates); " +
+      "the routes must honour diversity, and the subtask must not also name a harness or model."),
 };
 
 const READ_SCOPE_ALIASES = { workspace: "cwd_only", host: "host_readable", external: "host_readable" } as const;
@@ -273,7 +326,14 @@ const SUBTASK_SHAPE = {
   isolation: looseEnum(ISOLATIONS, ISOLATION_ALIASES),
   // The 1..8 range is enforced in toPlanSubtasks so an out-of-range count gets a precise INVALID_INPUT, not a generic schema error.
   shards: optInt().describe(`Split into N independent shards, 1..${MAX_SHARDS} (ids <id>#1..<id>#N). Write shards always run in worktrees.`),
-  override: optObj(z.looseObject(OVERRIDE_SHAPE)),
+  harness: optStr().describe("Run this subtask on this harness. An explicit choice routing never replaces; with model, the model must belong to it."),
+  model: optStr().describe("Run this subtask on this model (ID or alias). An explicit choice routing never replaces."),
+  effort: optStr().describe("Pin this subtask's effort; alone it keeps the routed model. A model that does not support it is refused with MODEL_UNSUPPORTED."),
+  override: optObj(z.looseObject(OVERRIDE_SHAPE)).describe("Backwards-compatible spelling of harness / model / effort; a field given in both places must name the same value."),
+  // Strict, never coerced ("true" or 1 would silently make a gating subtask non-gating): see `toPlanSubtasks`.
+  optional: z.unknown().optional().meta({ type: "boolean" })
+    .describe("JSON true or false only. True marks an independent readonly leaf nothing else needs: its failure never gates integration. " +
+      "Refused on write subtasks, judges, verdict gates, tournaments, generated workflow stages and any subtask another one references."),
   depends_on: optStrList(),
   scope: optStrList(),
   acceptance: optStrList(),
@@ -283,7 +343,7 @@ const SUBTASK_SHAPE = {
   prompt: optStr().describe("Stored English prompt for single runs, batch launch, or auto-advance."),
   requires: REQUIRES_FIELD,
   complexity: looseEnum(COMPLEXITY_LEVELS)
-    .describe('How hard the subtask is (default "standard"). "fast"/"deep" pick the preset\'s lighter/heavier route; review, security and judge roles ignore it.'),
+    .describe('How hard the subtask is (default "standard"). "fast"/"deep" step the routed effort down/up one level; review, security and judge roles ignore it.'),
   // F9: strict, never coerced ("true", 1 or null would silently switch effort right-sizing): the raw value reaches
   // `toPlanSubtasks`, which refuses anything but a JSON boolean with INVALID_INPUT; tools/list still advertises a boolean.
   delta_review: z.unknown().optional().meta({ type: "boolean" })
@@ -293,14 +353,12 @@ const SUBTASK_SHAPE = {
   ...TOURNAMENT_SHAPE,
 };
 
-/** Loose so a misplaced key (for example `model` instead of `override.model`) is reported in `ignored_arguments`, not dropped silently. */
+/** Loose so a misplaced key (for example `read_dirs` instead of `requires.external_read_paths`) is reported in `ignored_arguments`, not dropped silently. */
 const SUBTASK_INPUT = z.looseObject(SUBTASK_SHAPE);
 const SUBTASK_KEYS = Object.keys(SUBTASK_SHAPE);
 /** Misplaced or invented keys that name the `requires` object; reported as hints wherever `requires` is accepted. */
 const REQUIRES_KEY_HINTS = { readonly_requirements: "requires", read_dirs: "requires.external_read_paths" } as const;
-const SUBTASK_KEY_HINTS = {
-  harness: "override.harness", model: "override.model", effort: "override.effort", ...REQUIRES_KEY_HINTS,
-} as const;
+const SUBTASK_KEY_HINTS = REQUIRES_KEY_HINTS;
 
 const DELIVERABLE_SHAPE = {
   id: optStr({ blank: "keep" }).describe("Safe ID (letters, digits, _ and -, at most 32); prefixes the deliverable's node IDs."),
@@ -334,17 +392,40 @@ const WORKFLOW_SHAPE = {
 const WORKFLOW_KEYS = Object.keys(WORKFLOW_SHAPE);
 const WORKFLOW_KEY_HINTS = REQUIRES_KEY_HINTS;
 
+const PLAN_BUDGET_SHAPE = {
+  max_jobs: optInt(),
+  max_wall_clock_sec: optInt(),
+  max_output_tokens: optInt(),
+  max_cost_usd: optNum(),
+  wind_down_ratio: optNum(),
+};
+
 const PLAN_PREVIEW_SHAPE = {
   exclude_harnesses: optStrList().describe("Skip these harnesses when selecting models (e.g. after quota/auth failure)."),
   exclude_models: optStrList().describe("Skip these models when selecting models."),
   locale: looseEnum(["en", "ru"], { english: "en", russian: "ru" }).describe("Output language for plan table and warnings (default: en)."),
-  host_vendor: optStr().describe('Vendor family of the host agent (e.g. "anthropic", "openai", "google", "deepseek", "zai"); used to warn when advisors share it.'),
+  host_vendor: optStr().describe('Vendor family of the host agent (e.g. "anthropic", "openai", "google", "deepseek", "zai"); used to warn when advisors share it. Suggested replacements always meet the role\'s quality floor.'),
   intent: looseEnum(["general", "design_consult"], { design: "design_consult", consult: "design_consult", consultation: "design_consult" })
-    .describe('"design_consult" warns when any advisor matches host_vendor or advisors collapse to one vendor. Omitted: a readonly architecture + second_opinion pair counts as a consultation; "general" never does.'),
+    .describe('"design_consult" warns when any advisor matches host_vendor or advisors collapse to one vendor; a partial overlap with no ' +
+      'ready floor-meeting third vendor is only noted (the stronger route is kept). Omitted: a readonly architecture + second_opinion pair counts as a consultation; "general" never does.'),
   subtasks: optObjList(SUBTASK_INPUT).describe("At least one { id, task_type, title? } unless workflow is supplied; extra subtasks can depend on workflow nodes."),
   workflow: optObj(z.looseObject(WORKFLOW_SHAPE)),
+  budget: optObj(z.looseObject(PLAN_BUDGET_SHAPE)).describe(
+    "Optional per-plan caps { max_jobs, max_wall_clock_sec, max_output_tokens, max_cost_usd, wind_down_ratio }; tighten-only against the operator's " +
+    "defaults.*_per_plan caps. At wind_down_ratio (default 0.9) launch: ready and auto_advance stop starting NEW unstarted nodes; at 100% the plan " +
+    "refuses further work with BUDGET_EXHAUSTED. max_cost_usd is best-effort CLI-reported cost, always reported with cost_coverage."),
+  kill_after_consecutive_failures: optInt().describe(
+    "Optional circuit breaker: halt the plan (PLAN_HALTED) after this many consecutive non-throttle job failures; tighten-only against defaults.max_consecutive_plan_failures."),
   auto_advance: optBool(),
-  preset: optStr().describe('Routing preset ID. Always defaults to "balanced" when omitted or blank; do not ask the user to choose a preset.'),
+  // Strict like `candidate_routes`: the planner refuses anything but an object of routes, naming the offending key.
+  routes: z.unknown().optional().meta({ type: "object", additionalProperties: ROUTE_JSON_SCHEMA })
+    .describe("Plan-level routes by role: { <role>: { model, harness?, effort? } }. Every subtask of the role that names no harness or model " +
+      "itself runs on this route instead of a pool pick. An unknown role or two keys for one role is INVALID_INPUT; an unknown model, or a " +
+      "harness the model does not belong to, is MODEL_UNSUPPORTED."),
+  preset: optStr().describe(
+    "Retired: accepted and ignored. Routing reads routes, per-subtask harness/model/effort and the model pool only; the reply reports " +
+    "deprecations: LEGACY_PRESET_ARGUMENT_IGNORED."),
+  include_preset_roles: optBool().describe("Retired: accepted and ignored, like preset (reported under deprecations)."),
   cwd: optStr(),
   refresh_health: optBool(false),
   context_id: optStr({ blank: "keep" })
@@ -352,15 +433,18 @@ const PLAN_PREVIEW_SHAPE = {
 };
 
 const RUN_KEY_HINTS = REQUIRES_KEY_HINTS;
-/** Plan-level planner diagnostics that must survive every compact preview step. */
-const PEER_WARNING = /^peer_(?:route_skew|single_pass) — /;
+/**
+ * Plan-level planner diagnostics (peer routing, rows below their role's quality floor) that must survive every compact
+ * preview step.
+ */
+const PEER_WARNING = /^peer_(?:route_skew|single_pass) — |^role_floor — /;
 
 const RUN_SHAPE = {
   harness: optStr(),
   model: optStr().describe("Optional with plan_id and subtask_id; filled from the saved plan."),
   effort: optStr(),
   prompt: optStr({ blank: "keep" }).describe("Write in English. Omit for a stored prompt, a blind judge, a batch launch, or a continuation."),
-  system_context: optStr().describe("Write in English for model-to-model orchestration."),
+  system_context: optStr().describe("Write in English for model-to-model orchestration; at most 32 KiB (UTF-8). Ignored for a blind judge."),
   cwd: optStr({ blank: "keep" }).describe("Working directory; filled from plan_id or continue_from_job_id when omitted."),
   mode: looseEnum(MODES, MODE_ALIASES).describe("Optional with plan_id and subtask_id; filled from the saved plan."),
   isolation: looseEnum(ISOLATIONS, ISOLATION_ALIASES),
@@ -377,13 +461,19 @@ const RUN_SHAPE = {
   continue_from_job_id: optStr()
     .describe("Opt-in: continue from a completed/failed/timed-out job in the same plan_id or context_id via a portable compact handoff."),
   fresh: optBool().describe("Discard saved progress of an earlier timed-out attempt of the same plan_id and subtask_id and start over."),
+  reroute: optBool().describe("Move a failed saved subtask to another route. Needs plan_id, subtask_id and client_request_id; model, harness " +
+    "and effort are optional (omit model to take the next eligible route). Allowed only after a failure that is safe_to_reroute, never " +
+    "after a TIMEOUT; each subtask has defaults.max_node_reroutes reroutes, shared with auto_advance."),
   context_id: optStr({ blank: "keep" })
     .describe("Task-scoped context ID linking multi-plan continuations within a single user prompt."),
   client_request_id: optStr({ blank: "keep" }),
   inherit_mcp: optBool().describe("Can only tighten the configured policy: false switches MCP off; true needs inherit_mcp enabled in config."),
   mcp_allowlist: optStrList()
     .describe("Write runs only: load just these configured MCP servers (a subset of the configured mcp_allowlist); [] loads none."),
-  async: optBool(),
+  async: optBool().describe("Return immediately with { job_id, status: \"running\" } without blocking the MCP call (recommended for real " +
+    "subtasks; pair with agrmcp wait or orch_status). Omitting async caps the synchronous MCP wait below the host timeout so long jobs " +
+    "keep running instead of being cancelled."),
+  wait: optBool().describe("Inverted alias of async: wait: false is equivalent to async: true (returns immediately without blocking)."),
   wait_ms: optInt({ min: 0, clampMax: MAX_WAIT_MS }),
   timeout_sec: optNum({ positive: true })
     .describe("Soft time budget in seconds. Omit it: the server picks one by effort and automatically extends a streaming job that keeps " +
@@ -418,9 +508,18 @@ const LOGS_SHAPE = {
   limit_bytes: optInt({ min: 0 }),
 };
 
-const CANCEL_SHAPE = { job_id: optStr(), plan_id: optStr(), cleanup_worktree: optBool(false), force_cleanup: optBool(false) };
+const CANCEL_SHAPE = {
+  job_id: optStr(),
+  plan_id: optStr(),
+  subtask_id: optStr().describe("skip: true only: the saved subtask to skip."),
+  skip: optBool().describe("With plan_id, subtask_id and reason: durably skip an idle optional readonly leaf subtask. It becomes terminal " +
+    "(status skipped), is never launched again and never counts as completed or approved. Nothing is cancelled."),
+  reason: optStr({ blank: "keep" }).describe("skip: true only: why the subtask is skipped (1 to 512 UTF-8 bytes; secrets are redacted)."),
+  cleanup_worktree: optBool(false),
+  force_cleanup: optBool(false),
+};
 const INTEGRATE_SHAPE = {
-  action: looseEnum(["check", "stage", "apply", "discard"], {
+  action: looseEnum(["check", "stage", "apply", "discard", "record_verification"], {
     verify: "check", preview: "check", merge: "stage", clean: "discard", cleanup: "discard",
   }).describe("Required integration action."),
   plan_id: optStr(),
@@ -429,6 +528,12 @@ const INTEGRATE_SHAPE = {
   integration_id: optStr(),
   target_cwd: optStr(),
   cleanup: optBool(false),
+  status: looseEnum(["passed", "failed", "blocked", "unverified"]).describe("record_verification: outcome of the check you ran."),
+  check_id: optStr().describe("record_verification: short name of the check (at most 128 chars), for example npm-test."),
+  exit_code: optInt({ min: 0 }).describe("record_verification: exit code of the check command."),
+  summary: optStr().describe("record_verification: short summary of the result (redacted, at most 1024 bytes)."),
+  candidate_sha: optStr().describe("record_verification: the commit the check ran against; refused when it is not the current staged or captured commit."),
+  source_job_id: optStr().describe("record_verification: finished testing/readonly job that ran the check in this exact checkout; the server verifies it and records source delegated_sandbox. Omit when you ran the check yourself (source host)."),
 };
 
 const CATALOG_INPUT = z.looseObject(CATALOG_SHAPE);
@@ -695,7 +800,9 @@ const BRIEF_TIERS: readonly BriefTier[] = ["standard", "minimal", "lean", "slim"
  * that can serve a job, what a readonly worker of it can read and run (`readonly_envelope`, resolved for the configured
  * binary so a custom wrapper never advertises the stock one). Probe diagnostics (`binary_path`, `version`, `checked_at`,
  * `note`) and the per-mode envelope tables stay in `detail: "full"` and `agrmcp doctor`. The `minimal` tier drops the
- * static guarantee and isolation facts and clips the cooldown note, the `lean` tier cuts that note to a stub, the `slim`
+ * static guarantee and isolation facts, clips the cooldown note, and states only what is not the default: a harness that is
+ * ready (enabled, installed, not unauthenticated) leaves out `enabled` and `installed`, and one whose driver is its own id leaves
+ * out `driver`. The `lean` tier cuts the note to a stub, the `slim`
  * tier keeps lean rows but sheds the page's optional metadata (config paths, hint, long config warnings), and only the
  * `bare` tier drops the `eco` code too; they are used only when the richer rows of a very large catalog leave no room for
  * even one model card.
@@ -708,8 +815,13 @@ function briefHarness(
   // Disabled or missing harnesses cannot serve a job, and extra rows for them would not fit the brief byte budget.
   const envelope = entry.execution_envelopes && enabled && installed
     ? resolveExecutionEnvelope(driver, "readonly", { health: entry, ...(harness ? { harness } : {}) }) : undefined;
+  const impliedDefaults = tier !== "standard";
+  const ready = isReady(entry);
   return {
-    harness: id, driver, enabled, installed, auth_status,
+    harness: id,
+    ...(impliedDefaults && driver === id ? {} : { driver }),
+    ...(impliedDefaults && ready ? {} : { enabled, installed }),
+    auth_status,
     ...(tier === "standard" ? { security_guarantees } : {}),
     contract,
     ...(tier === "standard" ? { mcp_isolation } : {}),
@@ -741,6 +853,13 @@ function catalogHarnesses(
   health: Record<string, HarnessHealth>, includeUnavailable: boolean, config: ConfigSnapshot, registry: AdapterRegistryLike,
   requestedHarness?: string, includeEcosystem = true,
 ): Array<HarnessHealth | CompactHarnessHealth> {
+  return catalogHarnessRows(health, includeUnavailable, config, registry, requestedHarness, includeEcosystem);
+}
+
+function catalogHarnessRows(
+  health: Record<string, HarnessHealth>, includeUnavailable: boolean, config: ConfigSnapshot, registry: AdapterRegistryLike,
+  requestedHarness?: string, includeEcosystem = true,
+): Array<HarnessHealth | CompactHarnessHealth> {
   type EnvelopeFields = Pick<HarnessHealth, "execution_envelopes" | "ecosystem_envelopes">;
   const withResolvedEnvelopes = <T extends HarnessHealth | CompactHarnessHealth>(entry: HarnessHealth, fullRow: T): T | (T & EnvelopeFields) => {
     const harness = Object.hasOwn(config.harnesses, entry.harness) ? config.harnesses[entry.harness] : undefined;
@@ -765,13 +884,148 @@ function catalogHarnesses(
   });
 }
 
-function catalogModelCard(id: string, model: ResolvedModel, harnessReady: boolean, brief: boolean) {
+/** The vendor the planner infers for a model, or undefined when its harness left the catalog (the driver is then unknown). */
+function inferredModelVendor(model: ResolvedModel, config: ConfigSnapshot): string | undefined {
+  const harness = Object.hasOwn(config.harnesses, model.harness) ? config.harnesses[model.harness] : undefined;
+  return harness ? inferVendorFamily(model, harness.driver, harness.default_upstream_provider) : undefined;
+}
+
+/**
+ * One catalog model card. Both views show the vendor the planner would infer (the full view keeps an explicit `vendor_family`),
+ * and the brief view adds `avoid_roles` only when the model lists some, so cards without one keep their size.
+ */
+function catalogModelCard(id: string, model: ResolvedModel, config: ConfigSnapshot, harnessReady: boolean, brief: boolean) {
+  const vendor = inferredModelVendor(model, config);
   if (brief) {
-    const { harness, tier, cost_tier, default_effort, is_stale } = model;
-    return { id, harness, tier, cost_tier, default_effort, ...(is_stale ? { is_stale } : {}), harness_ready: harnessReady };
+    const { harness, tier, cost_tier, default_effort, is_stale, avoid_roles } = model;
+    return {
+      id, harness, tier, cost_tier, default_effort, ...(vendor ? { vendor_family: vendor } : {}),
+      ...(avoid_roles?.length ? { avoid_roles } : {}), ...(is_stale ? { is_stale } : {}), harness_ready: harnessReady,
+    };
   }
   const { field_provenance, _base_hash, ...card } = model;
-  return { id, ...card, harness_ready: harnessReady };
+  return { id, ...card, ...(model.vendor_family === undefined && vendor ? { vendor_family: vendor } : {}), harness_ready: harnessReady };
+}
+
+/** One model of a catalog page: its id, resolved card and whether its harness can serve a job right now. */
+interface CatalogEntry {
+  id: string;
+  model: ResolvedModel;
+  harnessReady: boolean;
+}
+
+/** Column order of the brief pool table; the values of `h v t c d e s r f` are positions in the matching `dict` list. */
+const POOL_COLUMNS = ["id", "h", "v", "t", "c", "d", "e", "fit", "avoid", "s", "ctx", "f"] as const;
+const POOL_VERSION = 2;
+/** The brief pool lists only the roles a model is a good (2) or strong (3) fit for. */
+const MIN_BRIEF_FIT_SCORE = 2;
+/** The brief pool states a context window in thousands of tokens (1M is 1000). */
+const TOKENS_PER_CONTEXT_UNIT = 1_000;
+const POOL_DICT_KEYS = ["h", "v", "t", "c", "e", "s", "r", "f"] as const;
+type PoolDictKey = (typeof POOL_DICT_KEYS)[number];
+
+/** Interns strings to their position in a list that grows in first-seen order. */
+class StringInterner {
+  readonly values: string[] = [];
+  private readonly positions = new Map<string, number>();
+
+  add(value: string): number {
+    const known = this.positions.get(value);
+    if (known !== undefined) return known;
+    this.positions.set(value, this.values.length);
+    this.values.push(value);
+    return this.values.length - 1;
+  }
+}
+
+/**
+ * The brief catalog's model table: one array row per model with every repeated string (harness, vendor, tier, cost tier,
+ * efforts, speed tier, roles, freshness) replaced by its position in `dict`, which lists only the values this page uses. `e` holds
+ * the efforts a pick may use (never one the card marks `avoid`), `fit` the `[role, score]` pairs with score 2 or 3, `avoid` the
+ * roles the card lists in `avoid_roles`, and `ctx` the context window in thousands of tokens.
+ */
+function briefPool(entries: readonly CatalogEntry[], config: ConfigSnapshot) {
+  const dict = Object.fromEntries(POOL_DICT_KEYS.map((key) => [key, new StringInterner()])) as Record<PoolDictKey, StringInterner>;
+  const roleOrder = new Map(Object.keys(ROLES).map((id, position) => [id, position]));
+  const rows = entries.map(({ id, model }) => {
+    const vendor = inferredModelVendor(model, config);
+    const efforts = model.efforts.filter((effort) => model.effort_profile?.[effort]?.avoid !== true);
+    const fit = Object.entries(model.role_fit ?? {})
+      .filter(([role, score]) => score >= MIN_BRIEF_FIT_SCORE && roleOrder.has(role))
+      .sort(([roleA, scoreA], [roleB, scoreB]) => scoreB - scoreA || (roleOrder.get(roleA) ?? 0) - (roleOrder.get(roleB) ?? 0))
+      .map(([role, score]) => [dict.r.add(role), score]);
+    const avoid = [...new Set((model.avoid_roles ?? []).map(resolveRoleId))].filter((role) => roleOrder.has(role)).map((role) => dict.r.add(role));
+    return [
+      id, dict.h.add(model.harness), vendor === undefined ? null : dict.v.add(vendor), dict.t.add(model.tier), dict.c.add(model.cost_tier),
+      dict.e.add(model.default_effort), efforts.map((effort) => dict.e.add(effort)), fit, avoid,
+      model.speed_tier === undefined ? null : dict.s.add(model.speed_tier),
+      model.context_window === undefined ? null : Math.round(model.context_window / TOKENS_PER_CONTEXT_UNIT),
+      dict.f.add(model.freshness),
+    ];
+  });
+  const usedDict = Object.fromEntries(POOL_DICT_KEYS.flatMap((key) => dict[key].values.length > 0 ? [[key, dict[key].values]] : []));
+  return { pool_version: POOL_VERSION, dict: usedDict, pool: { cols: POOL_COLUMNS, rows } };
+}
+
+/**
+ * The canonical role ids named by the `roles` filter (aliases resolved, repeats dropped), or undefined without one. An unknown
+ * role, too many roles, or `top` without `roles` is INVALID_INPUT, so a typo never silently widens the answer.
+ */
+function catalogRoles(roles: readonly string[] | undefined, top: number | undefined): string[] | undefined {
+  if (roles === undefined || roles.length === 0) {
+    if (top === undefined) return undefined;
+    throw invalidInputError("top ranks models per role, so it needs roles.", ["roles"], { roles: ["review"], top: 3 });
+  }
+  if (roles.length > MAX_CATALOG_ROLES) throw invalidInputError(`Pass at most ${MAX_CATALOG_ROLES} roles.`);
+  const unknown = roles.filter((role) => !Object.hasOwn(ROLES, resolveRoleId(role)));
+  if (unknown.length > 0) {
+    const shown = unknown.slice(0, MAX_INVALID_INPUT_ITEMS).map((role) => truncateUtf8(role, MAX_INVALID_INPUT_ITEM_CHARS).text);
+    throw invalidInputError(`Unknown role(s): ${shown.join(", ")}. Valid roles: ${Object.keys(ROLES).join(", ")}.`, ["roles"]);
+  }
+  return [...new Set(roles.map(resolveRoleId))];
+}
+
+/** The canonical ids of the `models` filter in the order given (aliases resolved); an unknown model is INVALID_INPUT. */
+function catalogModels(config: ConfigSnapshot, requested: readonly string[] | undefined): string[] | undefined {
+  if (requested === undefined || requested.length === 0) return undefined;
+  if (requested.length > MAX_CATALOG_MODELS) throw invalidInputError(`Pass at most ${MAX_CATALOG_MODELS} models.`);
+  const ids = new Set<string>();
+  const unknown: string[] = [];
+  for (const name of requested) {
+    try {
+      const id = resolveModelAlias(name.trim(), config.aliases, config.models);
+      if (Object.hasOwn(config.models, id)) ids.add(id);
+      else unknown.push(name);
+    } catch {
+      unknown.push(name);
+    }
+  }
+  if (unknown.length > 0) {
+    const shown = unknown.slice(0, MAX_INVALID_INPUT_ITEMS).map((name) => truncateUtf8(name, MAX_INVALID_INPUT_ITEM_CHARS).text);
+    throw invalidInputError(`Unknown model(s): ${shown.join(", ")}. Use ids or aliases from orch_catalog.`, ["models"]);
+  }
+  return [...ids];
+}
+
+/**
+ * The order of a catalog page's models. By default the catalog's own order; named `models` keep the order they were asked in;
+ * with `roles`, the union of each role's best models (at most `top` per role, all eligible ones without it) in ranked order, a
+ * model listed once at its first appearance. `rankedIds` returns a role's eligible model ids, best first.
+ */
+function catalogEntryOrder(
+  matched: readonly CatalogEntry[], roles: readonly string[] | undefined, modelIds: readonly string[] | undefined,
+  top: number | undefined, rankedIds: (roleId: string) => string[],
+): CatalogEntry[] {
+  const byId = new Map(matched.map((entry) => [entry.id, entry]));
+  if (roles === undefined) {
+    return modelIds === undefined ? [...matched] : modelIds.flatMap((id) => byId.has(id) ? [byId.get(id) as CatalogEntry] : []);
+  }
+  const ordered = new Map<string, CatalogEntry>();
+  for (const role of roles) {
+    const candidates = rankedIds(role).flatMap((id) => byId.has(id) ? [byId.get(id) as CatalogEntry] : []);
+    for (const entry of candidates.slice(0, top)) if (!ordered.has(entry.id)) ordered.set(entry.id, entry);
+  }
+  return [...ordered.values()];
 }
 
 function worktreeSummary(worktree?: JobRecord["worktree"]): JobRecord["worktree"] {
@@ -983,6 +1237,12 @@ const LONGEST_REVIEW_EXHAUSTED_STUB = reviewExhaustedStub({
   },
 });
 
+/** The widest `compactStopMarkers` any plan can produce: a wind-down budget naming its longest metric, and a halt with its longest reason. */
+const LONGEST_STOP_MARKERS = {
+  budget: { state: "wind_down", triggering_metric: "wall_clock_sec" },
+  halted: { reason: "consecutive_failures", next_step: "ask_user" },
+};
+
 /**
  * M32: the floor of a REVIEW_EXHAUSTED reply: room for the canonical pointer WITH a whole `full_packet_path` of up to
  * `MAX_TIGHT_PATH_JSON_BYTES`, in each of its last-resort shapes (a thrown error's stub, a job result with the delegation hard stop,
@@ -999,6 +1259,8 @@ const REVIEW_EXHAUSTED_FLOOR_BYTES = (() => {
     reviewExhaustedStub({ details }, true),
     { ...exhaustionStub("SANDBOX_POLICY_VIOLATION", false), result: { review_exhausted: pointer } },
     { jobs: [{ result: { review_exhausted: pointer } }] },
+    // A plan that is halted or out of budget AND holds an exhausted review: the stop markers ride on the same pointer.
+    { plan_progress: { ...LONGEST_STOP_MARKERS, truncated: true }, jobs: [{ result: { review_exhausted: pointer } }] },
   ];
   // The sample path is ASCII; a real one may serialize to up to `MAX_TIGHT_PATH_JSON_BYTES`.
   return Math.max(...shapes.map((shape) => Buffer.byteLength(json(shape)))) + MAX_TIGHT_PATH_JSON_BYTES - (MAX_TIGHT_PATH_CHARS + 2);
@@ -1169,23 +1431,63 @@ function exhaustionSignal(progress: PlanProgressSummary, keep = MAX_COMPACT_EXHA
   };
 }
 
+/** The decisive budget and halt markers of a plan, compacted; they survive every degraded progress shape. */
+function budgetSignal(progress: PlanProgressSummary) {
+  const { budget, halted } = progress;
+  return {
+    ...(budget ? { budget: {
+      state: budget.state, triggering_metric: budget.triggering_metric, max_ratio: budget.max_ratio,
+      cost_coverage: budget.cost_coverage, token_coverage: budget.token_coverage,
+    } } : {}),
+    ...(halted ? { halted: { reason: halted.reason, next_step: halted.next_step } } : {}),
+  };
+}
+
+/** The smallest form of the decisive stop markers: the budget state and its metric, the halt reason and the next step. */
+function compactStopMarkers(progress: PlanProgressSummary) {
+  const { budget, halted } = progress;
+  return {
+    ...(budget ? { budget: { state: budget.state, ...(budget.triggering_metric !== undefined ? { triggering_metric: budget.triggering_metric } : {}) } } : {}),
+    ...(halted ? { halted: { reason: halted.reason, next_step: halted.next_step } } : {}),
+  };
+}
+
 function compactPlanProgress(progress: PlanProgressSummary, actionCount: number, includeStaleReviews = true) {
-  const { plan_id, total_nodes, completed_nodes, running_nodes, queued_nodes, failed_nodes, pending_nodes, next_actions, stale_reviews } = progress;
+  const { plan_id, total_nodes, completed_nodes, running_nodes, queued_nodes, failed_nodes, pending_nodes, skipped_nodes, next_actions,
+    stale_reviews } = progress;
   return { plan_id, total_nodes, completed_nodes, running_nodes, queued_nodes, failed_nodes, pending_nodes,
+    // Skipped nodes are terminal but never completed: without their count the compact counters would not add up to the total.
+    ...(skipped_nodes ? { skipped_nodes } : {}),
     ...(includeStaleReviews ? { stale_reviews } : { stale_review_count: stale_reviews?.length }),
     ...exhaustionSignal(progress),
+    ...budgetSignal(progress),
     next_actions: next_actions.slice(0, actionCount), truncated: true };
 }
 
-/** The last-resort progress: only the plan ID and its exhaustion signal, for a page too small for any counts. */
+/** The last-resort progress: only the plan ID, its exhaustion signal and its budget/halt markers, for a page too small for any counts. */
 function minimalPlanProgress(progress: PlanProgressSummary, keep = MAX_COMPACT_EXHAUSTED, withPlanId = true) {
-  return { ...(withPlanId ? { plan_id: progress.plan_id } : {}), ...exhaustionSignal(progress, keep), truncated: true };
+  return { ...(withPlanId ? { plan_id: progress.plan_id } : {}), ...exhaustionSignal(progress, keep), ...budgetSignal(progress), truncated: true };
+}
+
+/** Errors that stop a whole plan until the user decides; they are never rerouted or retried. */
+const PLAN_STOP_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>(["BUDGET_EXHAUSTED", "PLAN_HALTED"]);
+
+function planStopReply(budget: ResponseBudget, original: StructuredError, ignored: object): CallToolResult {
+  const error: StructuredError = { ...original, retryable: false, safe_to_reroute: false };
+  const planId = original.details?.plan_id;
+  const compact: StructuredError = {
+    code: original.code, message: truncateUtf8(redactSecrets(original.message), 200).text, retryable: false, safe_to_reroute: false,
+    details: { ...(planId === undefined ? {} : { plan_id: planId }), next_step: "ask_user" },
+  };
+  return budget.firstFitting([{ ...ignored, error }, { error }, { error: compact }], true);
 }
 
 function compactIntegration(result: IntegrateResponse) {
-  const { action, plan_id, integration_id, check, stage, apply, discard, already_integrated } = result;
+  const { action, plan_id, integration_id, check, stage, apply, discard, already_integrated, verification, verified_job_ids } = result;
   return {
     action, plan_id, integration_id, already_integrated, truncated: true,
+    verification: verification && { status: verification.status, source: verification.source, check_id: verification.check_id },
+    verified_job_count: verified_job_ids?.length,
     check: check && { ok: check.ok, target_head: check.target_head, conflict_count: check.conflicts.length,
       dirty_path_count: check.dirty_target_paths.length, ready_count: check.candidates.filter(({ ready }) => ready).length },
     stage: stage?.ok === true ? { ok: true, path: stage.path, candidate_sha: stage.candidate_sha }
@@ -1510,7 +1812,7 @@ function worktreeDiffSummary(job: JobRecord, row: object, withShortstat: boolean
 function jobSummary(job: JobRecord, queue?: QueueExplanation) {
   const { job_id, version, status, harness, model, effort, mode, isolation, label, result, log_path, error,
     plan_id, subtask_id, started_at, finished_at, context_id, continued_from, session_id, timeout,
-    stall_signal, semantic_visibility, verification, contract_kind } = job;
+    stall_signal, semantic_visibility, verification, contract_kind, persona } = job;
   const duration_ms = result?.duration_ms ?? (started_at && finished_at
     ? Date.parse(finished_at) - Date.parse(started_at) : undefined);
   return {
@@ -1520,6 +1822,8 @@ function jobSummary(job: JobRecord, queue?: QueueExplanation) {
     ...(session_id === undefined ? {} : { session_id }),
     ...(timeout === undefined ? {} : { timeout }),
     ...(queue === undefined ? {} : { queue }),
+    // Which role brief ran (source and fingerprint only, never its text).
+    ...(persona === undefined ? {} : { persona }),
     stall_signal, semantic_visibility, verification, contract_kind,
     worktree: worktreeSummary(job.worktree),
     result: statusResult(result, STATUS_SUMMARY_BYTES, STATUS_STRUCTURED_BYTES),
@@ -1532,14 +1836,10 @@ function jobSummary(job: JobRecord, queue?: QueueExplanation) {
 function taskMatcher(config: ConfigSnapshot, taskType: string) {
   const canonicalRole = resolveRoleId(taskType);
   const keywords = keywordsForRole(taskType);
-  const presetModels = new Set<string>();
-  for (const preset of Object.values(config.presets)) {
-    if (!preset.enabled) continue;
-    const roleId = Object.hasOwn(preset.roles, taskType) ? taskType : canonicalRole;
-    if (Object.hasOwn(preset.roles, roleId)) presetModels.add(preset.roles[roleId].model);
-  }
-  return (id: string, model: ResolvedModel) =>
-    presetModels.has(id) || model.best_for.some((note) => keywords.some((keyword) => keyword.test(note)));
+  return (_id: string, model: ResolvedModel) => {
+    const fit = model.role_fit !== undefined && Object.hasOwn(model.role_fit, canonicalRole) ? model.role_fit[canonicalRole] : 0;
+    return fit >= STRONG_ROLE_FIT || model.best_for.some((note) => keywords.some((keyword) => keyword.test(note)));
+  };
 }
 
 type FailedSelection = Pick<RunJobRequest, "model" | "harness" | "mode" | "role" | "plan_id" | "subtask_id" | "requires"> &
@@ -1757,15 +2057,43 @@ function previewNestedArgs(args: z.infer<typeof PLAN_PREVIEW_INPUT>): NestedArgs
 }
 
 function tournamentOptions(
-  { candidates, diversity, judge_permutations }: z.infer<z.ZodObject<typeof TOURNAMENT_SHAPE>>, path: string,
-): Pick<PlanSubtaskInput, "candidates" | "diversity" | "judge_permutations"> {
+  { candidates, diversity, judge_permutations, angles, candidate_routes }: z.infer<z.ZodObject<typeof TOURNAMENT_SHAPE>>, path: string,
+): Pick<PlanSubtaskInput, "candidates" | "diversity" | "judge_permutations" | "angles" | "candidate_routes"> {
   if (candidates !== undefined && (candidates < MIN_CANDIDATES || candidates > MAX_CANDIDATES)) {
     throw invalidInputError(`${path}.candidates must be an integer from ${MIN_CANDIDATES} to ${MAX_CANDIDATES}.`);
   }
   if (judge_permutations !== undefined && judge_permutations !== 1 && judge_permutations !== 2) {
     throw invalidInputError(`${path}.judge_permutations must be 1 or 2.`);
   }
-  return { candidates, diversity, judge_permutations };
+  // The planner checks the angles against the candidate count (length and size) and refuses them outside a tournament.
+  const strictAngles = strictApproachAngles(angles, path);
+  // Likewise the planner resolves each route (model, harness, effort) and checks the length against the candidate count.
+  const strictRoutes = strictCandidateRoutes(candidate_routes, path);
+  return {
+    candidates, diversity, judge_permutations,
+    ...(strictAngles === undefined ? {} : { angles: strictAngles }),
+    ...(strictRoutes === undefined ? {} : { candidate_routes: strictRoutes }),
+  };
+}
+
+/** Candidate routes are positional (one per candidate): anything but a JSON array is refused, never repaired. */
+function strictCandidateRoutes(routes: unknown, path: string): PlanRouteInput[] | undefined {
+  if (routes === undefined || routes === null) return undefined;
+  if (!Array.isArray(routes)) {
+    throw invalidInputError(`${path}.candidate_routes must be a JSON array of { model, harness?, effort? }, one route per candidate.`,
+      [`${path}.candidate_routes`]);
+  }
+  return routes as PlanRouteInput[];
+}
+
+/** Approach angles are positional (one per candidate): anything but a JSON array of non-blank strings is refused, never repaired. */
+function strictApproachAngles(angles: unknown, path: string): string[] | undefined {
+  if (angles === undefined || angles === null) return undefined;
+  if (!Array.isArray(angles) || angles.some((angle) => typeof angle !== "string" || angle.trim() === "")) {
+    throw invalidInputError(`${path}.angles must be a JSON array of non-blank strings, one approach angle per candidate (no null or blank entries).`,
+      [`${path}.angles`]);
+  }
+  return angles as string[];
 }
 
 /** Keeps the declared deliverable fields plus any routing key, so the planner can refuse a per-deliverable model choice by name. */
@@ -1831,10 +2159,17 @@ function toPlanSubtasks(subtasks: Array<z.infer<typeof SUBTASK_INPUT>> = [], wor
     if (subtask.delta_review !== undefined && typeof subtask.delta_review !== "boolean") {
       throw invalidInputError(`subtasks[${index}].delta_review must be the JSON boolean true or false.`, undefined, { delta_review: true });
     }
+    if (subtask.optional !== undefined && typeof subtask.optional !== "boolean") {
+      throw invalidInputError(`subtasks[${index}].optional must be the JSON boolean true or false.`, [`subtasks[${index}].optional`]);
+    }
     const requires = toRequires(subtask.requires);
     return {
       id: id!, title: title?.trim() ? title : id!, task_type: task_type!,
       mode, isolation, shards, depends_on, scope, acceptance, output, inputs, cwd_from, prompt,
+      ...(subtask.harness === undefined ? {} : { harness: subtask.harness }),
+      ...(subtask.model === undefined ? {} : { model: subtask.model }),
+      ...(subtask.effort === undefined ? {} : { effort: subtask.effort }),
+      ...(subtask.optional === undefined ? {} : { optional: subtask.optional }),
       ...(subtask.complexity === undefined ? {} : { complexity: subtask.complexity }),
       ...(subtask.delta_review === undefined ? {} : { delta_review: subtask.delta_review }),
       ...(requires ? { requires } : {}),
@@ -1851,6 +2186,8 @@ const LOG_FILE: Record<LogPart, string> = {
 const SHARDS_EXAMPLE = { subtasks: [{ id: "audit", task_type: "review", shards: 4 }] };
 const LOGS_EXAMPLE = { job_id: "<job_id>", part: "summary" };
 const CANCEL_EXAMPLE = { job_id: "<job_id>" };
+const SKIP_EXAMPLE = { plan_id: "<plan_id>", subtask_id: "<subtask_id>", skip: true, reason: "<why it is skipped>" };
+const REROUTE_EXAMPLE = { plan_id: "<plan_id>", subtask_id: "<subtask_id>", reroute: true, client_request_id: "<unique_id>" };
 const STATUS_EXAMPLE = { job_ids: ["<job_id>"], until: "any_terminal" };
 const LAUNCH_EXAMPLE = { plan_id: "<plan_id>", launch: "ready" };
 const INTEGRATE_EXAMPLE = { action: "check", job_ids: ["<job_id>"] };
@@ -2076,8 +2413,11 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       }, hasError && request.async !== true);
     }
     const { jobs: [enriched], delegation } = await enrichJobs([job], config);
-    return budget.job(enriched, Boolean(job.error && (request.async !== true || job.started_at === undefined)),
-      { ...ignored, ...(delegation ? { delegation } : {}) });
+    const stillRunning = request.async !== true && !isTerminalJob(enriched);
+    return budget.job(enriched, Boolean(job.error && (request.async !== true || job.started_at === undefined)), {
+      ...ignored, ...(delegation ? { delegation } : {}),
+      ...(stillRunning ? { next: { tool: "orch_status", args: { job_ids: [job.job_id], until: "any_terminal" } } } : {}),
+    });
   }
 
   /**
@@ -2103,11 +2443,15 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
   }
 
   server.registerTool("orch_catalog", {
-    description: "List and filter model cards, presets, and CLI availability.",
+    description: "Inspect the live routing surface: ready harnesses and their execution/ecosystem envelopes, model cards (the pool plans route from), " +
+      "available_roles, and role_floors (the minimum model tier each verdict role needs).",
     inputSchema: CATALOG_INPUT,
   }, (args) => respond(args, CATALOG_KEYS, async (config, budget, ignored) => {
     const brief = args.detail === "brief";
     const includeUnavailable = args.include_unavailable ?? !brief;
+    const requestedRoles = catalogRoles(args.roles, args.top);
+    const requestedModelIds = catalogModels(config, args.models);
+    const limit = args.limit ?? (brief ? Number.POSITIVE_INFINITY : DEFAULT_FULL_CATALOG_LIMIT);
     // A harness filter only needs that harness probed; an unknown id falls back to probing everything.
     const onlyHarness = args.harness !== undefined && Object.hasOwn(config.harnesses, args.harness) ? args.harness : undefined;
     if (args.refresh_health) runner.clearRuntimeDegradations(onlyHarness);
@@ -2125,124 +2469,162 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     }
     const search = args.search?.trim().toLowerCase();
     const matchesTask = args.task_type?.trim() ? taskMatcher(config, args.task_type) : undefined;
-    const models = Object.entries(config.models).flatMap(([id, model]) => {
+    const matched: CatalogEntry[] = Object.entries(config.models).flatMap(([id, model]) => {
       const harnessReady = isReady(health[model.harness]);
       if ((args.harness && model.harness !== args.harness) || (args.tier && model.tier !== args.tier) ||
           (!includeUnavailable && (!model.enabled || !harnessReady)) ||
+          (requestedModelIds && !requestedModelIds.includes(id)) ||
           (matchesTask && !matchesTask(id, model)) ||
           (search && ![id, model.display_name, model.harness, config.harnesses[model.harness]?.display_name ?? "",
             ...model.strengths, ...model.best_for].some((field) => field.toLowerCase().includes(search)))) return [];
-      return [catalogModelCard(id, model, harnessReady, brief)];
+      return [{ id, model, harnessReady }];
     });
-    const includePresetRoles = args.preset !== undefined || args.include_preset_roles;
-    const firstSentence = (description: string) => description.split(/(?<=[.!?])\s+/, 1)[0];
-    const presetsAs = (compact: boolean) => Object.fromEntries(Object.entries(config.presets)
-      .filter(([id]) => args.preset === undefined || args.preset === id)
-      .map(([id, { description, enabled, roles }]) => {
-        if (includePresetRoles) return [id, { description, enabled, roles }];
-        if (brief || compact) return [id, firstSentence(description)];
-        const roleNames = Object.keys(roles);
-        return [id, { description, enabled, role_count: roleNames.length, roles: roleNames, role_names: roleNames }];
-      }));
-    const presets = presetsAs(false);
-    const briefRows = (tier: BriefTier) => Object.values(health).filter((entry) => includeUnavailable || isReady(entry))
+    const entries = catalogEntryOrder(matched, requestedRoles, requestedModelIds, args.top, (roleId) => rankPoolCandidates({
+      config, roleId, mode: defaultModeForRole(roleId), health, filters: { runtimeDegradations: runner.getRuntimeDegradations() },
+      requireReady: !includeUnavailable,
+    }).map((candidate) => candidate.modelId));
+    // A caller who names models gets their full cards even from the brief view; the table would only repeat what the cards say.
+    const briefCards = brief && requestedModelIds !== undefined;
+    const richCard = (entry: CatalogEntry) => catalogModelCard(entry.id, entry.model, config, entry.harnessReady, false);
+    const fullCards = (trim: boolean) => (page: CatalogEntry[]) => ({
+      models: page.map((entry) => trim ? withoutKeys(richCard(entry), TRIMMABLE_MODEL_PROSE) : richCard(entry)),
+    });
+    const briefFields = (page: CatalogEntry[]) => briefCards ? { cards: page.map(richCard) } : briefPool(page, config);
+    // A retired preset argument is accepted and reported, never answered with a preset map.
+    const deprecation = legacyPresetDeprecation(args, ["preset", "include_preset_roles"]);
+    // A lookup of named models only needs the harnesses those models run on.
+    const briefHarnessIds = briefCards ? new Set(entries.map((entry) => entry.model.harness)) : undefined;
+    const briefRows = (tier: BriefTier) => Object.values(health)
+      .filter((entry) => (includeUnavailable || isReady(entry)) && (briefHarnessIds === undefined || briefHarnessIds.has(entry.harness)))
       .map((entry) => briefHarness(entry, Object.hasOwn(config.harnesses, entry.harness) ? config.harnesses[entry.harness] : undefined, tier,
         rowEcosystemEnvelopes(entry, config, adapterRegistry)));
     const harnessRows = (includeEcosystem = true): object[] => catalogHarnesses(health, includeUnavailable, config, adapterRegistry, onlyHarness, includeEcosystem);
     const unavailable = brief && !includeUnavailable
-      ? Object.values(health).filter((entry) => !isReady(entry)).map((entry) => entry.harness) : [];
+      ? Object.values(health).filter((entry) => !isReady(entry) && (briefHarnessIds === undefined || briefHarnessIds.has(entry.harness)))
+        .map((entry) => entry.harness) : [];
     const oversizedPages = new WeakSet<object>();
+    /** How many models the last page built by `respondWith` carried and left out (set by its final payload build). */
+    let lastPage = { returned: 0, omitted: 0 };
     const respondWith = (
-      harnesses: object[], note: object = {}, pagePresets: object = presets, pageModels: object[] = models, slimMetadata = false,
-    ): CallToolResult => budget.list(pageModels.slice(args.offset, args.offset + args.limit), (page) => {
-      const omitted = Math.max(0, models.length - args.offset - page.length);
+      harnesses: object[], note: object = {},
+      pageFields: (page: CatalogEntry[]) => object = brief ? briefFields : fullCards(false), slimMetadata = false, withAvailableRoles = true,
+    ): CallToolResult => budget.list(entries.slice(args.offset, args.offset + limit), (page) => {
+      const omitted = Math.max(0, entries.length - args.offset - page.length);
+      lastPage = { returned: page.length, omitted };
       if (omitted > 0 && page.length === 0) {
         // An unchanged next_offset would make clients fetch the same empty page forever.
         const oversized = { ...OVERSIZED_ERROR, message: brief
-          ? 'Filter by harness or preset, or use detail: "full" to fit a model card.'
-          : "Filter by harness or preset, or raise max_mcp_output_bytes, to fit a model card." };
+          ? 'Filter by harness or model, or use detail: "full" to fit a model card.'
+          : "Filter by harness or model, or raise max_mcp_output_bytes, to fit a model card." };
         oversizedPages.add(oversized);
         throw oversized;
       }
       return {
         ...ignored,
+        ...(deprecation ? { deprecations: [deprecation] } : {}),
         ...(slimMetadata ? {} : { catalog_path: configManager.defaultPath, user_config_path: configManager.userPath }),
         revision: config.revision,
         ...(slimMetadata ? slimConfigWarnings(config.config_warnings) : { config_warnings: config.config_warnings }),
+        // Present only for an old user config that still carries retired preset keys: a notice, never a warning.
+        ...configDeprecationNote(config.config_deprecations, slimMetadata),
         stale_after_days: config.defaults.stale_after_days,
         harnesses,
         ...note,
         ...(slimMetadata ? { metadata_trimmed: METADATA_TRIMMED_HINT } : {}),
         ...(brief ? {
           unavailable_harnesses: unavailable,
-          total: models.length, returned: page.length, offset: args.offset, truncated: omitted > 0,
-          ...(slimMetadata ? {} : { hint: 'Pass detail: "full" for full model cards and provenance, or preset: "<id>" for a preset role map.' }),
+          total: entries.length, returned: page.length, offset: args.offset, truncated: omitted > 0,
+          ...(slimMetadata ? {} : { hint: BRIEF_CATALOG_HINT }),
         } : {}),
-        models: page,
+        ...pageFields(page),
         omitted_models: omitted,
         ...(omitted > 0 ? { next_offset: args.offset + page.length } : {}),
-        presets: pagePresets,
-        available_roles: Object.keys(ROLES),
+        ...(!brief || withAvailableRoles ? { available_roles: Object.keys(ROLES) } : {}),
+        role_floors: ROLE_FLOORS,
       };
     });
     /**
      * Pages from the richest to the leanest. Brief: the brief tiers (`eco` and its legend survive every tier but `bare`, and
      * the page's optional metadata goes from `slim` on, before `eco` ever does).
-     * Full: every row keeps `ecosystem_envelopes`, stubs included; the preset details are cut to one sentence first, then
-     * the optional probe diagnostics (`binary_path`, `note`, `config_files`, `warnings`, `reason`) and the model card prose
+     * Full: every row keeps `ecosystem_envelopes`, stubs included; the optional probe diagnostics (`binary_path`, `note`, `config_files`, `warnings`, `reason`) and the model card prose
      * go while `version` and the cooldown note are clipped, then `version` goes and the note is cut to a stub, then the config
      * paths go and the config warnings are clipped, and only when even that leaves no room for one model card are the
      * ecosystem tables dropped (the page says so).
      */
-    const compactPresets = !includePresetRoles;
-    const trimmedModels = () => models.map((card) => withoutKeys(card, TRIMMABLE_MODEL_PROSE));
-    const attempts: Array<() => CallToolResult> = brief
-      ? [
-        ...BRIEF_TIERS.filter((tier) => tier !== "bare").map((tier) => () => respondWith(
-          briefRows(tier), { eco_legend: ECO_LEGEND }, presets, models, tier === "slim",
-        )),
-        ...(includePresetRoles ? [
-          () => respondWith(briefRows("slim"), { eco_legend: ECO_LEGEND, presets_compacted: PRESETS_COMPACTED_HINT }, presetsAs(true), models, true),
-        ] : []),
-        () => respondWith(briefRows("bare"), includePresetRoles ? { presets_compacted: PRESETS_COMPACTED_HINT } : {}, presetsAs(true), models, true),
-      ]
-      : [
+    if (brief) {
+      /**
+       * The brief page is the richest one that still carries every model the caller asked for (the page's `limit`, else all of
+       * them): `available_roles` goes first, then the heavier harness facts, then the page metadata. When even the leanest
+       * eco-preserving page cannot hold them all, the richest page that holds the most models wins, so the table pages
+       * onward through `next_offset`; only a page with no room for one model drops the `eco` codes too.
+       */
+      const plans = [
+        { tier: "standard" as BriefTier, availableRoles: true },
+        ...BRIEF_TIERS.filter((tier) => tier !== "bare").map((tier) => ({ tier, availableRoles: false })),
+      ];
+      const buildBriefPage = ({ tier, availableRoles }: { tier: BriefTier; availableRoles: boolean }): CallToolResult => {
+        const trimmed = tier === "slim" || tier === "bare";
+        const note = tier === "bare" ? {} : { eco_legend: ECO_LEGEND };
+        return respondWith(briefRows(tier), note, briefFields, trimmed, availableRoles);
+      };
+      const wanted = Math.max(0, Math.min(limit, entries.length - args.offset));
+      let best: { result: CallToolResult; returned: number } | undefined;
+      for (const plan of plans) {
+        let result: CallToolResult;
+        try {
+          result = buildBriefPage(plan);
+        } catch (cause) {
+          // No room for even one model on this page: try the next, leaner one.
+          if (typeof cause !== "object" || cause === null || !oversizedPages.has(cause)) throw cause;
+          continue;
+        }
+        if (result.isError) continue;
+        if (lastPage.returned >= wanted) return result;
+        if (best === undefined || lastPage.returned > best.returned) best = { result, returned: lastPage.returned };
+      }
+      return best?.result ?? buildBriefPage({ tier: "bare", availableRoles: false });
+    }
+    const trimmedModels = fullCards(true);
+    const attempts: Array<() => CallToolResult> = [
         () => respondWith(harnessRows()),
-        ...(compactPresets ? [() => respondWith(harnessRows(), { presets_compacted: PRESETS_COMPACTED_HINT }, presetsAs(true))] : []),
         ...[false, true].map((lean) => () => respondWith(harnessRows().map((row) => trimRowDiagnostics(row, lean)), {
-          diagnostics_trimmed: DIAGNOSTICS_TRIMMED_HINT, ...(compactPresets ? { presets_compacted: PRESETS_COMPACTED_HINT } : {}),
-        }, presetsAs(compactPresets), trimmedModels())),
-        // Long config paths and warnings go before presets compaction (when requested) or dropping ecosystem tables.
+          diagnostics_trimmed: DIAGNOSTICS_TRIMMED_HINT,
+        }, trimmedModels)),
+        // Long config paths and warnings go before dropping the ecosystem tables.
         () => respondWith(harnessRows().map((row) => trimRowDiagnostics(row, true)), {
-          diagnostics_trimmed: DIAGNOSTICS_TRIMMED_HINT, ...(compactPresets ? { presets_compacted: PRESETS_COMPACTED_HINT } : {}),
-        }, presetsAs(compactPresets), trimmedModels(), true),
-        ...(includePresetRoles ? [
-          () => respondWith(harnessRows().map((row) => trimRowDiagnostics(row, true)), {
-            diagnostics_trimmed: DIAGNOSTICS_TRIMMED_HINT, presets_compacted: PRESETS_COMPACTED_HINT,
-          }, presetsAs(true), trimmedModels(), true),
-        ] : []),
+          diagnostics_trimmed: DIAGNOSTICS_TRIMMED_HINT,
+        }, trimmedModels, true),
         () => respondWith(harnessRows(false).map((row) => trimRowDiagnostics(row, true)), {
           ecosystem_envelopes_omitted: ECOSYSTEM_OMITTED_HINT, diagnostics_trimmed: DIAGNOSTICS_TRIMMED_HINT,
-          presets_compacted: PRESETS_COMPACTED_HINT,
-        }, presetsAs(true), trimmedModels(), true),
+        }, trimmedModels, true),
       ];
+    // A lookup of named models wants every card on the page: it keeps leaning while cards were cut, and the page with the most wins.
+    const wantedCards = requestedModelIds === undefined ? 0 : Math.max(0, Math.min(limit, entries.length - args.offset));
     let last: CallToolResult | undefined;
+    let best: { result: CallToolResult; returned: number } | undefined;
     for (const [index, attempt] of attempts.entries()) {
       const final = index === attempts.length - 1;
       try {
         last = attempt();
+        if (!last.isError && lastPage.returned < wantedCards) {
+          if (best === undefined || lastPage.returned > best.returned) best = { result: last, returned: lastPage.returned };
+          if (final) return best.result;
+          continue;
+        }
         // Empty pages (no search hits or offset past the end) return an oversized error result instead of throwing; compact too.
-        if (!last.isError || final) return last;
+        if (!last.isError || final) return last.isError && best ? best.result : last;
       } catch (cause) {
         // With every harness ready the richer rows can leave no room for one model card; try the next, leaner page.
-        if (final || typeof cause !== "object" || cause === null || !oversizedPages.has(cause)) throw cause;
+        if (typeof cause !== "object" || cause === null || !oversizedPages.has(cause)) throw cause;
+        if (final && best === undefined) throw cause;
       }
     }
-    return last!;
+    return best?.result ?? last!;
   }, args.detail === "brief" ? BRIEF_CATALOG_BYTES : DEFAULT_OUTPUT_BYTES));
 
   server.registerTool("orch_plan_preview", {
-    description: "Preview a routing plan and save its ID for later runs.",
+    description: "Validate a concrete task plan: probe harness readiness and execution envelopes, route each subtask (its own harness/model/effort, " +
+      "then routes[role], then the model pool), check role quality floors and vendor independence, and save a plan_id for orch_run.",
     inputSchema: PLAN_PREVIEW_INPUT,
   }, (args) => respond(args, PLAN_PREVIEW_KEYS, async (config, budget, ignored) => {
     const contextId = normalizeContextId(args.context_id);
@@ -2260,9 +2642,14 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       const liveConcurrency = cwd ? liveConcurrencyFor(runner, config, cwd, contextId, worktreesDir) : undefined;
       const runtimeDegradations = runner.getRuntimeDegradations();
       const preview = buildPlanPreview({ config, healthByHarness, subtasks, workflow, auto_advance: args.auto_advance,
-        preset: args.preset, locale, cwdDirty: cwd?.isDirty, ...(cwd ? { cwd: cwd.realCwd } : {}),
+        preset: args.preset, include_preset_roles: args.include_preset_roles, locale, cwdDirty: cwd?.isDirty, ...(cwd ? { cwd: cwd.realCwd } : {}),
+        // Forwarded whole: the planner refuses an unknown role, two keys for one role, an unknown model and a harness mismatch.
+        ...(args.routes === undefined || args.routes === null ? {} : { routes: args.routes as Record<string, PlanRouteInput> }),
         excludeHarnesses: args.exclude_harnesses, excludeModels: args.exclude_models, runtimeDegradations,
         host_vendor: args.host_vendor, intent: args.intent, concurrencyByHarness,
+        // Forwarded whole: the planner refuses an unknown or out-of-range limit and anything wider than the operator's caps.
+        ...(args.budget === undefined ? {} : { budget: args.budget }),
+        ...(args.kill_after_consecutive_failures === undefined ? {} : { kill_after_consecutive_failures: args.kill_after_consecutive_failures }),
         ...(liveConcurrency ? { liveConcurrency } : {}) });
       // `native_subagents` is a runtime control the planner does not know: it is attached to the saved items by subtask ID
       // (a sharded subtask's `<id>#n` shards inherit it) and read back by the runner when each job is admitted.
@@ -2290,28 +2677,50 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
             && (entry.scope === "harness" || entry.model === item.model));
       };
       const items = plan.items.map((item) => {
-        const { id, title, task_type: role, mode, isolation, harness, harness_installed, model, effort, tier,
+        const { id, title, task_type: role, mode, isolation, harness, harness_installed, model, effort, native_effort, tier,
           cost_tier, selection_source, warnings, alternatives, wave, depends_on, scope, acceptance, output, inputs, evidence_only_inputs,
           cwd_from, prompt, tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation,
-          execution_envelope, requires, launchable, blocked_reason, missing_capabilities, suggested_slicing } = item;
+          execution_envelope, requires, launchable, blocked_reason, missing_capabilities, suggested_slicing, approach_angle, role_floor,
+          optional, peer_group } = item;
         const { native_subagents } = item as { native_subagents?: string };
         return { id, title, role, wave, depends_on, scope, acceptance, output, inputs, cwd_from, prompt,
           ...(evidence_only_inputs === undefined ? {} : { evidence_only_inputs }),
           tournament_group, candidate_index, is_judge, judge_candidates, judge_permutation,
+          ...(approach_angle === undefined ? {} : { approach_angle }),
+          ...(optional === undefined ? {} : { optional }),
+          ...(peer_group === undefined ? {} : { peer_group }),
           mode, isolation, harness, harness_installed, harness_ready: rowReady(item),
           model, effort, tier, cost_tier, selection_source, execution_envelope, requires, launchable, blocked_reason, missing_capabilities,
+          // Kept by every compact step (only alternatives, prompt and slicing are shed): a breach must stay visible.
+          ...(role_floor === undefined ? {} : { role_floor }),
+          ...(native_effort === undefined ? {} : { native_effort }),
           ...(suggested_slicing === undefined ? {} : { suggested_slicing }),
           ...(native_subagents === undefined ? {} : { native_subagents }),
           reason: item.pros, warnings, ...(warnings.length ? { alternatives } : {}) };
       });
       const peerWarnings = plan.warnings.filter((warning) => PEER_WARNING.test(warning));
+      // A retired `preset` argument is reported at every compaction step: it is tiny and tells the caller the argument did nothing.
+      const deprecationNote = plan.deprecations === undefined ? {} : { deprecations: plan.deprecations };
+      // Retired preset keys still in the user config: reported in the reply only (never saved with the plan), and in a
+      // shorter form by the steps that shed detail.
+      const configNote = configDeprecationNote(config.config_deprecations);
+      const slimConfigNote = configDeprecationNote(config.config_deprecations, true);
       if (!preview.launchable && preview.blocked_reason === "CAPABILITY_MISMATCH") {
         // Plan-local: delegation itself is fine, so no hard stop. The plan is not saved; fix the rows and preview again.
         const blockedRows = items.filter((item) => item.blocked_reason === "CAPABILITY_MISMATCH");
+        const floorBlocked = blockedRows.some((row) => row.missing_capabilities?.some((missing) => missing.startsWith("role_floor: ")));
+        const policyBlocked = blockedRows.some((row) => row.missing_capabilities?.some((missing) => missing.startsWith("policy:")));
         const error: StructuredError = {
           code: "CAPABILITY_MISMATCH",
-          message: `${blockedRows.length} subtask(s) need access their harness cannot give (${blockedRows.map((row) => row.id).join(", ")}). ` +
-            "Drop the incompatible override, pick a harness whose execution envelope fits (see each row's warnings and alternatives), " +
+          message: `${blockedRows.length} subtask(s) need access their harness cannot give` +
+            (floorBlocked ? " or route below their role's quality floor (defaults.enforce_role_floors)" : "") +
+            (policyBlocked
+              ? " or fall outside the operator routing policy (defaults.allowed_models, allowed_vendors, max_cost_tier, max_effort)"
+              : "") +
+            ` (${blockedRows.map((row) => row.id).join(", ")}). ` +
+            "Drop the incompatible override, pick a harness whose execution envelope fits" +
+            (floorBlocked ? " or a model that meets the role floor" : "") +
+            (policyBlocked ? " or a model the operator policy allows" : "") + " (see each row's warnings and alternatives), " +
             "or stage copies inside cwd / pass excerpts via inputs. This is not a delegation outage.",
           retryable: false, failure_scope: "harness", safe_to_reroute: false,
           details: { subtasks: blockedRows.map(({ id, harness, model, missing_capabilities }) => ({ id, harness, model, missing: missing_capabilities })) },
@@ -2320,10 +2729,10 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         const peerNote = peerWarnings.length > 0 ? { warnings: peerWarnings } : {};
         const { markdown_table: _table, ...withoutTable } = plan;
         return budget.firstFitting([
-          { ...withoutTable, ...ignored, ...stub, error, items },
-          { ...stub, ...ignored, warnings: preview.warnings, error, items: items.map(({ alternatives: _alternatives, prompt: _prompt, ...row }) => row) },
-          { ...stub, ...peerNote, error },
-          { ...stub, error },
+          { ...withoutTable, ...ignored, ...configNote, ...stub, error, items },
+          { ...stub, ...ignored, ...deprecationNote, ...configNote, warnings: preview.warnings, error, items: items.map(({ alternatives: _alternatives, prompt: _prompt, ...row }) => row) },
+          { ...stub, ...peerNote, ...deprecationNote, ...slimConfigNote, error },
+          { ...stub, ...deprecationNote, ...slimConfigNote, error },
           { ...stub, error: { code: error.code, message: error.message, retryable: false } },
           { ...stub, error: { code: error.code, message: "Subtask requires unsupported access.", retryable: false } },
           { ...stub, error: { code: error.code, retryable: false } },
@@ -2339,8 +2748,8 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         });
         // Degrade stepwise; the hard-stop fields survive every step so a tight budget never hides the stop signal.
         return budget.firstFitting([
-          { ...plan, ...withDetails(true), items },
-          { ...core, ...withDetails(true), preset: plan.preset, blocked_by_harness: preview.blocked_by_harness, ...retryAt },
+          { ...plan, ...configNote, ...withDetails(true), items },
+          { ...core, ...withDetails(true), ...deprecationNote, ...slimConfigNote, blocked_by_harness: preview.blocked_by_harness, ...retryAt },
           { ...withDetails(false), ...retryAt },
           exhaustedPlanCore(retryable, EXHAUSTED_SHORT_MESSAGE),
         ], true);
@@ -2354,14 +2763,15 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       const shortItems = bareItems.map(({ prompt, suggested_slicing: _slicing, ...item }) => ({ ...item, ...(prompt === undefined ? {} : { prompt_stored: true }) }));
       // The built-in latency estimate (`wave_floor_p50`) is advisory: the last compact step sheds it so it can never be what makes a
       // launchable preview not fit (full responses keep it).
+      // `deprecations` lives on `plan`, so every step below keeps it.
       const { wave_floor_p50: _waveFloors, ...withoutLatency } = withoutWarnings;
       const result = budget.firstFitting([
-        { ...plan, ...ignored, items },
-        { ...withoutTable, ...ignored, items },
-        { ...withoutWarnings, ...ignored, items },
-        { ...withoutWarnings, ...ignored, items: bareItems },
-        { ...withoutWarnings, ...ignored, items: shortItems },
-        { ...withoutLatency, ...ignored, items: shortItems },
+        { ...plan, ...ignored, ...configNote, items },
+        { ...withoutTable, ...ignored, ...configNote, items },
+        { ...withoutWarnings, ...ignored, ...configNote, items },
+        { ...withoutWarnings, ...ignored, ...slimConfigNote, items: bareItems },
+        { ...withoutWarnings, ...ignored, ...slimConfigNote, items: shortItems },
+        { ...withoutLatency, ...ignored, ...slimConfigNote, items: shortItems },
       ]);
       if (!result.isError) {
         if (runner.savePlanDurable) await runner.savePlanDurable(plan);
@@ -2384,23 +2794,47 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
 
   server.registerTool("orch_run", {
     description: "Run one subtask via a CLI harness or launch ready plan nodes in a batch. Omit timeout_sec: active streaming jobs are extended automatically and stalled ones " +
-      "are stopped as idle. Shard tasks touching more than ~8 files or several subsystems into separate subtasks. " +
+      "are stopped as idle. " +
       "On TIMEOUT branch on error.timeout_kind (soft | idle | hard | loop) and prefer error.resume.",
     inputSchema: RUN_INPUT,
   }, (args, extra) => respond(args, RUN_KEYS, async (config, budget, ignored) => {
+    // One clock for the whole call: plan reads, admission, the wait for the job and a replayed job's wait all share it.
+    const callStartedAt = performance.now();
+    // `wait` is the inverse of `async`. A conflict is refused before anything is launched, a batch launch included.
+    if (args.async !== undefined && args.wait !== undefined && args.async === args.wait) {
+      throw invalidInputError("async and wait conflict: use async: true (or wait: false) to return immediately, or omit one.", ["async", "wait"]);
+    }
+    const requestedAsync = args.async ?? (args.wait === undefined ? undefined : !args.wait);
     if (args.launch === "ready") {
+      if (requestedAsync === false) {
+        throw invalidInputError("launch: \"ready\" starts the ready nodes and returns at once: it cannot wait for them. " +
+          "Remove wait: true / async: false, then follow the launched jobs with orch_status.", ["async", "wait"], LAUNCH_EXAMPLE);
+      }
       if (args.plan_id === undefined) throw invalidInputError("plan_id is required for a ready launch.", ["plan_id"], LAUNCH_EXAMPLE);
+      if (args.reroute === true) {
+        throw invalidInputError("reroute: true reroutes one failed subtask and cannot be combined with launch: \"ready\". " +
+          "Pass plan_id, subtask_id and client_request_id without launch.", ["reroute"], REROUTE_EXAMPLE);
+      }
       if (args.requires !== undefined) {
         throw invalidInputError("requires cannot be passed with launch: \"ready\": a batch launch runs saved subtasks, whose own requires apply. " +
           "Set requires on the subtask in orch_plan_preview.", ["requires"], LAUNCH_EXAMPLE);
       }
       if (!runner.launchReady) throw new Error("This runner does not support ready launches.");
       // The caller's MCP tightening applies to every launched node, checked against all of them before any starts.
-      const { plan_id, launched, skipped } = await runner.launchReady(args.plan_id, {
-        cwd: args.cwd, client_request_id_prefix: args.client_request_id,
-        ...(args.inherit_mcp !== undefined ? { inherit_mcp: args.inherit_mcp } : {}),
-        ...(args.mcp_allowlist !== undefined ? { mcp_allowlist: args.mcp_allowlist } : {}),
-      });
+      let batch: Awaited<ReturnType<NonNullable<typeof runner.launchReady>>>;
+      try {
+        batch = await runner.launchReady(args.plan_id, {
+          cwd: args.cwd, client_request_id_prefix: args.client_request_id,
+          ...(args.inherit_mcp !== undefined ? { inherit_mcp: args.inherit_mcp } : {}),
+          ...(args.mcp_allowlist !== undefined ? { mcp_allowlist: args.mcp_allowlist } : {}),
+        });
+      } catch (cause) {
+        // A halted plan or an exhausted budget is typed at every response budget, exactly like a single run's refusal.
+        const original = asStructuredError(cause);
+        if (PLAN_STOP_CODES.has(original.code)) return planStopReply(budget, original, ignored);
+        throw cause;
+      }
+      const { plan_id, launched, skipped } = batch;
       const header = { plan_id, launch: "ready" as const };
       return budget.firstFitting([
         { ...ignored, ...header, launched: launched.map((job) => jobSummary(job)), skipped },
@@ -2409,13 +2843,39 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       ]);
     }
     // The loose input schema keeps unknown keys; only declared arguments may reach the runner.
-    const { launch: _launch, requires: rawRequires, ...picked } = pickKnown(args, RUN_KEYS);
+    const { launch: _launch, requires: rawRequires, wait: waitAlias, ...picked } = pickKnown(args, RUN_KEYS);
+    // `wait` is the inverse of `async`: it is folded into `async` here and never reaches the runner or the fingerprint.
+    if (picked.async === undefined && waitAlias !== undefined) picked.async = !waitAlias;
+    // Refused before any plan lookup or reroute work; the runner checks again for every other admission path.
+    assertSystemContextFits(picked.system_context);
     const callerRequires = toRequires(rawRequires);
     const request = { ...picked, ...(callerRequires ? { requires: callerRequires } : {}) };
     const rawFingerprint = runFingerprint(request);
+    // A synchronous wait never outlives the host's request timeout: the job keeps running and the reply reports it as running.
+    // orch_run sends no progress heartbeat, so a progress token never extends the host's timeout: the cap is never the ramped one.
+    const capMs = holdCapMs(config, false);
+    const effectiveWaitMs = request.wait_ms === undefined ? capMs : Math.min(request.wait_ms, capMs);
+    // ONE deadline for the synchronous call, started before the first lookup: the saved plan lookup, the pre-queue admission, the
+    // runner's admission, its wait for the job and a replayed job's wait all draw from it, so the time they take is never given back.
+    const runStartedAt = performance.now();
+    const runDeadline = runStartedAt + effectiveWaitMs;
+    /** A synchronous call gets what is left of the deadline; an async call returns at once, so its wait_ms stays the caller's own. */
+    const waitBudget = (): { wait_ms?: number } =>
+      request.async === true ? {} : { wait_ms: Math.max(0, Math.ceil(runDeadline - performance.now())) };
+    /** The host dropped the call before the cap: its limit lies below the time held, so later calls cap lower. */
+    const learnFromAbort = (): void => {
+      if (extra.signal.aborted) learnHoldCap(performance.now() - callStartedAt);
+    };
     // The saved subtask's requires are part of the call, so they are hydrated before the fingerprint: an explicit copy
-    // (including non-canonical forms like duplicate paths) and an omitted one deduplicate alike.
-    const savedRequires = await savedSubtaskRequires(runner, request, config.defaults.require_plan_id);
+    // (including non-canonical forms like duplicate paths) and an omitted one deduplicate alike. A host that drops the call
+    // during this lookup taught us its limit just like one that drops it later.
+    let savedRequires: Awaited<ReturnType<typeof savedSubtaskRequires>>;
+    try {
+      savedRequires = await savedSubtaskRequires(runner, request, config.defaults.require_plan_id);
+    } catch (cause) {
+      learnFromAbort();
+      throw cause;
+    }
     if (request.requires !== undefined && savedRequires.found) {
       if (request.mode === "write") {
         throw invalidInputError("requires applies to readonly runs only: a write run is confined to its worktree by its sandbox. " +
@@ -2452,7 +2912,14 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     }
     const fingerprint = runFingerprint(request);
     const earlier = clientRequestId === undefined ? undefined : runLedger.find(clientRequestId, fingerprint);
-    if (earlier) return replayRun(earlier, request, extra.signal, config, budget, ignored);
+    if (earlier) {
+      try {
+        return await replayRun(earlier, { ...request, ...waitBudget() }, extra.signal, config, budget, ignored);
+      } catch (cause) {
+        learnFromAbort();
+        throw cause;
+      }
+    }
     const mcpRequest = canonicalMcpRequest(request);
     let job: JobRecord;
     try {
@@ -2476,8 +2943,10 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         }
       }
       // The runner hydrates stored prompts and blind judge prompts before checking for a missing prompt.
-      job = await runner.run({ ...request, signal: extra.signal });
+      // The host may drop the call while the job runs: the live job is then kept (found again by client_request_id), not cancelled.
+      job = await runner.run({ ...request, ...waitBudget(), signal: extra.signal, detachOnAbort: true });
     } catch (cause) {
+      learnFromAbort();
       const original = asStructuredError(cause);
       const scope = original.failure_scope ?? defaultFailureScope(original.code);
       const error = { ...original, failure_scope: scope, safe_to_reroute: !extra.signal.aborted && REROUTABLE_ADMISSION_ERRORS.has(original.code),
@@ -2487,6 +2956,9 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       if (error.code === "CAPABILITY_MISMATCH") return budget.firstFitting(capabilityMismatchPayloads(error, ignored), true);
       // An exhausted review lineage is typed at every budget: full packet, compact packet, then the minimal stub.
       if (error.code === "REVIEW_EXHAUSTED") return reviewExhaustedReply(budget, error, ignored);
+      // A plan that ran out of budget or was halted by its circuit breaker is the user's decision, not a harness problem: no
+      // alternatives, no reroute, and `details.next_step` ("ask_user") survives every budget step.
+      if (PLAN_STOP_CODES.has(original.code)) return planStopReply(budget, original, ignored);
       if (scope === "job" || error.suggested_alternatives?.length) {
         return budget.result({ ...ignored, error: { ...error, ...errorSummary(error) } }, true);
       }
@@ -2524,11 +2996,16 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     }
     const isError = Boolean(job.error && (request.async !== true || job.started_at === undefined));
     const { jobs: [enriched], delegation } = await enrichJobs([job], config);
-    return budget.job(enriched, isError, { ...ignored, ...(delegation ? { delegation } : {}) });
+    // The wait cap expired with the job still live: it is NOT cancelled, so point the caller at the event-driven wait.
+    const stillRunning = request.async !== true && !isTerminalJob(enriched);
+    return budget.job(enriched, isError, {
+      ...ignored, ...(delegation ? { delegation } : {}),
+      ...(stillRunning ? { next: { tool: "orch_status", args: { job_ids: [job.job_id], until: "any_terminal" } } } : {}),
+    });
   }, MAX_OUTPUT_BYTES, args.requires ? [{ path: "requires.", raw: args.requires, knownKeys: REQUIRES_KEYS }] : [], RUN_KEY_HINTS));
 
   server.registerTool("orch_status", {
-    description: "List compact job summaries, or hold until selected jobs change or finish (until: any_terminal | all_terminal). " +
+    description: "List compact job summaries, or hold until selected jobs change or finish (until: any_terminal | all_terminal | quorum). " +
       "When pending_count > 0 or unseen_count > 0, call again with the returned next.args.",
     inputSchema: STATUS_INPUT,
   }, (args, extra) => respond(args, STATUS_KEYS, async (config, budget, ignored) => {
@@ -2667,8 +3144,9 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         // Let job paging drive the cursor. Even a huge plan must leave room for the first visible job.
         const progressOptions: Array<NonNullable<typeof planProgress>> = [progress, compactPlanProgress(progress, 1), compactPlanProgress(progress, 0)];
         if (progress.stale_reviews?.length) progressOptions.push(compactPlanProgress(progress, 0, false));
-        // Even 12 long artifact IDs under a tiny budget keep the signal: a shorter list, then the bare count, never nothing.
-        if (progress.review_exhausted?.length) {
+        // Even 12 long artifact IDs under a tiny budget keep the signal: a shorter list, then the bare count, never nothing. A halted
+        // plan or one with a budget keeps its (compact) budget/halt markers through the same minimal shapes.
+        if (progress.review_exhausted?.length || progress.halted || progress.budget) {
           progressOptions.push(minimalPlanProgress(progress), minimalPlanProgress(progress, 2), minimalPlanProgress(progress, 0),
             minimalPlanProgress(progress, 0, false));
         }
@@ -2679,8 +3157,9 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
             if (fitsStatusPage(items)) return deliver(items);
           }
         }
-        // Nothing fit with the full metadata: an out-of-rounds artifact is an escalation, so the optional quorum metadata goes first.
-        if (progress.review_exhausted?.length) {
+        // Nothing fit with the full metadata: an out-of-rounds artifact, a halted plan or a plan budget is an escalation, so the
+        // optional quorum metadata goes first.
+        if (progress.review_exhausted?.length || progress.halted || progress.budget) {
           shedOptional = true;
           const exhaustionOptions = [minimalPlanProgress(progress), minimalPlanProgress(progress, 2), minimalPlanProgress(progress, 0),
             minimalPlanProgress(progress, 0, false)];
@@ -2691,6 +3170,24 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
               if (fitsStatusPage(items)) return deliver(items);
             }
           }
+          // Not even one row fits beside the markers: the stop markers still win over the rows (and the quorum metadata), which are
+          // reported only as an omitted count. This precedes every candidate that would leave `plan_progress` out.
+          if (progress.halted || progress.budget) {
+            const markers = compactStopMarkers(progress);
+            // A job that exhausted its lineage keeps its canonical pointer (whole full_packet_path) BESIDE the stop markers.
+            const withPointer = exhaustedPointerReply(markers);
+            if (withPointer) return withPointer;
+            const stopOnly =[{ plan_id: progress.plan_id, ...markers, truncated: true }, { ...markers, truncated: true }];
+            for (const candidate of [minimalPlanProgress(progress, 0), minimalPlanProgress(progress, 0, false)]) {
+              planProgress = candidate;
+              const page = payload([]);
+              if (budget.fits(json(page))) return budget.result(page);
+            }
+            return budget.firstFittingOrFloor(
+              stopOnly.map((plan_progress) => ({ plan_progress, jobs: [], omitted_jobs: jobs.length, truncated: true })),
+              { plan_progress: { ...markers, truncated: true }, truncated: true },
+            );
+          }
           shedOptional = false;
         }
       }
@@ -2699,23 +3196,34 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
         const items = getItems();
         if (fitsStatusPage(items)) return deliver(items);
       }
-      const delegationState = delegation ? { delegation: { state: delegation.state } } : {};
       // M32: even when no row fits, a review that exhausted its lineage is reported by its canonical pointer, never as OVERSIZED.
-      const exhaustedJobs = enriched.filter((job) => job.result?.review_exhausted !== undefined);
-      if (exhaustedJobs.length > 0) {
+      const stopMarkers = progress && (progress.halted || progress.budget) ? compactStopMarkers(progress) : undefined;
+      const pointerReply = exhaustedPointerReply(stopMarkers);
+      if (pointerReply) return pointerReply;
+      return budget.result({ ...(delegation ? { delegation: { state: delegation.state } } : {}), error: OVERSIZED_ERROR }, true);
+
+      /**
+       * The REVIEW_EXHAUSTED pointer reply of a page too small for any row, or undefined when no job exhausted its lineage. When the
+       * plan is also halted or out of budget, its compact stop markers ride in `plan_progress` on every step, the last (floor) one
+       * included, so neither signal ever displaces the other.
+       */
+      function exhaustedPointerReply(markers: object | undefined): CallToolResult | undefined {
+        const exhaustedJobs = enriched.filter((job) => job.result?.review_exhausted !== undefined);
+        if (exhaustedJobs.length === 0) return undefined;
+        const delegationState = delegation ? { delegation: { state: delegation.state } } : {};
+        const stop = markers ? { plan_progress: { ...markers, truncated: true } } : {};
         const pointerRow = (job: JobRecord) => ({
           job_id: job.job_id, status: job.status, result: { review_exhausted: reviewExhaustedPointer(job.result!.review_exhausted) },
         });
         const first = exhaustedJobs[0];
         const omitted = (shown: number) => (jobs.length > shown ? { omitted_jobs: jobs.length - shown } : {});
         return budget.firstFittingOrFloor([
-          { ...delegationState, jobs: exhaustedJobs.map(pointerRow), ...omitted(exhaustedJobs.length), truncated: true },
-          { ...delegationState, jobs: [pointerRow(first)], ...omitted(1), truncated: true },
+          { ...delegationState, ...stop, jobs: exhaustedJobs.map(pointerRow), ...omitted(exhaustedJobs.length), truncated: true },
+          { ...delegationState, ...stop, jobs: [pointerRow(first)], ...omitted(1), truncated: true },
         ],
         // Within the REVIEW_EXHAUSTED floor, so this last step always fits, whole full_packet_path included.
-        { jobs: [{ result: { review_exhausted: reviewExhaustedPointer(first.result!.review_exhausted) } }] });
+        { ...stop, jobs: [{ result: { review_exhausted: reviewExhaustedPointer(first.result!.review_exhausted) } }] });
       }
-      return budget.result({ ...delegationState, error: OVERSIZED_ERROR }, true);
     }
     /** The event an omitted job would be reported for: its last change, or (terminal waits) the moment it finished. */
     function relevantSeq(result: WaitForStatusResult, job: JobRecord): number | undefined {
@@ -2908,9 +3416,26 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
   }));
 
   server.registerTool("orch_cancel", {
-    description: "Cancel a job or pause a plan's auto-advance and cancel its active jobs. Worktree cleanup is optional.",
+    description: "Cancel a job or pause a plan's auto-advance and cancel its active jobs. Worktree cleanup is optional. " +
+      "With skip: true (plan_id, subtask_id, reason) it instead durably skips one idle optional readonly leaf subtask.",
     inputSchema: CANCEL_INPUT,
   }, (args) => respond(args, CANCEL_KEYS, async (_config, budget, ignored) => {
+    if (args.skip === true) {
+      // A skip is its own action on one saved subtask: it never cancels a job and never cleans a worktree.
+      if (args.job_id !== undefined) {
+        throw invalidInputError("skip: true skips a saved subtask by plan_id and subtask_id; omit job_id.", ["job_id"], SKIP_EXAMPLE);
+      }
+      const missing = (["plan_id", "subtask_id", "reason"] as const).filter((key) => args[key] === undefined);
+      if (missing.length > 0) throw invalidInputError("skip: true needs plan_id, subtask_id and reason.", missing, SKIP_EXAMPLE);
+      if (!runner.skipNode) throw new Error("This runner does not support skipping a subtask.");
+      const skipped = await runner.skipNode(args.plan_id!, args.subtask_id!, args.reason!);
+      return budget.result({ ...ignored, ...skipped });
+    }
+    if (args.subtask_id !== undefined || args.reason !== undefined) {
+      const stray = [...(args.subtask_id !== undefined ? ["subtask_id"] : []), ...(args.reason !== undefined ? ["reason"] : [])];
+      throw invalidInputError("subtask_id and reason apply only with skip: true. Cancel a job by job_id, or a whole plan by plan_id.",
+        stray, SKIP_EXAMPLE);
+    }
     if (args.job_id !== undefined) {
       const job = await runner.cancelJob(args.job_id, { cleanupWorktree: args.cleanup_worktree, forceCleanup: args.force_cleanup });
       return job ? budget.job(job, false, ignored) : budget.result({ ...ignored, error: missingJob(args.job_id) }, true);
@@ -2926,7 +3451,8 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
   }));
 
   server.registerTool("orch_integrate", {
-    description: "Check, stage, apply, or discard completed worktree job results safely without running project code.",
+    description: "Check, stage, apply, or discard completed worktree job results safely without running project code, or record_verification: attach a " +
+      "check result (status, check_id, optional exit_code/summary/candidate_sha/source_job_id) to a staged integration_id or to job_ids so apply can require it.",
     inputSchema: INTEGRATE_INPUT,
   }, (args, extra) => respond(args, INTEGRATE_KEYS, async (config, budget, ignored) => {
     const { action, plan_id, integration_id, target_cwd, cleanup } = args;
@@ -2934,6 +3460,28 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     const job_ids = resolveJobIds(args, INTEGRATE_EXAMPLE);
     if (plan_id === undefined && !job_ids?.length && integration_id === undefined) {
       throw invalidInputError("Pass a plan_id, job_ids, or integration_id.", ["plan_id or job_ids or integration_id"], INTEGRATE_EXAMPLE);
+    }
+    if (action === "record_verification") {
+      const example = { action, integration_id: "<integration_id>", status: "passed", check_id: "npm-test" };
+      const claimedSource = (args as Record<string, unknown>).source ?? (args as Record<string, unknown>).verification_source;
+      if (claimedSource !== undefined) {
+        throw invalidInputError("The verification source is derived by the server (host, or delegated_sandbox through source_job_id); " +
+          "a self-reported source is never accepted.", ["source"], example);
+      }
+      if (integration_id === undefined && !job_ids?.length) {
+        throw invalidInputError("record_verification needs an integration_id or job_ids; a plan_id alone is not enough.",
+          ["integration_id or job_ids"], example);
+      }
+      if (integration_id !== undefined && job_ids?.length) {
+        throw invalidInputError("record_verification targets either integration_id or job_ids, not both.", ["integration_id", "job_ids"], example);
+      }
+      if (args.status === undefined) throw invalidInputError("record_verification needs status: passed, failed, blocked or unverified.", ["status"], example);
+      if (args.check_id === undefined || args.check_id.trim() === "") throw invalidInputError("record_verification needs a non-empty check_id.", ["check_id"], example);
+      // A passing outcome that carries a failing exit code contradicts itself; it is never stored as a pass.
+      if (args.status === "passed" && args.exit_code !== undefined && args.exit_code !== 0) {
+        throw invalidInputError(`record_verification cannot record status "passed" with exit_code ${args.exit_code}; record "failed" instead.`,
+          ["status", "exit_code"], example);
+      }
     }
     if (action === "apply" && integration_id === undefined) {
       throw invalidInputError("apply requires the integration_id returned by stage.", ["integration_id"],
@@ -2954,7 +3502,10 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     if (!runner.integrate) throw new Error("This runner does not support integration.");
     const roots = allowedRootsFromEnv(process.env);
     let targetCwd = target_cwd ?? (action === "apply" && integration_id !== undefined ? stagedTargets.get(integration_id) : undefined);
-    if (targetCwd === undefined && action !== "discard" && roots.length > 0) {
+    // An apply (like discard and record_verification) never gets a default checkout here: the runner reads the checkout the stage
+    // recorded (`target_repo_path`), authorizes its git top-level against ORCH_ALLOWED_ROOTS and refuses any other checkout. The plan's
+    // cwd or a job's cwd may be a different checkout, and a restart or cache eviction must not make a valid apply fail.
+    if (targetCwd === undefined && action !== "apply" && action !== "discard" && action !== "record_verification" && roots.length > 0) {
       // The runner integrates at the repository root. Resolve the default here too when the root must be allowlisted.
       const cached = plan_id === undefined ? undefined : runner.getPlan(plan_id);
       const planCwd = cached && "cwd" in cached && typeof cached.cwd === "string" ? cached.cwd
@@ -2974,6 +3525,10 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
     try {
       result = await runner.integrate({
         action, plan_id, job_ids: job_ids?.length ? job_ids : undefined, integration_id, target_cwd: targetCwd, cleanup, signal: extra.signal,
+        ...(action === "record_verification" ? {
+          status: args.status, check_id: args.check_id, exit_code: args.exit_code, summary: args.summary,
+          candidate_sha: args.candidate_sha, source_job_id: args.source_job_id,
+        } : {}),
       });
     } catch (cause) {
       const error = asStructuredError(cause);
@@ -2988,8 +3543,15 @@ export function registerOrchestratorTools(server: McpServer, deps: ToolDependenc
       result.discard?.results.some(({ removed }) => !removed) === true;
     const full = { ...ignored, ...result };
     if (budget.fits(json(full))) return budget.result(full, isError);
+    const { verification } = result;
     return budget.firstFitting([
       compactIntegration(result),
+      // A recorded verification's outcome and provenance survive even the smallest fallbacks.
+      ...(verification ? [
+        { action, integration_id: result.integration_id, ok: !isError, truncated: true,
+          verification: { status: verification.status, source: verification.source, check_id: verification.check_id } },
+        { action, ok: !isError, truncated: true, verification: { status: verification.status, source: verification.source } },
+      ] : []),
       { action, integration_id: result.integration_id, ok: !isError, truncated: true },
     ], isError);
   }));

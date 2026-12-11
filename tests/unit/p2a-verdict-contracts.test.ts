@@ -553,17 +553,29 @@ describe("delta review P09 shared isolation and the earned confirmation round", 
   describe("W1/P2: delta_review effort right-sizing in the planner", () => {
     const review = (extra: Partial<PlanSubtaskInput> = {}): PlanSubtaskInput =>
       ({ id: "r", title: "Review", task_type: "review", mode: "readonly", output: "verdict", ...extra });
-    const preview = (subtask: PlanSubtaskInput, preset?: string) =>
-      item(buildPlanPreview({ config: loadConfig(), subtasks: [subtask], ...(preset ? { preset } : {}) }), subtask.id);
+    /** A deep model whose card lists medium, high and xhigh, so a plan route can ask for a round-one effort above the pool's. */
+    const ROUTE_MODEL = "claude-opus-5-5";
+    const routesFor = (subtask: PlanSubtaskInput, effort?: string) =>
+      effort ? { routes: { [subtask.task_type]: { model: ROUTE_MODEL, effort } } } : {};
+    const preview = (subtask: PlanSubtaskInput, routeEffort?: string) =>
+      item(buildPlanPreview({ config: loadConfig(), subtasks: [subtask], ...routesFor(subtask, routeEffort) }), subtask.id);
 
     it.each([
-      ["balanced", "review", "high"], ["balanced", "spec_review", "high"], ["max-quality", "review", "xhigh"], ["max-quality", "security", "xhigh"],
-    ])("%s %s: %s round 1 stays exempt, delta_review runs medium on the same model", (preset, taskType, roundOneEffort) => {
-      const roundOne = preview(review({ task_type: taskType }), preset);
-      expect(roundOne.effort).toBe(roundOneEffort);
-      expect(preview(review({ task_type: taskType, delta_review: false }), preset).effort).toBe(roundOneEffort);
-      const delta = preview(review({ task_type: taskType, delta_review: true }), preset);
+      ["review", "high"], ["spec_review", "high"], ["review", "xhigh"], ["security", "xhigh"],
+    ])("%s routed at %s: round 1 stays exempt, delta_review runs medium on the same model", (taskType, roundOneEffort) => {
+      const roundOne = preview(review({ task_type: taskType }), roundOneEffort);
+      expect(roundOne).toMatchObject({ model: ROUTE_MODEL, effort: roundOneEffort, selection_source: "route" });
+      expect(preview(review({ task_type: taskType, delta_review: false }), roundOneEffort).effort).toBe(roundOneEffort);
+      const delta = preview(review({ task_type: taskType, delta_review: true }), roundOneEffort);
       expect(delta).toMatchObject({ effort: "medium", harness: roundOne.harness, model: roundOne.model, tier: roundOne.tier });
+    });
+
+    it("leaves a pool-routed review alone when the pool already gave it the right-sized effort", () => {
+      const roundOne = preview(review());
+      expect(roundOne).toMatchObject({ effort: "medium", selection_source: "pool" });
+      const delta = preview(review({ delta_review: true }));
+      expect(delta).toMatchObject({ effort: "medium", harness: roundOne.harness, model: roundOne.model });
+      expect(delta).not.toHaveProperty("base_effort");
     });
 
     it("an explicit override.effort always wins, and a write subtask is never right-sized", () => {
@@ -621,13 +633,14 @@ describe("delta review P09 shared isolation and the earned confirmation round", 
     });
 
     it("F10a: a right-sized delta_review row keeps its routed effort as base_effort, persisted with the plan node", () => {
-      expect(preview(review({ delta_review: true }))).toMatchObject({ effort: "medium", base_effort: "high" });
-      expect(preview(review({ task_type: "security", delta_review: true }), "max-quality")).toMatchObject({ effort: "medium", base_effort: "xhigh" });
+      expect(preview(review({ delta_review: true }), "high")).toMatchObject({ effort: "medium", base_effort: "high" });
+      expect(preview(review({ task_type: "security", delta_review: true }), "xhigh")).toMatchObject({ effort: "medium", base_effort: "xhigh" });
       // Negative controls: a round-1 row, a pinned effort and a write row were never right-sized, so they carry no base_effort.
-      expect(preview(review())).not.toHaveProperty("base_effort");
+      expect(preview(review(), "high")).not.toHaveProperty("base_effort");
       expect(preview(review({ delta_review: true, override: { effort: "high" } }))).not.toHaveProperty("base_effort");
       expect(preview({ id: "w", title: "Write", task_type: "implementation", mode: "write", delta_review: true })).not.toHaveProperty("base_effort");
-      const record = buildPersistedPlanRecord(buildPlanPreview({ config: loadConfig(), subtasks: [review({ delta_review: true }), { ...review(), id: "plain" }] }));
+      const subtasks = [review({ delta_review: true }), { ...review(), id: "plain" }];
+      const record = buildPersistedPlanRecord(buildPlanPreview({ config: loadConfig(), subtasks, ...routesFor(subtasks[0], "high") }));
       expect(record.nodes.r).toMatchObject({ effort: "medium", base_effort: "high" });
       expect(record.nodes.plain).not.toHaveProperty("base_effort");
     });

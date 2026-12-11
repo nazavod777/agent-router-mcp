@@ -33,8 +33,16 @@ it("covers every default in the offline settings UI and uses the shared SVG spri
   expect(groups).not.toBeNull();
   const keys = [...groups![1].matchAll(/\bkey:\s*"([^"]+)"/g)].map((match) => match[1]);
   // `mcp_allowlist` is a server-name list; the defaults form has no list editor yet, so it is set with `agrmcp config set`.
-  // The v0.4.0 defaults are config-file only until the Settings UI grows fields for them.
-  const notInDefaultsForm = new Set(["mcp_allowlist", "dirty_worktree_snapshot", "max_review_rounds", "max_extensions", "worktree_seed"]);
+  // The v0.4.0 defaults, the swarm-control defaults (verified apply, plan budgets, circuit breaker) and the role-persona
+  // default are config-file only until the Settings UI grows fields for them.
+  // The routing-policy defaults (reroute cap, cost and effort ceilings, model and vendor allowlists) are config-file only too.
+  const notInDefaultsForm = new Set([
+    "mcp_allowlist", "dirty_worktree_snapshot", "max_review_rounds", "max_extensions", "worktree_seed",
+    "require_verified_apply", "max_jobs_per_plan", "max_wall_clock_sec_per_plan", "max_cost_usd_per_plan", "plan_wind_down_ratio",
+    "max_consecutive_plan_failures", "role_personas",
+    "enforce_role_floors",
+    "max_node_reroutes", "max_cost_tier", "max_effort", "allowed_models", "allowed_vendors",
+  ]);
   expect(keys).not.toContain("mcp_allowlist");
   expect(keys.sort()).toEqual(Object.keys(DefaultsSchema.shape).filter((key) => !notInDefaultsForm.has(key)).sort());
   expect(html).not.toMatch(/\sstyle\s*=/i);
@@ -73,7 +81,9 @@ it("declares the favicon links and ships a translation for every new save, combo
   for (const text of [
     "Switches save immediately. Open an entry to edit and save its settings.", "All changes saved", "Unsaved changes ({0})", "Saving…",
     "Review conflicts", "Not saved yet", "Reset and delete apply immediately, after you confirm.", "Select…", "No options available",
-    "{0} (unavailable)", "“{0}” is already in the list.", "Enable preset {0}", "--flag or value, Enter", "RO", "Save changes bar",
+    "{0} (unavailable)", "“{0}” is already in the list.", "--flag or value, Enter", "RO", "Save changes bar",
+    "Ignored settings: {0}", "Created {0} · updated {1}",
+    "Routing presets were retired. Your configuration file still has old preset settings. They are ignored and nothing is broken. To remove them, run this command in a terminal:",
   ]) {
     expect(russianBlock, text).toContain(`${JSON.stringify(text)}:`);
   }
@@ -573,7 +583,7 @@ describe("settings UI server", () => {
     expect(deleted.json().snapshot.models["local-test"]).toBeUndefined();
   });
 
-  it("edits a harness, a preset and the defaults, and reports revision conflicts", async () => {
+  it("edits a harness and the defaults, has no preset endpoints, and reports revision conflicts", async () => {
     const auth = await session();
     let revision = auth.state.snapshot.revision;
 
@@ -584,14 +594,20 @@ describe("settings UI server", () => {
     expect(harness.json().snapshot.harnesses.codex.provenance).toBe("overridden");
     revision = harness.json().snapshot.revision;
 
+    // Routing presets were retired with their API: the old routes are plain 404s and write nothing.
+    const beforePresetCalls = readFileSync(userPath);
     const preset = await mutate(auth, "PUT", "/api/presets/balanced", {
       patch: { roles: { quick: { harness: "codex", model: "gpt-6-luna", effort: "low" }, writing: null } }, revision,
     });
-    expect(preset.status).toBe(200);
-    const balanced = preset.json().snapshot.presets.balanced;
-    expect(balanced.roles.quick).toEqual({ harness: "codex", model: "gpt-6-luna", effort: "low" });
-    expect(balanced.roles.writing).toBeUndefined();
-    revision = preset.json().snapshot.revision;
+    expect(preset.status).toBe(404);
+    const presetReset = await mutate(auth, "POST", "/api/presets/balanced/reset", { revision });
+    expect(presetReset.status).toBe(404);
+    const presetSection = await mutate(auth, "POST", "/api/reset-section", { section: "presets", revision });
+    expect(presetSection.status).toBe(400);
+    const retiredDefault = await mutate(auth, "PUT", "/api/defaults", { patch: { default_preset: "balanced" }, revision });
+    expect(retiredDefault.status).toBe(400);
+    expect(readFileSync(userPath)).toEqual(beforePresetCalls);
+    expect(harness.json().snapshot).not.toHaveProperty("presets");
 
     const defaults = await mutate(auth, "PUT", "/api/defaults", { patch: { max_concurrency: 5 }, revision });
     expect(defaults.status).toBe(200);
@@ -618,12 +634,8 @@ describe("settings UI server", () => {
     expect(section.json().snapshot.harnesses.codex.provenance).toBe("default");
     expect(section.json().snapshot.defaults.max_concurrency).toBe(5);
 
-    const presetReset = await mutate(auth, "POST", "/api/presets/balanced/reset", {
-      revision: section.json().snapshot.revision,
-    });
-    expect(presetReset.json().snapshot.presets.balanced.provenance).toBe("default");
     const harnessReset = await mutate(auth, "POST", "/api/harnesses/codex/reset", {
-      revision: presetReset.json().snapshot.revision,
+      revision: section.json().snapshot.revision,
     });
     expect(harnessReset.status).toBe(200);
   });
@@ -896,26 +908,39 @@ describe("settings UI server", () => {
       }
     });
 
-    it("applies the same rule to harnesses and presets", async () => {
+    it("applies the same rule to harnesses", async () => {
       mkdirSync(join(dir, "config"), { recursive: true });
       writeFileSync(userPath, stringify({ schema_version: 1,
-        harnesses: { "my harness": { custom: true, driver: "codex", display_name: "Mine", binary: "codex", enabled: true } },
-        presets: { "my preset": { description: "Legacy", enabled: true, roles: {} } } }));
+        harnesses: { "my harness": { custom: true, driver: "codex", display_name: "Mine", binary: "codex", enabled: true } } }));
       const auth = await session();
       expect(auth.state.snapshot.harnesses["my harness"]).toBeDefined();
-      expect(auth.state.snapshot.presets["my preset"]).toBeDefined();
       const toggled = await mutate(auth, "PUT", "/api/harnesses/my%20harness", {
         patch: { enabled: false }, revision: auth.state.snapshot.revision,
       });
       expect(toggled.status).toBe(200);
-      const preset = await mutate(auth, "PUT", "/api/presets/my%20preset", {
-        patch: { description: "Edited" }, revision: toggled.json().snapshot.revision,
-      });
-      expect(preset.status).toBe(200);
       const created = await mutate(auth, "PUT", "/api/harnesses/another%20harness", {
-        patch: { custom: true, driver: "codex", display_name: "Other", binary: "codex" }, revision: preset.json().snapshot.revision,
+        patch: { custom: true, driver: "codex", display_name: "Other", binary: "codex" }, revision: toggled.json().snapshot.revision,
       });
       expect(created.status).toBe(400);
+    });
+
+    it("reports an old config's preset tables as a notice, keeps them through an edit, and never as a warning", async () => {
+      const legacy = { "my preset": { description: "Legacy", enabled: true, roles: { review: { harness: "codex", model: "gpt-6.2-sol", effort: "high" } } } };
+      mkdirSync(join(dir, "config"), { recursive: true });
+      writeFileSync(userPath, stringify({ schema_version: 1, defaults: { locale: "ru", default_preset: "auto" }, presets: legacy }));
+      const auth = await session();
+      const notice = [expect.objectContaining({
+        code: "LEGACY_PRESETS_IGNORED", keys: ["presets.my preset", "defaults.default_preset"],
+        message: expect.stringContaining("agrmcp config reset legacy-presets"),
+      })];
+      expect(auth.state.snapshot).toMatchObject({ config_deprecations: notice, config_warnings: [], quarantined: [], cold_start_fallback: false });
+      expect(auth.state.snapshot).not.toHaveProperty("presets");
+      expect(auth.state.snapshot.defaults.locale).toBe("ru");
+
+      const toggled = await mutate(auth, "PUT", "/api/harnesses/kiro", { patch: { enabled: false }, revision: auth.state.snapshot.revision });
+      expect(toggled.status).toBe(200);
+      expect(toggled.json().snapshot).toMatchObject({ config_deprecations: notice, config_warnings: [], quarantined: [] });
+      expect(userToml()).toMatchObject({ defaults: { locale: "ru", default_preset: "auto" }, presets: legacy, harnesses: { kiro: { enabled: false } } });
     });
   });
 
@@ -1306,19 +1331,44 @@ describe("settings UI drawer field reset", () => {
   function loadPageHelpers() {
     const state = { drawer: null as any, snap: null as any };
     const calls = { render: 0, closeDrawer: [] as unknown[] };
-    const names = ["strip", "diff", "rebaseObject", "rebaseRoles", "rebaseEntityDraft", "applyFieldReset"];
+    const names = ["strip", "diff", "rebaseObject", "rebaseEntityDraft", "applyFieldReset"];
     const factory = new Function("state", "render", "closeDrawer",
       `const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const META_KEYS = new Set(["provenance", "field_provenance", "default_changed", "is_stale", "_base_hash", "custom"]);
-const SECTION_OF = { model: "models", harness: "harnesses", preset: "presets" };
+${constLine("META_KEYS")}
+${constLine("SECTION_OF")}
 ${names.map(functionSource).join("\n")}
-return { applyFieldReset, rebaseEntityDraft };`);
+return { applyFieldReset, rebaseEntityDraft, strip, diff, SECTION_OF };`);
     const helpers = factory(state, () => { calls.render++; }, (force: unknown) => { calls.closeDrawer.push(force); }) as {
       applyFieldReset: (drawer: unknown, key: string) => void;
+      strip: (entity: unknown) => Record<string, unknown>;
+      diff: (original: unknown, draft: unknown) => Record<string, unknown>;
+      SECTION_OF: Record<string, string>;
     };
     return { state, calls, ...helpers };
   }
+
+  /** The page's own one-line `const` declaration, so the helpers run against the real key lists. */
+  function constLine(name: string): string {
+    const match = new RegExp(`^const ${name} = .*;$`, "m").exec(html);
+    expect(match, `const ${name} must exist in app.html`).not.toBeNull();
+    return match![0];
+  }
+
+  it("treats freshness as server-derived metadata: never in a draft and never in a saved patch", () => {
+    const { strip, diff, SECTION_OF } = loadPageHelpers();
+    const stored = {
+      display_name: "Opus", tier: "deep", checked_at: "2026-01-01",
+      provenance: "overridden", field_provenance: { tier: "overridden" }, default_changed: false, is_stale: true, freshness: "stale", _base_hash: "abc", custom: false,
+    };
+    const draft = strip(stored);
+    expect(draft).toEqual({ display_name: "Opus", tier: "deep", checked_at: "2026-01-01" });
+    // The server recomputes freshness after a save; the editor must not see that as a field the user changed.
+    expect(diff(draft, strip({ ...stored, freshness: "fresh", is_stale: false }))).toEqual({});
+    expect(diff(draft, { ...draft, tier: "light" })).toEqual({ tier: "light" });
+    // The drawer edits models and harnesses only: the preset editor is gone.
+    expect(SECTION_OF).toEqual({ model: "models", harness: "harnesses" });
+  });
 
   it.each(["model", "harness"] as const)("keeps unsaved edits of the other %s fields and takes only the reset field from the server", (kind) => {
     const { state, calls, applyFieldReset } = loadPageHelpers();
@@ -1656,13 +1706,13 @@ return { selectBox, closeActiveSelect };`);
     expect(bar.find((node) => node.attrs.get("data-fk") === "limits-save")!.disabled).toBe(true);
   });
 
-  it("pageHead renders the save-rule cue only when asked, and Models, Harnesses and Presets ask for it", () => {
+  it("pageHead renders the save-rule cue only when asked, and Models and Harnesses ask for it", () => {
     const factory = new Function("h", "icon", "t", `${functionSource("pageHead")}\nreturn pageHead;`);
     const pageHead = factory(fakeH, () => fakeH("svg", {}), (text: string) => text) as (...args: unknown[]) => FakeNode;
     const cue = "Switches save immediately. Open an entry to edit and save its settings.";
     expect(pageHead("Models", "sub", [], { saveRule: true }).allText()).toContain(cue);
     expect(pageHead("Limits", "sub", []).allText()).not.toContain(cue);
-    expect(html.match(/saveRule: true/g)).toHaveLength(3);
+    expect(html.match(/saveRule: true/g)).toHaveLength(2);
     expect(html).toContain("Reset and delete apply immediately, after you confirm.");
   });
 
@@ -1672,11 +1722,11 @@ return { selectBox, closeActiveSelect };`);
       const drawer = { kind: "model", id: "x", isNew: false };
       const state: any = {
         busy: false, drawer, drawerReturn: { from: "matrix" },
-        snap: { revision: "r1", models: { x: {} }, harnesses: {}, presets: {} },
+        snap: { revision: "r1", models: { x: {} }, harnesses: {} },
       };
       const api = async () => {
         if (options.replaceDrawer) state.drawer = { kind: "model", id: "y", isNew: true };
-        return { snapshot: { revision: "r2", models: options.entityGoneAfter ? {} : { x: {} }, harnesses: {}, presets: {} } };
+        return { snapshot: { revision: "r2", models: options.entityGoneAfter ? {} : { x: {} }, harnesses: {} } };
       };
       const document = { body: { setAttribute() {}, removeAttribute() {} }, activeElement: {} };
       const factory = new Function(
@@ -1687,7 +1737,7 @@ return { selectBox, closeActiveSelect };`);
         state, api, document, () => null, () => {}, () => {}, (...args: unknown[]) => calls.toasts.push(args), () => [], () => {},
         () => {}, () => { calls.render++; }, (back: unknown) => calls.restore.push(back), () => {},
         async () => options.confirm, (...args: unknown[]) => calls.opened.push(args), (text: string) => text,
-        { model: "models", harness: "harnesses", preset: "presets" },
+        { model: "models", harness: "harnesses" },
       ) as (kind: string, id: string, isCustom: boolean, name: string) => Promise<void>;
       return { state, calls, resetEntity, drawer };
     }
@@ -1761,7 +1811,7 @@ const parseInheritMcp = (value) => (value === "true" ? true : value === "false" 
         snap: {
           defaults: { inherit_mcp: false, default_harness_concurrency: 5 },
           harnesses: { claude: { driver: "claude" }, gem: { driver: "gemini" }, oc: { driver: "opencode" } },
-          models: {}, presets: {}, quarantined: [], config_warnings: [],
+          models: {}, quarantined: [], config_warnings: [],
         },
         harnessFilter: "all",
         ...extra,
@@ -2120,17 +2170,11 @@ const parseInheritMcp = (value) => (value === "true" ? true : value === "false" 
         expect(nodes["provider-prefix"].textContent).toBe("kept");
       });
 
-      it("shows a quiet hint for a custom model that no enabled preset uses, and exposes vendor_family with a Clear action", () => {
-        const state = pageState();
-        state.snap.presets = {
-          off: { enabled: false, roles: { quick: { harness: "claude", model: "mine" } } },
-          on: { enabled: true, roles: { quick: { harness: "claude", model: "other" }, deep: null } },
-        };
-        const { modelReferencedByEnabledPreset } = load<any>(["modelReferencedByEnabledPreset"], { state }, "modelReferencedByEnabledPreset");
-        expect(modelReferencedByEnabledPreset("mine")).toBe(false);
-        expect(modelReferencedByEnabledPreset("other")).toBe(true);
+      it("exposes vendor_family with a Clear action, and no longer hints that a model needs a preset role to be routed", () => {
         const editor = functionSource("modelEditor");
-        expect(editor).toContain("Enabled for explicit selection or fallback; add to a preset role for automatic routing.");
+        // Every enabled model is in the pool; the old "add to a preset role" hint would now be false.
+        expect(html).not.toContain("add to a preset role");
+        expect(html).not.toContain("modelReferencedByEnabledPreset");
         expect(editor).toContain('t("auto (inferred)")');
         expect(editor).toContain('clearButton("vendor_family")');
         expect(editor).toContain("meta.usesCliProvider || hasProvider");
@@ -2284,7 +2328,7 @@ const parseInheritMcp = (value) => (value === "true" ? true : value === "false" 
           "One CLI argument per row (flag and value as separate rows, e.g. -c then key=val).", "Inherit default (On)", "Inherit default (Off)",
           "Yes (override)", "No (override)", "Max parallel jobs", "Model discovery", "manual", "native", "wrapper", "Ignored by this driver", "Clear",
           "Vendor family", "Unreviewed", "OpenCode expects provider/model — set CLI provider or include '/' in CLI model.",
-          "Enabled for explicit selection or fallback; add to a preset role for automatic routing.", "Move up", "Move down", "Argument",
+          "Move up", "Move down", "Argument",
           "Some entries are invalid and set aside. All other valid settings stay active. Fix or reset these entries to bring them back.",
           "{0} still use this harness: {1}. They stop working until you move or delete them.",
         ]) expect(keys.has(text), text).toBe(true);
@@ -2706,7 +2750,9 @@ const parseInheritMcp = (value) => (value === "true" ? true : value === "false" 
       expect(css).not.toMatch(/font-size\s*:\s*[^;{}]*\d(?:px|rem|em|pt|%)/);
       expect(css).not.toMatch(/border-radius\s*:[^;]*50%|text-transform|\sstyle\s*=/);
       expect([...css.matchAll(/font-weight\s*:\s*(\d+)/g)].every(([, weight]) => ["400", "500", "600"].includes(weight))).toBe(true);
-      const code = html.slice(html.indexOf("function newDiscoveryState"), html.indexOf("// Presets view: master-detail role matrix"));
+      const discoveryEnd = html.indexOf("// Limits & security view");
+      expect(discoveryEnd).toBeGreaterThan(html.indexOf("function newDiscoveryState"));
+      const code = html.slice(html.indexOf("function newDiscoveryState"), discoveryEnd);
       expect(code).not.toMatch(/\sstyle\s*=|\.style\s*(?:\.|\[|=)|setAttribute\(\s*["']style["']|innerHTML|outerHTML|insertAdjacentHTML/);
     });
   });
@@ -3468,6 +3514,23 @@ describe("settings UI server hardening (Wave 4B)", () => {
       expect(reset.status).toBe(200);
       expect(reset.json().snapshot.quarantined).toEqual([]);
       expect(reset.json().snapshot.harnesses.claude.provenance).toBe("default");
+    });
+
+    it("resets a quarantined roles table without touching a valid one", async () => {
+      mkdirSync(join(dir, "config"), { recursive: true });
+      writeFileSync(userPath, 'schema_version = 1\n[roles.bugfix]\npersona = "none"\n[roles.review]\nprefer_models = ["gpt-6.2-sol"]\n');
+      const handle = await start();
+      const auth = await sessionOn(handle);
+      const before = (await send(handle.port, "GET", "/api/state", authHeaders(auth))).json().snapshot;
+      expect(quarantinedKeys(before)).toEqual(["roles.bugfix"]);
+      const reset = await postJson(handle, auth, "/api/quarantined/reset", { section: "roles", id: "bugfix", revision: before.revision });
+      expect(reset.status, reset.text).toBe(200);
+      expect(reset.json().snapshot.quarantined).toEqual([]);
+      const stored = userToml();
+      expect(stored.roles ?? {}).toEqual({ review: { prefer_models: ["gpt-6.2-sol"] } });
+      // The reset entry is gone, so a second reset is a 404 rather than a silent success.
+      const again = await postJson(handle, auth, "/api/quarantined/reset", { section: "roles", id: "bugfix", revision: reset.json().snapshot.revision });
+      expect(again.status).toBe(404);
     });
 
     it("validates the request and applies the same Origin, token and revision guards as every other write", async () => {

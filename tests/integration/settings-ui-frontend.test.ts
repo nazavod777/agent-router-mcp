@@ -229,12 +229,12 @@ describe("Quarantine reset", () => {
   const banner = (_kind: string, text: string, ...extra: FakeNode[]) => fakeH("div", { text }, ...extra);
 
   it("offers a Reset button per quarantined entry", () => {
-    const state: any = { busy: false, snap: { quarantined: [{ section: "models", id: "orphan", reason: "bad" }, { section: "presets", id: "x", reason: "worse" }] } };
+    const state: any = { busy: false, snap: { quarantined: [{ section: "models", id: "orphan", reason: "bad" }, { section: "harnesses", id: "x", reason: "worse" }] } };
     const { quarantineBanner } = load<any>(["quarantineBanner"], { state, t, banner, h: fakeH });
     const items = (quarantineBanner() as FakeNode).descendants().filter((node) => node.tag === "li");
     expect(items).toHaveLength(2);
     const buttons = items.map((item) => item.find((node) => node.tag === "button")!);
-    expect(buttons.map((node) => node.attrs.get("aria-label"))).toEqual(["Reset invalid entry models.orphan", "Reset invalid entry presets.x"]);
+    expect(buttons.map((node) => node.attrs.get("aria-label"))).toEqual(["Reset invalid entry models.orphan", "Reset invalid entry harnesses.x"]);
     expect(buttons.every((node) => node.allText() === "Reset" && !node.disabled)).toBe(true);
     state.busy = true;
     const busy = (quarantineBanner() as FakeNode).find((node) => node.tag === "button")!;
@@ -350,13 +350,63 @@ describe("Discovery import lock", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Legacy preset notice: an old config's retired preset tables are a notice with a command, never an error.
+// ---------------------------------------------------------------------------
+describe("Legacy preset notice", () => {
+  const prelude = `${constSource("MAX_LISTED_IDS")}\n${constSource("LEGACY_PRESETS_RESET_COMMAND")}`;
+  const noticeOf = (state: unknown) => {
+    const page = load<any>(["banner", "deprecationBanner"], { state, t, h: fakeH, icon: () => fakeH("svg", {}) }, prelude);
+    return page.deprecationBanner() as FakeNode | null;
+  };
+
+  it("renders nothing for a config without retired keys", () => {
+    expect(noticeOf({ snap: { config_deprecations: [] } })).toBeNull();
+    expect(noticeOf({ snap: {} })).toBeNull();
+    expect(noticeOf({ snap: null })).toBeNull();
+  });
+
+  it("shows a calm info banner with the reset command and the ignored keys, not an alert", () => {
+    const keys = ["presets.balanced", "defaults.default_preset"];
+    const notice = noticeOf({ snap: { config_deprecations: [{ code: "LEGACY_PRESETS_IGNORED", keys, message: "server text" }] } })!;
+    expect(notice.attrs.get("data-fk")).toBe("config-deprecations");
+    const box = notice.find((node) => node.classes.has("banner"))!;
+    expect([...box.classes].sort()).toEqual(["banner", "info"]);
+    expect(box.attrs.has("role")).toBe(false);
+    const command = notice.find((node) => node.attrs.get("data-fk") === "legacy-presets-command")!;
+    expect(command.tag).toBe("code");
+    expect(command.text).toBe("agrmcp config reset legacy-presets");
+    expect(command.attrs.get("translate")).toBe("no");
+    expect(notice.allText()).toContain("They are ignored and nothing is broken.");
+    expect(notice.allText()).toContain("Ignored settings: presets.balanced, defaults.default_preset");
+  });
+
+  it("lists a bounded number of keys", () => {
+    const keys = Array.from({ length: 20 }, (_, index) => `presets.old-${index}`);
+    const text = noticeOf({ snap: { config_deprecations: [{ code: "LEGACY_PRESETS_IGNORED", keys }] } })!.allText();
+    expect(text).toContain("presets.old-7…");
+    expect(text).not.toContain("presets.old-8");
+  });
+
+  it("is rendered after the config warnings, and the page has no Presets tab or preset endpoints left", () => {
+    const render = functionSource("render");
+    expect(render.indexOf("deprecationBanner()")).toBeGreaterThan(render.indexOf("visibleConfigWarnings()"));
+    const tabs = /^const TABS = \[([\s\S]*?)^\];/m.exec(html)![1];
+    expect([...tabs.matchAll(/id: "([^"]+)"/g)].map((match) => match[1])).toEqual(["models", "harnesses", "limits", "runs"]);
+    expect(html).not.toContain("/api/presets");
+    expect(html).not.toMatch(/\b(?:renderPresets|presetEditor|savePreset|presetSelected|defaultPresetId)\b/);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // D. List-field reset clears pending editor text
 // ---------------------------------------------------------------------------
 describe("Field reset and pending editor text", () => {
   it("drops the text typed into a sentence list editor (<fk>-new) as well as a chip editor (<fk>) for the reset field only", () => {
     const state: any = { drawer: null, snap: null };
-    const prelude = `${PRELUDE}\nconst META_KEYS = new Set(["provenance", "field_provenance", "default_changed", "is_stale", "_base_hash", "custom"]);\nconst SECTION_OF = { model: "models", harness: "harnesses", preset: "presets" };`;
-    const { applyFieldReset } = load<any>(["strip", "diff", "rebaseObject", "rebaseRoles", "rebaseEntityDraft", "applyFieldReset"], { state, render: () => undefined, closeDrawer: () => undefined }, prelude);
+    const prelude = `${PRELUDE}\n${constSource("META_KEYS")}\n${constSource("SECTION_OF")}`;
+    expect(constSource("META_KEYS")).toContain('"freshness"');
+    expect(constSource("SECTION_OF")).not.toContain("preset");
+    const { applyFieldReset } = load<any>(["strip", "diff", "rebaseObject", "rebaseEntityDraft", "applyFieldReset"], { state, render: () => undefined, closeDrawer: () => undefined }, prelude);
     state.snap = { models: { x: { strengths: ["fresh"], efforts: ["low"], best_for: [] } } };
     const pending = (text: string) => ({ text, commit: () => true });
     const drawer = {
@@ -374,13 +424,13 @@ describe("Field reset and pending editor text", () => {
 // E. Harness filter with a harness literally named "all"
 // ---------------------------------------------------------------------------
 describe("Models harness filter scope", () => {
-  const prelude = `${constSource("ALL_HARNESSES")}\n${constSource("MAX_QUERY_LENGTH")}\nconst TAB_IDS = ["models", "harnesses", "presets", "limits"];\nconst TIERS = ["deep", "standard", "light", "specialist"];\nconst STATUS_FILTER_IDS = ["all", "enabled", "disabled", "modified", "stale"];`;
+  const prelude = `${constSource("ALL_HARNESSES")}\n${constSource("MAX_QUERY_LENGTH")}\nconst TAB_IDS = ["models", "harnesses", "limits", "runs"];\nconst RUNS_VIEW_IDS = ["plans"];\nconst TIERS = ["deep", "standard", "light", "specialist"];\nconst STATUS_FILTER_IDS = ["all", "enabled", "disabled", "modified", "stale"];`;
 
   it("uses the empty string for 'every harness', so a custom harness named all is a real filter", () => {
     expect(html).toMatch(/harnessFilter: "",/);
-    const state: any = { snap: { harnesses: { all: {}, claude: {} }, presets: {} }, harnessFilter: "all", tab: "models", query: "", tierFilter: "all", statusFilter: "all", presetSelected: "" };
+    const state: any = { snap: { harnesses: { all: {}, claude: {} } }, harnessFilter: "all", tab: "models", query: "", tierFilter: "all", statusFilter: "all" };
     const page = load<any>(["normalizeFilters", "urlForState", "modelMatches", "filtersActive"], {
-      state, location: { pathname: "/" }, defaultPresetId: () => "balanced",
+      state, location: { pathname: "/" },
     }, prelude);
     page.normalizeFilters();
     expect(state.harnessFilter).toBe("all");
@@ -396,7 +446,7 @@ describe("Models harness filter scope", () => {
 
   it("reads an old ?harness=all link as every harness when no harness is named all, and as that harness when one is", () => {
     const run = (harnesses: Record<string, unknown>) => {
-      const state: any = { snap: { harnesses, presets: {} }, harnessFilter: "", tab: "models", tierFilter: "all", statusFilter: "all", query: "", presetSelected: "" };
+      const state: any = { snap: { harnesses }, harnessFilter: "", tab: "models", tierFilter: "all", statusFilter: "all", query: "" };
       const page = load<any>(["readUrl", "normalizeFilters"], { state, location: { search: "?harness=all" }, URLSearchParams }, prelude);
       page.readUrl();
       expect(state.harnessFilter).toBe("all");
@@ -417,16 +467,14 @@ describe("Models harness filter scope", () => {
 // F. Names that match Object.prototype members
 // ---------------------------------------------------------------------------
 describe("Object.prototype-named entities", () => {
-  it("never resolves ?preset=toString or ?harness=toString to a prototype member", () => {
-    const state: any = {
-      snap: { harnesses: { claude: {} }, presets: { balanced: {}, fast: {} } }, harnessFilter: "toString", presetSelected: "toString",
-    };
-    const page = load<any>(["normalizeFilters", "selectedPresetId", "defaultPresetId"], { state }, `${constSource("ALL_HARNESSES")}\n${constSource("DEFAULT_PRESET")}`);
+  it("never resolves ?harness=toString to a prototype member", () => {
+    const state: any = { snap: { harnesses: { claude: {} } }, harnessFilter: "toString" };
+    const page = load<any>(["normalizeFilters"], { state }, constSource("ALL_HARNESSES"));
     page.normalizeFilters();
     expect(state.harnessFilter).toBe("");
-    expect(state.presetSelected).toBe("");
-    state.presetSelected = "valueOf";
-    expect(page.selectedPresetId()).toBe("balanced");
+    state.harnessFilter = "claude";
+    page.normalizeFilters();
+    expect(state.harnessFilter).toBe("claude");
   });
 
   it("looks entities up by own property only", () => {
@@ -436,21 +484,6 @@ describe("Object.prototype-named entities", () => {
     for (const name of ["toString", "constructor", "hasOwnProperty", "__proto__", "valueOf"]) expect(entry(map, name), name).toBeUndefined();
     expect(entry(Object.assign(Object.create(null), { toString: 1 }), "toString")).toBe(1);
     expect(entry(undefined, "x")).toBeUndefined();
-  });
-
-  it("reports a role pointing at a model or harness named toString as missing, and treats a role named toString as an ordinary role", () => {
-    const state: any = { snap: { harnesses: { claude: { enabled: true } }, models: { m: { enabled: true, harness: "claude", efforts: ["low"] } } } };
-    const { roleIssues, entry } = load<any>(["entry", "roleIssues"], { state, t });
-    expect(entry).toBeTypeOf("function");
-    expect(roleIssues({ harness: "toString", model: "toString", effort: "low" }).map(([, text]: [string, string]) => text)).toEqual(["Missing harness", "Missing model"]);
-    expect(roleIssues({ harness: "claude", model: "m", effort: "low" })).toEqual([]);
-
-    const { rebaseRoles } = load<any>(["rebaseRoles"]);
-    const mine = { harness: "claude", model: "m", effort: "low" };
-    const result = rebaseRoles({}, { toString: mine }, { other: mine });
-    expect(result.merged).toEqual({ other: mine, toString: mine });
-    expect(result.conflicts).toEqual([]);
-    expect(rebaseRoles({ toString: mine }, {}, { toString: mine }).merged).toEqual({});
   });
 
   it("treats a stored entity named toString as present, and a missing one as gone", () => {

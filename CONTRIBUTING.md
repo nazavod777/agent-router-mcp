@@ -34,7 +34,7 @@ CI runs the same gate on Linux and macOS (Node 22 and 24) and a Windows subset. 
 | `src/drivers.ts` | Single source of truth for the 18 `DRIVER_KINDS` and their metadata |
 | `src/adapters/` | One adapter per CLI: argv builders, output parsers, identity probes |
 | `src/config/` | Layered sparse TOML resolver, Zod schemas (`schema.ts`), entity ID policy, atomic locked writer |
-| `defaults/catalog.toml` | Built-in catalog: harnesses, models, aliases, presets |
+| `defaults/catalog.toml` | Built-in catalog: harnesses, models, aliases |
 | `src/roles/registry.ts` | The 23 canonical roles |
 | `src/planner/` | Plan preview, fallback routing, cross-vendor review guard |
 | `src/runtime/` | Runner, worktrees, job store, concurrency, checkpoints, process-tree cleanup, redaction |
@@ -58,7 +58,7 @@ Changes to MCP tool schemas, CLI flags, the TOML schema, safety boundaries (sand
 
 ## Documentation
 
-- Keep `README.md`, `README.ru.md`, and `README.zh.md` in parity: the same sections, tables, row order, and numbers (counts of tests, models, harnesses, roles, presets).
+- Keep `README.md`, `README.ru.md`, and `README.zh.md` in parity: the same sections, tables, row order, and numbers (counts of tests, models, harnesses, roles).
 - After editing `skills/orchestrate/SKILL.md`, run `agrmcp skill install` so your installed copy matches.
 - `AGENTS.md` must stay English-only and at most 120 lines; put detail in `docs/AI_AGENT_GUIDE.md`.
 - Update stale docs and tests in the same change.

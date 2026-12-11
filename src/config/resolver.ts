@@ -4,41 +4,50 @@ import { resolve } from "node:path";
 import { parse } from "smol-toml";
 import { z } from "zod";
 import { redactSecrets } from "../logging.js";
-import type { FieldProvenance } from "../types.js";
+import { ROLES } from "../roles/registry.js";
+import type { ConfigDeprecation, FieldProvenance, ModelFreshness } from "../types.js";
 import { getDefaultCatalogPath, getUserConfigPath } from "./paths.js";
 import {
-  CatalogSchema, HarnessSchema, HarnessUnsetSchema, ModelLatencySchema, ModelSchema, ModelUnsetSchema, OverridesSchema, PresetSchema,
+  CatalogSchema, HarnessSchema, HarnessUnsetSchema, ModelLatencySchema, ModelSchema, ModelUnsetSchema, OverridesSchema,
+  RoleOverrideSchema, RoleUnsetSchema,
 } from "./schema.js";
-import type { Catalog, ConfigOverrides, HarnessConfig, ModelConfig, PresetConfig } from "./schema.js";
+import type { Catalog, ConfigOverrides, HarnessConfig, ModelConfig, RoleOverrideConfig } from "./schema.js";
 
 type Table = Record<string, unknown>;
 type ProvenanceMap = Record<string, FieldProvenance>;
 
 export interface EntityProvenance {
   provenance: FieldProvenance;
-  /** Nested fields use dotted paths, such as roles.review.effort. */
+  /** Nested fields use dotted paths, such as effort_profile.high.rank. */
   field_provenance: ProvenanceMap;
   default_changed: boolean;
 }
 
 export type ResolvedHarness = HarnessConfig & EntityProvenance;
-export type ResolvedModel = ModelConfig & EntityProvenance & { is_stale: boolean };
-export type ResolvedPreset = PresetConfig & EntityProvenance;
+export type ResolvedModel = ModelConfig & EntityProvenance & {
+  is_stale: boolean;
+  /** Derived from `checked_at` and `defaults.stale_after_days`; "unknown" when the card carries no `checked_at`. */
+  freshness: ModelFreshness;
+};
 
-type EntitySection = "harnesses" | "models" | "presets";
+type EntitySection = "harnesses" | "models";
+/** Sections of the entity tables and aliases whose quarantined entries the user can drop by ID. */
 export type QuarantineSection = EntitySection | "aliases";
+/** Every section an entry can be quarantined from; the Settings UI resets each of them one by one (`roles` included). */
+export type AnyQuarantineSection = QuarantineSection | "roles";
 
 /** One user entity that failed validation and was left out of the resolved config; everything else still applies. */
 export interface QuarantinedEntity {
-  section: QuarantineSection;
+  section: AnyQuarantineSection;
   id: string;
   reason: string;
 }
 
-interface ResolvedCatalog extends Omit<Catalog, "harnesses" | "models" | "presets"> {
+interface ResolvedCatalog extends Omit<Catalog, "harnesses" | "models" | "roles"> {
+  /** Per canonical role: persona source and skill hints; invalid user tables are quarantined. */
+  roles: Record<string, RoleOverrideConfig>;
   harnesses: Record<string, ResolvedHarness>;
   models: Record<string, ModelConfig & EntityProvenance>;
-  presets: Record<string, ResolvedPreset>;
   defaults_provenance: ProvenanceMap;
   aliases_provenance: ProvenanceMap;
   quarantined: QuarantinedEntity[];
@@ -48,6 +57,11 @@ export interface ConfigSnapshot extends Omit<ResolvedCatalog, "models"> {
   models: Record<string, ResolvedModel>;
   revision: string;
   config_warnings: string[];
+  /**
+   * Notices about retired keys an old user file still carries (`[]` when it has none). A notice is not a failure: the keys are
+   * ignored and the config loads normally, so it never appears in `config_warnings` or `quarantined`.
+   */
+  config_deprecations: ConfigDeprecation[];
   /**
    * True when the user config file exists but could not be used and no earlier good config was in memory, so the built-in
    * defaults were loaded instead. Those defaults are NOT what the user configured (a safety setting such as
@@ -82,7 +96,7 @@ export function computeConfigRevision(defaultText: string, userBytes: Buffer | n
 
 const RESERVED_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 const MAX_TRAILING_STRING_QUOTES = 2;
-const ENTITY_SECTIONS = ["aliases", "harnesses", "models", "presets"] as const;
+const ENTITY_SECTIONS = ["aliases", "harnesses", "models", "roles"] as const;
 
 /** An ID that would collide with `Object.prototype` members; it is set aside as a quarantined entity, never used. */
 export function isReservedKey(key: string): boolean {
@@ -159,8 +173,8 @@ function quoteImpossibleDates(text: string): string {
 }
 
 /** Reserved names that Zod would silently drop: file-level ones fail loudly, entity-level ones are re-added to be quarantined. */
-function reservedKeyProblems(raw: unknown): { fileLevel?: string; entities: Array<{ section: QuarantineSection; id: string; value: unknown }> } {
-  const entities: Array<{ section: QuarantineSection; id: string; value: unknown }> = [];
+function reservedKeyProblems(raw: unknown): { fileLevel?: string; entities: Array<{ section: AnyQuarantineSection; id: string; value: unknown }> } {
+  const entities: Array<{ section: AnyQuarantineSection; id: string; value: unknown }> = [];
   if (!isTable(raw)) return { entities };
   for (const key of Object.getOwnPropertyNames(raw)) {
     if (isReservedKey(key)) return { entities, fileLevel: `${key} is a reserved name and cannot be a config section` };
@@ -180,8 +194,94 @@ function reservedKeyProblems(raw: unknown): { fileLevel?: string; entities: Arra
   return { entities };
 }
 
-export function parseUserOverrides(text: string | null): ConfigOverrides {
-  if (text === null) return {};
+export const LEGACY_PRESETS_IGNORED = "LEGACY_PRESETS_IGNORED";
+/** The `[defaults]` keys that only the retired preset system read. */
+export const LEGACY_PRESET_DEFAULTS_KEYS = ["default_preset", "auto_presets"] as const;
+/** The command that removes the retired preset keys from the user file. */
+export const LEGACY_PRESETS_RESET_COMMAND = "agrmcp config reset legacy-presets";
+/** The notice message names at most this many keys, each clipped to the length below; `keys` always lists them all. */
+const MAX_DEPRECATION_MESSAGE_KEYS = 6;
+const MAX_DEPRECATION_MESSAGE_KEY_CHARS = 64;
+
+/**
+ * What an old user file may still carry from the retired preset system, exactly as parsed. It is kept apart from the active
+ * overrides and never validated: the resolver ignores it, and the writer puts it back unchanged when it saves another edit.
+ */
+export interface LegacyPresetTables {
+  /** The top-level `presets` value. */
+  presets?: unknown;
+  /** `defaults.default_preset` and `defaults.auto_presets`. */
+  defaults?: Table;
+}
+
+/** A parsed user config file: the active overrides, the retired preset keys taken out of them, and the notice about those keys. */
+export interface ParsedUserConfig {
+  overrides: ConfigOverrides;
+  legacy: LegacyPresetTables;
+  deprecations: ConfigDeprecation[];
+}
+
+/** True when the user file carried at least one retired preset key. */
+export function hasLegacyPresetKeys(legacy: LegacyPresetTables): boolean {
+  return Object.hasOwn(legacy, "presets") || Object.keys(legacy.defaults ?? {}).length > 0;
+}
+
+/**
+ * Takes the retired preset keys out of a parsed user file: top-level `presets`, `defaults.default_preset` and
+ * `defaults.auto_presets`, whatever their values are. `raw` itself is never changed; `active` is the copy to validate.
+ */
+function extractLegacyPresets(raw: unknown): { active: unknown; legacy: LegacyPresetTables; keys: string[] } {
+  if (!isTable(raw)) return { active: raw, legacy: {}, keys: [] };
+  const active: Table = { ...raw };
+  const legacy: LegacyPresetTables = {};
+  const keys: string[] = [];
+  if (Object.hasOwn(raw, "presets")) {
+    legacy.presets = raw.presets;
+    delete active.presets;
+    const ids = isTable(raw.presets) ? Object.getOwnPropertyNames(raw.presets) : [];
+    keys.push(...(ids.length > 0 ? ids.map((id) => `presets.${id}`) : ["presets"]));
+  }
+  if (isTable(raw.defaults)) {
+    const defaults: Table = { ...raw.defaults };
+    const retired: Table = {};
+    for (const key of LEGACY_PRESET_DEFAULTS_KEYS) {
+      if (!Object.hasOwn(defaults, key)) continue;
+      retired[key] = defaults[key];
+      delete defaults[key];
+      keys.push(`defaults.${key}`);
+    }
+    if (Object.keys(retired).length > 0) {
+      legacy.defaults = retired;
+      // A `[defaults]` table that held nothing else is gone entirely, so it reads the same as a file that never had one.
+      if (Object.keys(defaults).length === 0) delete active.defaults;
+      else active.defaults = defaults;
+    }
+  }
+  return { active, legacy, keys };
+}
+
+/** The one notice for every retired preset key of a user file, or no notice when it has none. */
+function legacyPresetDeprecations(keys: readonly string[]): ConfigDeprecation[] {
+  if (keys.length === 0) return [];
+  const safeKeys = keys.map((key) => redactSecrets(key));
+  const named = safeKeys.slice(0, MAX_DEPRECATION_MESSAGE_KEYS).map((key) =>
+    key.length > MAX_DEPRECATION_MESSAGE_KEY_CHARS ? `${key.slice(0, MAX_DEPRECATION_MESSAGE_KEY_CHARS)}...` : key);
+  const rest = safeKeys.length - named.length;
+  return [{
+    code: LEGACY_PRESETS_IGNORED,
+    keys: safeKeys,
+    message: `Routing presets were retired; legacy keys (${named.join(", ")}${rest > 0 ? `, and ${rest} more` : ""}) are ignored. ` +
+      "Active routing uses the live model pool, per-plan routes, [roles.<role>].prefer_models, and [defaults] policy ceilings. " +
+      `Run \`${LEGACY_PRESETS_RESET_COMMAND}\` to remove the dead tables.`,
+  }];
+}
+
+/**
+ * Parses the user file. The retired preset keys are taken out after the TOML and reserved-name checks and before the strict
+ * `OverridesSchema`, so an old file with `[presets.*]` still loads while a syntax error or an unknown active key still fails.
+ */
+export function parseUserConfig(text: string | null): ParsedUserConfig {
+  if (text === null) return { overrides: {}, legacy: {}, deprecations: [] };
   let raw: unknown;
   try {
     raw = parse(quoteImpossibleDates(text));
@@ -190,14 +290,33 @@ export function parseUserOverrides(text: string | null): ConfigOverrides {
   }
   const reserved = reservedKeyProblems(raw);
   if (reserved.fileLevel !== undefined) throw new Error(reserved.fileLevel);
-  const overrides = OverridesSchema.parse(raw);
+  const { active, legacy, keys } = extractLegacyPresets(raw);
+  const overrides = OverridesSchema.parse(active);
   for (const { section, id, value } of reserved.entities) {
     // Re-added as an own data property (never assigned), so it stays a plain key; the resolver quarantines it by name.
     const table = { ...overrides[section] };
     Object.defineProperty(table, id, { value, enumerable: true, writable: true, configurable: true });
     overrides[section] = table;
   }
-  return overrides;
+  return { overrides, legacy, deprecations: legacyPresetDeprecations(keys) };
+}
+
+/**
+ * The retired-preset notice of a user file that failed to load. `parseUserConfig` throws before it can return one, so this reads
+ * only the TOML and the retired keys (never the strict schema) and gives up with no notice on a file that does not even parse.
+ */
+export function legacyPresetDeprecationsOf(text: string | null): ConfigDeprecation[] {
+  if (text === null) return [];
+  try {
+    return legacyPresetDeprecations(extractLegacyPresets(parse(quoteImpossibleDates(text))).keys);
+  } catch {
+    return [];
+  }
+}
+
+/** The active overrides of the user file; retired preset keys are left out (see `parseUserConfig`). */
+export function parseUserOverrides(text: string | null): ConfigOverrides {
+  return parseUserConfig(text).overrides;
 }
 
 /**
@@ -231,55 +350,57 @@ function modelReferenceProblem(id: string, model: { harness: string }, harnesses
   return `models.${id}.harness references unknown harness ${JSON.stringify(model.harness)}`;
 }
 
-function roleReferenceProblem(
-  path: string,
-  role: { harness: string; model: string; effort: string },
-  harnesses: object,
-  models: Record<string, { harness: string; efforts: string[] }>,
-  aliases: Catalog["aliases"],
-): string | undefined {
-  if (!Object.hasOwn(harnesses, role.harness)) {
-    return `${path}.harness references unknown harness ${JSON.stringify(role.harness)}`;
-  }
-  let modelId: string;
-  try {
-    modelId = resolveModelAlias(role.model, aliases, models);
-  } catch (error) {
-    return `${path}.model: ${(error as Error).message}`;
-  }
-  const model = ownValue(models, modelId);
-  if (!model) return `${path}.model references unknown model ${JSON.stringify(modelId)}`;
-  if (model.harness !== role.harness) {
-    return `${path}.harness ${JSON.stringify(role.harness)} does not match model ${JSON.stringify(modelId)} harness ${JSON.stringify(model.harness)}`;
-  }
-  if (!model.efforts.includes(role.effort)) return `${path}.effort is not supported by model ${JSON.stringify(modelId)}`;
-  return undefined;
-}
-
-function presetReferenceProblem(
-  id: string,
-  preset: { enabled: boolean; roles: Record<string, { harness: string; model: string; effort: string }> },
-  harnesses: object,
-  models: Record<string, { harness: string; efforts: string[] }>,
-  aliases: Catalog["aliases"],
-): string | undefined {
-  if (!preset.enabled) return undefined;
-  for (const [name, role] of Object.entries(preset.roles)) {
-    const problem = roleReferenceProblem(`presets.${id}.roles.${name}`, role, harnesses, models, aliases);
-    if (problem) return problem;
-  }
-  return undefined;
-}
-
 function validateReferences(catalog: Catalog): void {
   for (const [id, model] of Object.entries(catalog.models)) {
     const problem = modelReferenceProblem(id, model, catalog.harnesses);
     if (problem) throw new Error(problem);
   }
-  for (const [id, preset] of Object.entries(catalog.presets)) {
-    const problem = presetReferenceProblem(id, preset, catalog.harnesses, catalog.models, catalog.aliases);
+  for (const id of Object.keys(catalog.roles ?? {})) {
+    const problem = roleKeyProblem(id);
     if (problem) throw new Error(problem);
   }
+}
+
+/** A `[roles.<id>]` table must name a canonical role exactly (aliases such as `bugfix` are not accepted as keys). */
+function roleKeyProblem(id: string): string | undefined {
+  return Object.hasOwn(ROLES, id) ? undefined
+    : `roles.${id} is not a canonical role; use one of ${Object.keys(ROLES).join(", ")}`;
+}
+
+/** Merges one user `[roles.<role>]` table over the built-in one, applies its `_unset`, and validates the result. */
+function parseRoleOverride(inherited: Table, override: Table): ParseResult<RoleOverrideConfig> {
+  const { _unset, ...merged } = mergeTables(inherited, override);
+  let entity: Table = merged;
+  if (Object.hasOwn(override, "_unset")) {
+    const fields = RoleUnsetSchema.safeParse(_unset);
+    if (!fields.success) return { success: false, error: prefixIssues(fields.error, ["_unset"]) };
+    const cleared: readonly string[] = fields.data;
+    entity = Object.fromEntries(Object.entries(merged).filter(([key]) => !cleared.includes(key)));
+  }
+  return RoleOverrideSchema.safeParse(entity);
+}
+
+/**
+ * The `[roles.<role>]` tables: the catalog's own (if any) with each user table merged on top. An unknown role key or a table
+ * that fails `RoleOverrideSchema` is quarantined on its own and the built-in entry (if any) is kept.
+ */
+function resolveRoles(
+  base: Record<string, RoleOverrideConfig>, overrides: Record<string, Table>, policy: InvalidEntityPolicy, quarantined: QuarantinedEntity[],
+): Record<string, RoleOverrideConfig> {
+  const roles: Record<string, RoleOverrideConfig> = { ...base };
+  for (const [id, override] of Object.entries(overrides)) {
+    const keyProblem = roleKeyProblem(id);
+    const parsed = keyProblem === undefined ? parseRoleOverride(ownValue(base, id) ?? {}, override) : undefined;
+    if (parsed?.success) {
+      roles[id] = parsed.data;
+      continue;
+    }
+    const error = parsed === undefined ? undefined : prefixIssues(parsed.error, ["roles", id]);
+    const problem = keyProblem ?? describeIssues(error!);
+    if (policy("roles", id) === "throw") throw error ?? new Error(redactSecrets(problem));
+    quarantined.push(quarantineRecord("roles", id, problem, error ?? new Error(problem)));
+  }
+  return roles;
 }
 
 export function parseDefaultCatalog(text: string): Catalog {
@@ -296,19 +417,6 @@ function mergeTables(base: Table, overrides: Table): Table {
   return { ...base, ...Object.fromEntries(replacements) };
 }
 
-function mergePreset(base: Table, override: Table): Table {
-  const merged = mergeTables(base, override);
-  if (!isTable(override.roles) || !isTable(merged.roles)) return merged;
-  const roles = { ...merged.roles };
-  for (const [name, role] of Object.entries(override.roles)) {
-    // TOML has no null literal. An empty role table is its on-disk equivalent.
-    if (role === null || (isTable(role) && Object.keys(role).length === 0)) {
-      delete roles[name];
-    }
-  }
-  return { ...merged, roles };
-}
-
 type ParseResult<T> = { success: true; data: T } | { success: false; error: z.ZodError };
 
 function prefixIssues(error: z.ZodError, prefix: Array<string | number>): z.ZodError {
@@ -318,14 +426,14 @@ function prefixIssues(error: z.ZodError, prefix: Array<string | number>): z.ZodE
 /** Applies `_unset` (clears inherited optional fields) and validates the merged entity; `_unset` never reaches the result. */
 function parseEntity(section: EntitySection, id: string, merged: Table): ParseResult<unknown> {
   let entity = merged;
-  if (section !== "presets" && Object.hasOwn(merged, "_unset")) {
+  if (Object.hasOwn(merged, "_unset")) {
     const { _unset, ...rest } = merged;
     const fields = (section === "harnesses" ? HarnessUnsetSchema : ModelUnsetSchema).safeParse(_unset);
     if (!fields.success) return { success: false, error: prefixIssues(fields.error, [section, id, "_unset"]) };
     const cleared: readonly string[] = fields.data;
     entity = Object.fromEntries(Object.entries(rest).filter(([key]) => !cleared.includes(key)));
   }
-  const schema = section === "harnesses" ? HarnessSchema : section === "models" ? ModelSchema : PresetSchema;
+  const schema = section === "harnesses" ? HarnessSchema : ModelSchema;
   const result = schema.safeParse(entity);
   if (result.success) {
     const data = section === "models" ? { ...(result.data as object), cli_model: (result.data as { cli_model?: string }).cli_model ?? id } : result.data;
@@ -348,7 +456,7 @@ function redactedFailure(failure: Error, redactedReason: string): Error {
 }
 
 /** Quarantine reasons can quote user TOML values, so they are redacted when the record is created. */
-function quarantineRecord(section: QuarantineSection, id: string, reason: string, failure?: Error): QuarantinedEntity {
+function quarantineRecord(section: AnyQuarantineSection, id: string, reason: string, failure?: Error): QuarantinedEntity {
   const record: QuarantinedEntity = { section, id, reason: redactSecrets(reason) };
   if (failure !== undefined) quarantineFailures.set(record, redactedFailure(failure, record.reason));
   return record;
@@ -360,7 +468,7 @@ export function quarantineFailure(entry: QuarantinedEntity): Error {
 }
 
 /** Decides what happens to an entity that fails validation: it is quarantined (default) or the failure is thrown. */
-export type InvalidEntityPolicy = (section: QuarantineSection, id: string) => "quarantine" | "throw";
+export type InvalidEntityPolicy = (section: AnyQuarantineSection, id: string) => "quarantine" | "throw";
 
 export interface ResolveOptions {
   onInvalid?: InvalidEntityPolicy;
@@ -380,7 +488,6 @@ function resolveSection<T>(
   section: EntitySection,
   base: Record<string, Table>,
   overrides: Record<string, Table> | undefined,
-  merge: (inherited: Table, override: Table) => Table,
   accept: (id: string, value: T) => string | undefined,
   policy: InvalidEntityPolicy,
   quarantined: QuarantinedEntity[],
@@ -392,7 +499,7 @@ function resolveSection<T>(
     const builtIn = ownValue(base, id);
     const attempt = (userOverride: Table | undefined): { value?: T; error?: z.ZodError; problem?: string } => {
       const inherited = userOverride?.custom === true ? {} : builtIn ?? {};
-      const parsed = parseEntity(section, id, merge(inherited, userOverride ?? {}));
+      const parsed = parseEntity(section, id, mergeTables(inherited, userOverride ?? {}));
       if (!parsed.success) return { error: parsed.error, problem: describeIssues(parsed.error) };
       const problem = accept(id, parsed.data as T);
       return problem ? { problem } : { value: parsed.data as T };
@@ -465,11 +572,11 @@ interface WellFormedOverrides {
   aliases: Record<string, string>;
   harnesses: Record<string, Table>;
   models: Record<string, Table>;
-  presets: Record<string, Table>;
+  roles: Record<string, Table>;
   latency?: Record<string, unknown>;
 }
 
-function malformedProblem(section: QuarantineSection, id: string, value: unknown): string | undefined {
+function malformedProblem(section: AnyQuarantineSection, id: string, value: unknown): string | undefined {
   if (isReservedKey(id)) return `${section}.${id} uses a reserved name and cannot be an ID`;
   if (section === "aliases") {
     return typeof value === "string" && value.length > 0 ? undefined : `aliases.${id} must be a non-empty model ID string`;
@@ -479,7 +586,7 @@ function malformedProblem(section: QuarantineSection, id: string, value: unknown
 
 /** Sets aside (or throws, per policy) each entity that is not even the right kind of value; the others are kept. */
 function wellFormedOverrides(overrides: ConfigOverrides, policy: InvalidEntityPolicy, quarantined: QuarantinedEntity[]): WellFormedOverrides {
-  const clean = <T>(section: QuarantineSection, table: Record<string, unknown> | undefined): Record<string, T> => {
+  const clean = <T>(section: AnyQuarantineSection, table: Record<string, unknown> | undefined): Record<string, T> => {
     const kept: Record<string, T> = {};
     for (const [id, value] of Object.entries(table ?? {})) {
       const problem = malformedProblem(section, id, value);
@@ -498,7 +605,7 @@ function wellFormedOverrides(overrides: ConfigOverrides, policy: InvalidEntityPo
     aliases: clean<string>("aliases", overrides.aliases),
     harnesses: clean<Table>("harnesses", overrides.harnesses),
     models: clean<Table>("models", overrides.models),
-    presets: clean<Table>("presets", overrides.presets),
+    roles: clean<Table>("roles", overrides.roles),
     ...(overrides.latency !== undefined ? { latency: overrides.latency } : {}),
   };
 }
@@ -533,8 +640,8 @@ function aliasProblem(id: string, aliases: Catalog["aliases"], models: object): 
 }
 
 /**
- * Checks each user alias on its own, after the models and before the presets that use aliases: a loop or a missing target
- * quarantines just that alias (a built-in alias of the same name comes back), so a hand-edited alias cannot crash resolution.
+ * Checks each user alias on its own, after the models it points at: a loop or a missing target quarantines just that alias
+ * (a built-in alias of the same name comes back), so a hand-edited alias cannot crash resolution.
  */
 function resolveAliases(
   defaults: Catalog["aliases"], userAliases: Record<string, string>, models: object, policy: InvalidEntityPolicy,
@@ -552,7 +659,11 @@ function resolveAliases(
   return { aliases: { ...defaults, ...effective }, effective };
 }
 
-function resolveOnce(defaults: Catalog, rawOverrides: ConfigOverrides, options: ResolveOptions): ResolvedCatalog {
+/**
+ * Resolves the config: the built-in catalog with the user's overrides merged on top. Every entity is validated on its own, so
+ * an invalid one is quarantined (or thrown, per `options.onInvalid`) while everything else still applies.
+ */
+export function resolveConfig(defaults: Catalog, rawOverrides: ConfigOverrides = {}, options: ResolveOptions = {}): ResolvedCatalog {
   const policy: InvalidEntityPolicy = options.onInvalid ?? (() => "quarantine");
   const quarantined: QuarantinedEntity[] = [];
   const overrides = wellFormedOverrides(rawOverrides, policy, quarantined);
@@ -562,38 +673,26 @@ function resolveOnce(defaults: Catalog, rawOverrides: ConfigOverrides, options: 
     aliases: defaults.aliases,
   });
 
-  const harnesses = resolveSection<HarnessConfig>(
-    "harnesses", defaults.harnesses, overrides.harnesses, mergeTables, () => undefined, policy, quarantined,
-  );
+  const harnesses = resolveSection<HarnessConfig>("harnesses", defaults.harnesses, overrides.harnesses, () => undefined, policy, quarantined);
   const models = resolveSection<ModelConfig>(
-    "models", defaults.models, overrides.models, mergeTables,
-    (id, model) => modelReferenceProblem(id, model, harnesses.entities), policy, quarantined,
+    "models", defaults.models, overrides.models, (id, model) => modelReferenceProblem(id, model, harnesses.entities), policy, quarantined,
   );
   const resolvedAliases = resolveAliases(defaults.aliases, overrides.aliases, models.entities, policy, quarantined);
   head.aliases = resolvedAliases.aliases;
-  const presets = resolveSection<PresetConfig>(
-    "presets", defaults.presets, overrides.presets, mergePreset,
-    (id, preset) => presetReferenceProblem(id, preset, harnesses.entities, models.entities, head.aliases), policy, quarantined,
-  );
-  for (const preset of Object.values(presets.entities)) {
-    if (!preset.enabled) continue;
-    for (const role of Object.values(preset.roles)) role.model = resolveModelAlias(role.model, head.aliases, models.entities);
-  }
 
   const latency = mergeLatency(defaults.latency, overrides.latency);
+  const roles = resolveRoles(defaults.roles ?? {}, overrides.roles, policy, quarantined);
   return {
     ...head,
+    roles,
     ...(latency !== undefined ? { latency } : {}),
     harnesses: addProvenance(harnesses.entities, defaults.harnesses, harnesses.overrides),
     models: addProvenance(models.entities, defaults.models, models.overrides),
-    presets: addProvenance(presets.entities, defaults.presets, presets.overrides),
     defaults_provenance: fieldProvenance(head.defaults, overrides.defaults),
     aliases_provenance: fieldProvenance(head.aliases, resolvedAliases.effective),
-    quarantined,
+    quarantined: onePerEntity(quarantined),
   };
 }
-
-const MAX_CULPRIT_PASSES = 8;
 
 /** One record per entity: when an entity was set aside twice (for example malformed, then its built-in fallback failed too), the first reason wins. */
 function onePerEntity(records: QuarantinedEntity[]): QuarantinedEntity[] {
@@ -604,62 +703,6 @@ function onePerEntity(records: QuarantinedEntity[]): QuarantinedEntity[] {
     seen.add(key);
     return true;
   });
-}
-
-/**
- * Resolves the config. A built-in preset the user never touched can still break because a valid-looking model override
- * removed an effort or moved the model to another harness. Dropping that preset would lose the default preset, so the
- * model override that causes the break is quarantined instead and the built-in preset stays.
- */
-export function resolveConfig(defaults: Catalog, overrides: ConfigOverrides = {}, options: ResolveOptions = {}): ResolvedCatalog {
-  let current = overrides;
-  const blamed: QuarantinedEntity[] = [];
-  for (let pass = 0; ; pass++) {
-    const result = resolveOnce(defaults, current, options);
-    const culprits = pass < MAX_CULPRIT_PASSES ? culpritModels(defaults, current, result) : [];
-    if (culprits.length === 0) return { ...result, quarantined: onePerEntity([...blamed, ...result.quarantined]) };
-    if (culprits.some((culprit) => options.onInvalid?.("models", culprit.id) === "throw")) return result;
-    const remaining = { ...current.models };
-    for (const culprit of culprits) {
-      delete remaining[culprit.id];
-      blamed.push(culprit);
-    }
-    current = { ...current, models: remaining };
-  }
-}
-
-/**
- * Models whose user override breaks a built-in preset that has no user override of its own. Only the model of a role that
- * actually fails is blamed: other models of the same preset keep their (valid) overrides, such as `enabled = false`.
- */
-function culpritModels(defaults: Catalog, overrides: ConfigOverrides, result: ResolvedCatalog): QuarantinedEntity[] {
-  const culprits = new Map<string, QuarantinedEntity>();
-  for (const entry of result.quarantined) {
-    // A built-in preset that still resolved (its override was set aside and the built-in works) has nothing to blame a model for.
-    if (entry.section !== "presets" || Object.hasOwn(result.presets, entry.id)) continue;
-    const preset = ownValue(defaults.presets, entry.id);
-    if (!preset) continue;
-    // A user override of the preset that only changes metadata (such as the description) is not the cause; one that rewrites a role is.
-    const override = ownValue(overrides.presets, entry.id);
-    const rewrittenRoles = isTable(override) && isTable(override.roles) ? override.roles : {};
-    for (const [name, role] of Object.entries(preset.roles)) {
-      if (Object.hasOwn(rewrittenRoles, name)) continue;
-      const problem = roleReferenceProblem(`presets.${entry.id}.roles.${name}`, role, result.harnesses, result.models, result.aliases);
-      if (problem === undefined) continue;
-      const modelId = resolveModelAlias(role.model, result.aliases, defaults.models);
-      const modelOverride = ownValue(overrides.models, modelId);
-      if (modelOverride === undefined || !Object.hasOwn(defaults.models, modelId) || culprits.has(modelId)) continue;
-      // Blame the override only when the role works again with the built-in card (an alias or harness override may be the cause).
-      const withBuiltIn = { ...result.models, [modelId]: defaults.models[modelId] };
-      if (roleReferenceProblem(`presets.${entry.id}.roles.${name}`, role, result.harnesses, withBuiltIn, result.aliases) === undefined) {
-        culprits.set(modelId, quarantineRecord(
-          "models", modelId,
-          `the override breaks the built-in preset ${JSON.stringify(entry.id)} (${problem}); the built-in model is used instead`,
-        ));
-      }
-    }
-  }
-  return [...culprits.values()];
 }
 
 /** A user alias whose key is also a model ID never takes effect (model IDs win), so the user should know. */
@@ -705,6 +748,7 @@ interface LoadedConfig {
   catalog: ResolvedCatalog;
   revision: string;
   warnings: string[];
+  deprecations: ConfigDeprecation[];
   coldStartFallback: boolean;
 }
 
@@ -748,6 +792,28 @@ function timeoutWarnings(defaults: Catalog["defaults"]): string[] {
       "one extension always reaches the hard cap. Lower timeout_extension_sec or raise max_timeout_sec.");
   }
   return warnings;
+}
+
+/**
+ * Non-fatal: a `defaults.allowed_models` entry that names no model (directly or through an alias). The allowlist fails closed,
+ * so a mistyped entry silently allows nothing; the warning names it.
+ */
+export function routingPolicyWarnings(defaults: Catalog["defaults"], aliases: Catalog["aliases"], models: object): string[] {
+  const unknown = (defaults.allowed_models ?? []).filter((entry) => {
+    try {
+      return !Object.hasOwn(models, resolveModelAlias(entry.trim(), aliases, models));
+    } catch {
+      return true;
+    }
+  });
+  return unknown.map((entry) =>
+    `defaults.allowed_models entry ${JSON.stringify(entry)} names no model or alias, so it allows nothing. Fix the entry or remove it.`);
+}
+
+/** Whether a card's facts are current as of `now`; a card without `checked_at` is "unknown", never "fresh". */
+export function modelFreshness(checkedAt: string | undefined, now: number, maxAgeMs: number): ModelFreshness {
+  if (checkedAt === undefined) return "unknown";
+  return now - Date.parse(checkedAt) > maxAgeMs ? "stale" : "fresh";
 }
 
 export class ConfigManager {
@@ -797,15 +863,21 @@ export class ConfigManager {
       failure = `The file cannot be read (${(error as NodeJS.ErrnoException).code ?? "unknown error"}).`;
     }
     let catalog: ResolvedCatalog | undefined;
+    // Retired preset keys are a notice only: they are reported beside the warnings, never as one, even when the file then fails.
+    let deprecations: ConfigDeprecation[] = [];
     if (failure === undefined) {
       try {
-        const overrides = parseUserOverrides(userBytes?.toString("utf8") ?? null);
+        const parsed = parseUserConfig(userBytes?.toString("utf8") ?? null);
+        const { overrides } = parsed;
+        deprecations = parsed.deprecations;
         catalog = resolveConfig(defaults, overrides);
         this.lastGood = catalog;
         warnings.push(...catalog.quarantined.map((entry) => quarantineWarning(entry, this.userPath)),
           ...aliasShadowWarnings(overrides, catalog.models));
       } catch (error) {
         failure = describeLoadError(error);
+        // The strict schema rejected the file before its retired keys were reported: the notice must still reach the caller.
+        deprecations = legacyPresetDeprecationsOf(userBytes?.toString("utf8") ?? null);
       }
     }
     // With no earlier good config in memory the built-in defaults are NOT what the user configured, so the snapshot says so.
@@ -818,10 +890,10 @@ export class ConfigManager {
     }
 
     const resolved = catalog as ResolvedCatalog;
-    warnings.push(...timeoutWarnings(resolved.defaults));
+    warnings.push(...timeoutWarnings(resolved.defaults), ...routingPolicyWarnings(resolved.defaults, resolved.aliases, resolved.models));
     this.loaded = {
       defaultStamp, userStamp, catalog: resolved, revision: computeConfigRevision(defaultText, userBytes),
-      warnings: warnings.map((warning) => redactSecrets(warning)), coldStartFallback,
+      warnings: warnings.map((warning) => redactSecrets(warning)), deprecations, coldStartFallback,
     };
     return this.loaded;
   }
@@ -829,12 +901,13 @@ export class ConfigManager {
   private snapshot(loaded: LoadedConfig): ConfigSnapshot {
     const now = this.now().getTime();
     const maxAge = loaded.catalog.defaults.stale_after_days * MILLISECONDS_PER_DAY;
-    const models = Object.fromEntries(Object.entries(loaded.catalog.models).map(([id, model]) => [
-      id,
-      { ...model, is_stale: model.checked_at !== undefined && now - Date.parse(model.checked_at) > maxAge },
-    ]));
+    const models = Object.fromEntries(Object.entries(loaded.catalog.models).map(([id, model]) => {
+      const freshness = modelFreshness(model.checked_at, now, maxAge);
+      return [id, { ...model, is_stale: freshness === "stale", freshness }];
+    }));
     return structuredClone({
-      ...loaded.catalog, models, revision: loaded.revision, config_warnings: loaded.warnings, cold_start_fallback: loaded.coldStartFallback,
+      ...loaded.catalog, models, revision: loaded.revision, config_warnings: loaded.warnings, config_deprecations: loaded.deprecations,
+      cold_start_fallback: loaded.coldStartFallback,
     });
   }
 }

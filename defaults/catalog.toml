@@ -5,10 +5,10 @@
 # Curation rules (2026-11-25):
 # - Prefer independent agentic/terminal runs (Vals / Snorkel Terminal-Bench, SWE-Atlas,
 #   FrontierSWE) over saturated vendor leaderboards; a model is ranked in the harness it runs in.
-# - No preset uses `max` effort: on the measured models `max` costs several times more
-#   tokens and is often no better than `high`/`xhigh`.
-# - Review and security roles go to a different vendor or lab than the author role.
-# - Every preset maps all 25 built-in roles; every preset role points to an enabled model.
+# - `max` effort is never routed to implicitly: on the measured models `max` costs several
+#   times more tokens and is often no better than `high`/`xhigh`.
+# - There are no presets: routing ranks the live model pool from these cards (`role_fit`,
+#   `effort_profile`, `avoid_roles`, freshness, cost and speed).
 
 schema_version = 1
 
@@ -201,6 +201,12 @@ extra_args = []
 # ---------------------------------------------------------------------------
 
 [models."claude-opus-5-5"]
+description = "Deep Claude model for architecture, independent review, and root-cause debugging; 200K context."
+role_fit = { architecture = 3, review = 3, root_cause = 3, security = 3, second_opinion = 3, spec_review = 3, test_strategy = 3, codebase_qa = 3, deep_refactor = 2, debugging = 2, judge = 2, implementation = 2, ui_review = 2, data_sql = 2 }
+capabilities = ["code", "tool_use", "reasoning"]
+modalities = ["text"]
+speed_tier = "medium"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "claude"
 cli_model = "claude-opus-5-5"
 display_name = "Claude Opus 5.5"
@@ -234,6 +240,12 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."claude-sonnet-5-5"]
+description = "Balanced Claude model for implementing features from a plan and writing tests; 200K context."
+role_fit = { implementation = 3, testing = 3, data_sql = 2, frontend = 2, ui = 2, quick = 2, repo_recon = 2, debugging = 2, deep_refactor = 2, codebase_qa = 2, root_cause = 1, test_strategy = 1, writing = 1, judge = 1 }
+capabilities = ["code", "tool_use", "reasoning"]
+modalities = ["text"]
+speed_tier = "medium"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "claude"
 cli_model = "claude-sonnet-5-5"
 display_name = "Claude Sonnet 5.5"
@@ -266,6 +278,12 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."claude-fable-5-2"]
+description = "Premium Claude model with the best interface taste and autonomous delivery of complex features; 200K context."
+role_fit = { ui = 3, ui_design = 3, frontend = 3, writing = 3, implementation = 3, deep_refactor = 3, ui_review = 2 }
+capabilities = ["code", "tool_use", "reasoning"]
+modalities = ["text"]
+speed_tier = "slow"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "claude"
 cli_model = "claude-fable-5-2"
 display_name = "Claude Fable 5.2"
@@ -299,6 +317,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."claude-haiku-5-5"]
+description = "Light, very fast Claude model for triage, code search, and short edits."
+role_fit = { quick = 3, repo_recon = 3, codebase_qa = 2 }
+capabilities = ["code", "tool_use", "reasoning"]
+modalities = ["text"]
+speed_tier = "fast"
 harness = "claude"
 cli_model = "claude-haiku-5-5"
 display_name = "Claude Haiku 5.5"
@@ -334,6 +357,12 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."gpt-6.2-astra"]
+description = "Deep, premium Codex model for independent review, security audit, and root-cause debugging; 400K context."
+role_fit = { security = 3, review = 3, spec_review = 3, root_cause = 3, performance = 3, second_opinion = 3, judge = 3, debugging = 2, research = 2 }
+capabilities = ["code", "tool_use", "reasoning"]
+modalities = ["text"]
+speed_tier = "slow"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "codex"
 cli_model = "gpt-6.2-astra"
 display_name = "GPT-6.2 Astra"
@@ -367,6 +396,12 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."gpt-6.2-sol"]
+description = "Deep Codex model for terminal debugging, DevOps, tests, and strict independent review at a medium cost; 400K context."
+role_fit = { debugging = 3, devops = 3, testing = 3, performance = 3, review = 3, spec_review = 2, security = 2, frontend = 2, implementation = 2, deep_refactor = 2, data_sql = 1 }
+capabilities = ["code", "tool_use", "reasoning"]
+modalities = ["text"]
+speed_tier = "fast"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "codex"
 cli_model = "gpt-6.2-sol"
 display_name = "GPT-6.2 Sol"
@@ -399,6 +434,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."gpt-6.1-terra"]
+description = "Low-cost Codex model with vision for narrow verifiable edits, tests, and visual QA triage; 400K context."
+role_fit = { testing = 3, quick = 2, repo_recon = 2, ui_review = 2, devops = 2, ui_design = 1, implementation = 1 }
+capabilities = ["code", "tool_use", "reasoning", "vision"]
+modalities = ["text", "image"]
+speed_tier = "fast"
 harness = "codex"
 cli_model = "gpt-6.1-terra"
 display_name = "GPT-6.1 Terra"
@@ -430,6 +470,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."gpt-6-luna"]
+description = "Light, very fast Codex model for boilerplate, mechanical edits, and data extraction; 400K context."
+role_fit = { quick = 3, repo_recon = 2, data_sql = 1 }
+capabilities = ["code", "tool_use", "reasoning"]
+modalities = ["text"]
+speed_tier = "fast"
 harness = "codex"
 cli_model = "gpt-6-luna"
 display_name = "GPT-6 Luna"
@@ -464,6 +509,12 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."freehand-gpt-6.2-sol"]
+description = "Sol in the Freehand harness: terminal, DevOps, and debugging with a 1M-token context; readonly runs need a verified sandbox."
+role_fit = { debugging = 3, devops = 3, long_context = 3, implementation = 2, codebase_qa = 2, deep_refactor = 1 }
+capabilities = ["code", "tool_use", "reasoning", "long_context"]
+modalities = ["text"]
+speed_tier = "medium"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "freehand"
 cli_model = "gpt-6.2-sol"
 vendor_family = "openai"
@@ -497,6 +548,12 @@ checked_at = "2026-12-08"
 enabled = true
 
 [models."freehand-gpt-6.1-terra"]
+description = "Terra in the Freehand harness: narrow verifiable edits, tests, and readonly recon with a 1M-token context."
+role_fit = { testing = 3, quick = 2, repo_recon = 2, research = 1, implementation = 1 }
+capabilities = ["code", "tool_use", "reasoning", "long_context"]
+modalities = ["text"]
+speed_tier = "fast"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "freehand"
 cli_model = "gpt-6.1-terra"
 vendor_family = "openai"
@@ -533,6 +590,12 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."deepseek-flash"]
+description = "Very fast, low-cost DeepSeek model with native vision and 1M context for recon, summaries, and budget implementation."
+role_fit = { repo_recon = 3, research = 2, long_context = 2, quick = 2, testing = 2, debugging = 2, devops = 2, implementation = 1 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "fast"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "dsh"
 cli_model = "deepseek-flash"
 cli_provider = "deepseek-official"
@@ -566,6 +629,12 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."deepseek-v4-pro"]
+description = "Low-cost DeepSeek text model with 1M context for research, second opinions, and spec analysis; no vision."
+role_fit = { research = 3, second_opinion = 3, long_context = 3, test_strategy = 2, review = 2, architecture = 1, performance = 1, spec_review = 1, judge = 1 }
+capabilities = ["code", "tool_use", "reasoning", "long_context"]
+modalities = ["text"]
+speed_tier = "medium"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "dsh"
 cli_model = "deepseek-v4-pro"
 cli_provider = "deepseek-official"
@@ -599,6 +668,12 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."pi-deepseek-v4.1-flash"]
+description = "DeepSeek Flash routed through Pi: a fallback when dsh is unavailable, with vision and 1M context."
+role_fit = { repo_recon = 3, research = 2, quick = 2, implementation = 1, long_context = 1 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "fast"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "pi"
 cli_model = "deepseek-v4.1-flash"
 cli_provider = "opencode-go"
@@ -630,6 +705,12 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."pi-deepseek-v4-pro"]
+description = "DeepSeek V4 Pro routed through Pi: a text-only fallback with 1M context for research and second opinions."
+role_fit = { research = 3, second_opinion = 2, long_context = 2 }
+capabilities = ["code", "tool_use", "reasoning", "long_context"]
+modalities = ["text"]
+speed_tier = "medium"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "pi"
 cli_model = "deepseek-v4-pro"
 cli_provider = "deepseek"
@@ -664,6 +745,12 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."pi-glm-5.3"]
+description = "Low-cost GLM model with 1M context for code tracing, root-cause debugging, and budget security review; text only."
+role_fit = { root_cause = 3, codebase_qa = 3, second_opinion = 2, security = 2, review = 2, deep_refactor = 2, performance = 1, spec_review = 1, judge = 1 }
+capabilities = ["code", "tool_use", "reasoning", "long_context"]
+modalities = ["text"]
+speed_tier = "medium"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "pi"
 cli_model = "glm-5.3"
 cli_provider = "zai"
@@ -697,6 +784,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."pi-glm-5.3-flash"]
+description = "Light, fast GLM model with native vision for visual QA triage, repo recon, and small edits."
+role_fit = { ui_review = 3, repo_recon = 2, quick = 2 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "fast"
 harness = "pi"
 cli_model = "glm-5.3-flash"
 cli_provider = "zai"
@@ -726,6 +818,12 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."pi-glm-5.3-highspeed"]
+description = "Fast GLM-5.3 variant for short iterations, triage, and cheap second opinions; no vision."
+role_fit = { second_opinion = 2, quick = 2, repo_recon = 2 }
+capabilities = ["code", "tool_use", "reasoning", "long_context"]
+modalities = ["text"]
+speed_tier = "fast"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "pi"
 cli_model = "glm-5.3-highspeed"
 cli_provider = "zai"
@@ -760,6 +858,12 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."pi-kimi-k3.1-pro"]
+description = "Moonshot's deep model with vision and 1M context; strong independent terminal result and frontend work."
+role_fit = { long_context = 3, second_opinion = 3, frontend = 3, judge = 2, implementation = 2, ui = 2, repo_recon = 2, codebase_qa = 2, architecture = 1, deep_refactor = 1 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "medium"
+effort_profile = { max = { avoid = true, note = "High token cost with little measured gain over high/xhigh." } }
 harness = "pi"
 cli_model = "kimi-k3.1-pro"
 cli_provider = "opencode-go"
@@ -792,6 +896,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."pi-kimi-k2.7-code"]
+description = "Fast Kimi coding model with vision for everyday edits, debugging, and SQL; 262K context."
+role_fit = { implementation = 2, debugging = 2, data_sql = 2, quick = 2, frontend = 1 }
+capabilities = ["code", "tool_use", "reasoning", "vision"]
+modalities = ["text", "image"]
+speed_tier = "fast"
 harness = "pi"
 cli_model = "kimi-k2.7-code"
 cli_provider = "opencode-go"
@@ -823,6 +932,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."pi-kimi-k3"]
+description = "Kimi K3: a fallback when K3.1 Pro is unavailable, with 1M context and vision; weaker on terminal work."
+role_fit = { long_context = 2, second_opinion = 1, implementation = 1 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "medium"
 harness = "pi"
 cli_model = "kimi-k3"
 cli_provider = "opencode-go"
@@ -854,6 +968,11 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."pi-qwen4-max"]
+description = "Qwen 4 Max: deep model with vision and 1M context, strong at frontend, UI, and multilingual code."
+role_fit = { frontend = 3, ui = 3, ui_review = 2, ui_design = 2, second_opinion = 2, judge = 1, implementation = 1 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "medium"
 harness = "pi"
 cli_model = "qwen4-max"
 cli_provider = "opencode-go"
@@ -885,6 +1004,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."pi-qwen3.8-max"]
+description = "Previous-generation Qwen Max with vision and 1M context for plan-driven implementation, SQL, and visual QA."
+role_fit = { implementation = 2, data_sql = 2, ui_review = 2, deep_refactor = 1 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "fast"
 harness = "pi"
 cli_model = "qwen3.8-max"
 cli_provider = "opencode-go"
@@ -917,6 +1041,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."pi-qwen3.8-flash"]
+description = "Light, fast Qwen model with vision for visual triage, draft UI prototypes, and boilerplate."
+role_fit = { ui = 2, ui_review = 2, quick = 2, frontend = 1, ui_design = 1 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "fast"
 harness = "pi"
 cli_model = "qwen3.8-flash"
 cli_provider = "opencode-go"
@@ -950,6 +1079,11 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."pi-gemini-4-argon"]
+description = "Gemini 4 Argon via Pi: lowest hallucination rate, vision, and 1M context for research and mockup layouts; slow start."
+role_fit = { research = 3, ui_review = 3, long_context = 3, frontend = 2, ui = 2, ui_design = 2 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "slow"
 harness = "pi"
 cli_model = "gemini-4-argon"
 cli_provider = "opencode-go"
@@ -985,6 +1119,11 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."pi-minimax-m3.1-flash"]
+description = "Ultra-fast, low-cost MiniMax model with vision and 1M context for documentation, summaries, and scoped edits."
+role_fit = { writing = 3, quick = 3, research = 2 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "fast"
 harness = "pi"
 cli_model = "minimax-m3.1-flash"
 cli_provider = "opencode-go"
@@ -1016,6 +1155,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."pi-minimax-m3"]
+description = "Slow multimodal MiniMax fallback for draft UI mockups and visual comparisons; not for terminal CLI work."
+role_fit = { ui_review = 2, ui_design = 1 }
+capabilities = ["tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "slow"
 harness = "pi"
 cli_model = "minimax-m3"
 cli_provider = "opencode-go"
@@ -1049,6 +1193,11 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."pi-mimo-v2.6-pro"]
+description = "Low-cost omnimodal Xiaomi model with 1M context for cheap second opinions on code, logs, and screenshots."
+role_fit = { second_opinion = 2, ui_design = 2, frontend = 1, judge = 1 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "medium"
 harness = "pi"
 cli_model = "mimo-v2.6-pro"
 cli_provider = "opencode-go"
@@ -1079,6 +1228,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."pi-mimo-v2.6-flash"]
+description = "Fast, light Xiaomi model for fact extraction, log parsing, and repo recon; not for critical code."
+role_fit = { repo_recon = 2, research = 2, quick = 2 }
+capabilities = ["code", "tool_use", "reasoning", "long_context"]
+modalities = ["text"]
+speed_tier = "fast"
 harness = "pi"
 cli_model = "mimo-v2.6-flash"
 cli_provider = "opencode-go"
@@ -1110,6 +1264,11 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."pi-grok-4.7"]
+description = "Fastest-reacting model in the catalog, with vision and 500K context, for triage and repo recon; weaker in neutral harnesses."
+role_fit = { repo_recon = 3, quick = 2 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "fast"
 harness = "pi"
 cli_model = "grok-4.7"
 cli_provider = "opencode-go"
@@ -1145,6 +1304,11 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."agy-gemini-4-neon"]
+description = "Google's flagship Gemini model in Antigravity, with vision and 1M context for architecture and large-context work."
+role_fit = { long_context = 3, architecture = 2, implementation = 2, deep_refactor = 2, codebase_qa = 2 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "medium"
 harness = "antigravity"
 cli_model = "gemini-4-neon"
 vendor_family = "google"
@@ -1170,6 +1334,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."agy-gemini-4-argon"]
+description = "Gemini 4 Argon in Antigravity: low hallucination rate for fact research and visual review; slow start."
+role_fit = { research = 3, ui_review = 2, long_context = 2 }
+capabilities = ["code", "tool_use", "reasoning", "vision", "long_context"]
+modalities = ["text", "image"]
+speed_tier = "slow"
 harness = "antigravity"
 cli_model = "gemini-4-argon"
 vendor_family = "google"
@@ -1195,6 +1364,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."agy-gemini-3.8-flash"]
+description = "Cheap, fast Gemini Flash in Antigravity with 1M context for repo recon and triage."
+role_fit = { repo_recon = 3, quick = 2 }
+capabilities = ["code", "tool_use", "reasoning", "long_context"]
+modalities = ["text"]
+speed_tier = "fast"
 harness = "antigravity"
 cli_model = "gemini-3.8-flash"
 vendor_family = "google"
@@ -1220,6 +1394,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."gemini-cli-4-argon"]
+description = "Gemini 4 Argon in Gemini CLI: low hallucination rate for fact research and long-context analysis; no effort selection."
+role_fit = { research = 3, long_context = 2 }
+capabilities = ["code", "tool_use", "long_context"]
+modalities = ["text"]
+speed_tier = "slow"
 harness = "gemini"
 cli_model = "gemini-4-argon"
 vendor_family = "google"
@@ -1245,6 +1424,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."gemini-cli-3.8-flash"]
+description = "Cheap, fast Gemini Flash in Gemini CLI with 1M context for repo recon and triage; no effort selection."
+role_fit = { repo_recon = 3, quick = 2 }
+capabilities = ["code", "tool_use", "long_context"]
+modalities = ["text"]
+speed_tier = "fast"
 harness = "gemini"
 cli_model = "gemini-3.8-flash"
 vendor_family = "google"
@@ -1274,6 +1458,10 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."opencode-default"]
+description = "Generic OpenCode route to any provider/model; quality depends on the configured cli_model."
+role_fit = { implementation = 1 }
+capabilities = ["code", "tool_use", "reasoning"]
+modalities = ["text"]
 harness = "opencode"
 cli_model = "anthropic/claude-sonnet-5-5"
 vendor_family = "anthropic"
@@ -1299,6 +1487,10 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."cursor-auto"]
+description = "Cursor's automatic model choice (experimental adapter); the underlying vendor is not known in advance."
+role_fit = { implementation = 1 }
+capabilities = ["code", "tool_use"]
+modalities = ["text"]
 harness = "cursor"
 cli_model = "auto"
 vendor_family = "unknown"
@@ -1324,6 +1516,10 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."kiro-default"]
+description = "Kiro's spec-driven workflow (experimental adapter); the model is set in Kiro itself."
+role_fit = { implementation = 1 }
+capabilities = ["code", "tool_use"]
+modalities = ["text"]
 harness = "kiro"
 cli_model = "default"
 display_name = "Kiro (default model)"
@@ -1348,6 +1544,10 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."fx-default"]
+description = "Write-only fx harness with native effort up to xhigh, useful for frontend work in Vercel projects."
+role_fit = { frontend = 2, implementation = 2 }
+capabilities = ["code", "tool_use", "reasoning"]
+modalities = ["text"]
 harness = "fx"
 cli_model = "default"
 display_name = "Vercel fx (default model)"
@@ -1372,6 +1572,10 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."copilot-default"]
+description = "GitHub Copilot subscription route (experimental adapter) for implementation and small edits."
+role_fit = { implementation = 1, quick = 1 }
+capabilities = ["code", "tool_use"]
+modalities = ["text"]
 harness = "copilot"
 cli_model = "default"
 vendor_family = "unknown"
@@ -1397,6 +1601,10 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."droid-default"]
+description = "Droid harness with native reasoning effort (experimental adapter) for implementation and autonomous edits."
+role_fit = { implementation = 1 }
+capabilities = ["code", "tool_use", "reasoning"]
+modalities = ["text"]
 harness = "droid"
 cli_model = "default"
 display_name = "Factory Droid (default model)"
@@ -1425,6 +1633,11 @@ enabled = true
 # ---------------------------------------------------------------------------
 
 [models."grok-build-4.7"]
+description = "Grok in its native Grok Build harness (experimental adapter): fast terminal tasks, repo recon, and triage."
+role_fit = { repo_recon = 3, quick = 2, devops = 1 }
+capabilities = ["code", "tool_use", "long_context"]
+modalities = ["text"]
+speed_tier = "fast"
 harness = "grok"
 cli_model = "grok-4.7"
 vendor_family = "xai"
@@ -1450,6 +1663,10 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."muse-spark-1.3"]
+description = "Meta's Muse Spark in its native harness (experimental adapter); few independent measurements."
+role_fit = { second_opinion = 1 }
+capabilities = ["code", "tool_use"]
+modalities = ["text"]
 harness = "muse"
 cli_model = "muse-spark-1.3"
 vendor_family = "meta"
@@ -1475,6 +1692,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."qwen-cli-3.8-max"]
+description = "Qwen Max in Qwen's native harness with 1M context for inexpensive implementation and repo recon."
+role_fit = { implementation = 2, repo_recon = 2 }
+capabilities = ["code", "tool_use", "long_context"]
+modalities = ["text"]
+speed_tier = "fast"
 harness = "qwen"
 cli_model = "qwen3.8-max"
 vendor_family = "alibaba"
@@ -1500,6 +1722,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."kimi-cli-k3.1-pro"]
+description = "Kimi K3.1 Pro in Moonshot's native harness with 1M context; strong on long-context analysis."
+role_fit = { long_context = 3 }
+capabilities = ["code", "tool_use", "long_context"]
+modalities = ["text"]
+speed_tier = "medium"
 harness = "kimi"
 cli_model = "kimi-k3.1-pro"
 vendor_family = "moonshot"
@@ -1525,6 +1752,11 @@ checked_at = "2026-11-25"
 enabled = true
 
 [models."vibe-devstral"]
+description = "Mistral's Devstral in its native Vibe harness for inexpensive implementation and small edits."
+role_fit = { implementation = 2, quick = 2 }
+capabilities = ["code", "tool_use"]
+modalities = ["text"]
+speed_tier = "fast"
 harness = "vibe"
 cli_model = "devstral"
 vendor_family = "mistral"
@@ -1548,256 +1780,3 @@ best_for = ["Inexpensive implementation and small edits"]
 avoid_for = ["Architecture and security audit"]
 checked_at = "2026-11-25"
 enabled = true
-
-# ---------------------------------------------------------------------------
-# Presets — role -> (harness, model, effort)
-# Every preset maps all 25 built-in roles. No preset uses `max` effort.
-# ---------------------------------------------------------------------------
-
-[presets.balanced]
-description = "Universal default preset: Claude writes, Codex reviews (a different vendor), DeepSeek Flash handles recon, Kimi K3.1 Pro covers large context, Gemini Argon covers facts and visual review. No max traps."
-enabled = true
-
-[presets.balanced.roles]
-architecture = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-research = { harness = "pi", model = "pi-gemini-4-argon", effort = "high" }
-codebase_qa = { harness = "claude", model = "claude-opus-5-5", effort = "medium" }
-repo_recon = { harness = "dsh", model = "deepseek-flash", effort = "low" }
-implementation = { harness = "claude", model = "claude-sonnet-5-5", effort = "high" }
-frontend = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-ui = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-ui_design = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-ui_review = { harness = "pi", model = "pi-gemini-4-argon", effort = "high" }
-deep_refactor = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-debugging = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
-root_cause = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-review = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
-second_opinion = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-security = { harness = "codex", model = "gpt-6.2-astra", effort = "high" }
-test_strategy = { harness = "claude", model = "claude-opus-5-5", effort = "medium" }
-testing = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-devops = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-performance = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
-data_sql = { harness = "claude", model = "claude-sonnet-5-5", effort = "high" }
-writing = { harness = "claude", model = "claude-opus-5-5", effort = "medium" }
-long_context = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-quick = { harness = "claude", model = "claude-haiku-5-5", effort = "low" }
-spec_review = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
-judge = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-
-[presets.max-quality]
-description = "Maximum quality without max traps: Fable and Opus on high, Astra and Sol on xhigh, strict review by a different vendor, Kimi K3.1 Pro and Gemini Argon on large context and facts."
-enabled = true
-
-[presets.max-quality.roles]
-architecture = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-research = { harness = "pi", model = "pi-gemini-4-argon", effort = "high" }
-codebase_qa = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-repo_recon = { harness = "claude", model = "claude-sonnet-5-5", effort = "high" }
-implementation = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-frontend = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-ui = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-ui_design = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-ui_review = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-deep_refactor = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-debugging = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-root_cause = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-review = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-second_opinion = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-security = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-test_strategy = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-testing = { harness = "codex", model = "gpt-6.2-sol", effort = "xhigh" }
-devops = { harness = "codex", model = "gpt-6.2-sol", effort = "xhigh" }
-performance = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-data_sql = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-writing = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-long_context = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-quick = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }
-spec_review = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-judge = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-
-[presets.budget]
-description = "Most results per dollar: DeepSeek Flash and V4 Pro (dsh, sandboxed), Kimi K2.7 Code, GLM-5.3, Qwen 3.8 Flash, MiniMax M3.1 Flash, MiMo v2.6 Pro; Kimi K3.1 Pro only for large context."
-enabled = true
-
-[presets.budget.roles]
-architecture = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
-research = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
-codebase_qa = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-repo_recon = { harness = "dsh", model = "deepseek-flash", effort = "low" }
-implementation = { harness = "pi", model = "pi-kimi-k2.7-code", effort = "medium" }
-frontend = { harness = "pi", model = "pi-kimi-k2.7-code", effort = "medium" }
-ui = { harness = "pi", model = "pi-qwen3.8-flash", effort = "medium" }
-ui_design = { harness = "pi", model = "pi-mimo-v2.6-pro", effort = "high" }
-ui_review = { harness = "pi", model = "pi-glm-5.3-flash", effort = "medium" }
-deep_refactor = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-debugging = { harness = "dsh", model = "deepseek-flash", effort = "high" }
-root_cause = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-review = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
-second_opinion = { harness = "pi", model = "pi-mimo-v2.6-pro", effort = "high" }
-security = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-test_strategy = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
-testing = { harness = "dsh", model = "deepseek-flash", effort = "high" }
-devops = { harness = "dsh", model = "deepseek-flash", effort = "high" }
-performance = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
-data_sql = { harness = "pi", model = "pi-kimi-k2.7-code", effort = "medium" }
-writing = { harness = "pi", model = "pi-minimax-m3.1-flash", effort = "medium" }
-long_context = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-quick = { harness = "pi", model = "pi-minimax-m3.1-flash", effort = "low" }
-spec_review = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
-judge = { harness = "pi", model = "pi-mimo-v2.6-pro", effort = "high" }
-
-[presets.open-weights]
-description = "No Western proprietary models: DeepSeek, Kimi, GLM, Qwen 3.8, MiniMax, and MiMo across all 25 roles. Review and security go to a different lab than the code author."
-enabled = true
-
-[presets.open-weights.roles]
-architecture = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-research = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
-codebase_qa = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-repo_recon = { harness = "dsh", model = "deepseek-flash", effort = "low" }
-implementation = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-frontend = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-ui = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-ui_design = { harness = "pi", model = "pi-mimo-v2.6-pro", effort = "high" }
-ui_review = { harness = "pi", model = "pi-qwen3.8-max", effort = "high" }
-deep_refactor = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-debugging = { harness = "dsh", model = "deepseek-flash", effort = "high" }
-root_cause = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-review = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-second_opinion = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
-security = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-test_strategy = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
-testing = { harness = "dsh", model = "deepseek-flash", effort = "high" }
-devops = { harness = "dsh", model = "deepseek-flash", effort = "high" }
-performance = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-data_sql = { harness = "pi", model = "pi-qwen3.8-max", effort = "medium" }
-writing = { harness = "pi", model = "pi-minimax-m3.1-flash", effort = "medium" }
-long_context = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
-quick = { harness = "pi", model = "pi-minimax-m3.1-flash", effort = "low" }
-spec_review = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-judge = { harness = "dsh", model = "deepseek-v4-pro", effort = "high" }
-
-[presets.ui-sprint]
-description = "Interface sprint: Fable on design and UI, Sol on frontend code, Gemini Argon on visual review from screenshots, Qwen4 Max as a second opinion, Opus on architecture and independent review of Sol's code, Terra on fast checks."
-enabled = true
-
-[presets.ui-sprint.roles]
-architecture = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-research = { harness = "pi", model = "pi-gemini-4-argon", effort = "high" }
-codebase_qa = { harness = "claude", model = "claude-opus-5-5", effort = "medium" }
-repo_recon = { harness = "codex", model = "gpt-6.1-terra", effort = "medium" }
-implementation = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-frontend = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
-ui = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-ui_design = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-ui_review = { harness = "pi", model = "pi-gemini-4-argon", effort = "high" }
-deep_refactor = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-debugging = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
-root_cause = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-review = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-second_opinion = { harness = "pi", model = "pi-qwen4-max", effort = "high" }
-security = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-test_strategy = { harness = "claude", model = "claude-opus-5-5", effort = "medium" }
-testing = { harness = "codex", model = "gpt-6.1-terra", effort = "medium" }
-devops = { harness = "codex", model = "gpt-6.1-terra", effort = "medium" }
-performance = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
-data_sql = { harness = "claude", model = "claude-sonnet-5-5", effort = "high" }
-writing = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-long_context = { harness = "pi", model = "pi-gemini-4-argon", effort = "medium" }
-quick = { harness = "codex", model = "gpt-6.1-terra", effort = "low" }
-spec_review = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-judge = { harness = "pi", model = "pi-qwen4-max", effort = "high" }
-
-[presets.security-audit]
-description = "Defensive security audit: Opus on high and Astra on xhigh check each other, GLM-5.3 gives a second opinion from a different lab, Grok 4.7 on low does fast readonly recon without refusals, Sol handles the terminal, Kimi K3.1 Pro covers large context."
-enabled = true
-
-[presets.security-audit.roles]
-architecture = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-research = { harness = "codex", model = "gpt-6.2-astra", effort = "high" }
-codebase_qa = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-repo_recon = { harness = "pi", model = "pi-grok-4.7", effort = "low" }
-implementation = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-frontend = { harness = "claude", model = "claude-sonnet-5-5", effort = "high" }
-ui = { harness = "claude", model = "claude-sonnet-5-5", effort = "high" }
-ui_design = { harness = "claude", model = "claude-opus-5-5", effort = "medium" }
-ui_review = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-deep_refactor = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-debugging = { harness = "codex", model = "gpt-6.2-sol", effort = "xhigh" }
-root_cause = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-review = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-second_opinion = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-security = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-test_strategy = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-testing = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
-devops = { harness = "codex", model = "gpt-6.2-sol", effort = "xhigh" }
-performance = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
-data_sql = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-writing = { harness = "claude", model = "claude-opus-5-5", effort = "medium" }
-long_context = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-quick = { harness = "claude", model = "claude-haiku-5-5", effort = "low" }
-spec_review = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-judge = { harness = "pi", model = "pi-glm-5.3", effort = "high" }
-
-[presets.deep-refactor]
-description = "Large multi-file migrations and refactors: Fable on high makes the change, Kimi K3.1 Pro holds the repository map in 1M, Astra and Sol on xhigh handle debugging and tests, and Astra also does the independent review from another vendor."
-enabled = true
-
-[presets.deep-refactor.roles]
-architecture = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-research = { harness = "pi", model = "pi-gemini-4-argon", effort = "high" }
-codebase_qa = { harness = "claude", model = "claude-opus-5-5", effort = "medium" }
-repo_recon = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-implementation = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-frontend = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-ui = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-ui_design = { harness = "claude", model = "claude-opus-5-5", effort = "medium" }
-ui_review = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-deep_refactor = { harness = "claude", model = "claude-fable-5-2", effort = "high" }
-debugging = { harness = "codex", model = "gpt-6.2-sol", effort = "xhigh" }
-root_cause = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-review = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-second_opinion = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-security = { harness = "codex", model = "gpt-6.2-astra", effort = "high" }
-test_strategy = { harness = "claude", model = "claude-opus-5-5", effort = "high" }
-testing = { harness = "codex", model = "gpt-6.2-sol", effort = "xhigh" }
-devops = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
-performance = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-data_sql = { harness = "codex", model = "gpt-6.2-sol", effort = "high" }
-writing = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }
-long_context = { harness = "pi", model = "pi-kimi-k3.1-pro", effort = "high" }
-quick = { harness = "claude", model = "claude-haiku-5-5", effort = "medium" }
-spec_review = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-judge = { harness = "codex", model = "gpt-6.2-astra", effort = "xhigh" }
-
-[presets.fast-sprint]
-description = "Minimal latency and fast iterations: Sonnet and Sol on medium, Haiku and Terra on small tasks, DeepSeek Flash, GLM-5.3 Highspeed, MiniMax M3.1 Flash, and Grok 4.7 on low."
-enabled = true
-
-[presets.fast-sprint.roles]
-architecture = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }
-research = { harness = "dsh", model = "deepseek-flash", effort = "low" }
-codebase_qa = { harness = "claude", model = "claude-haiku-5-5", effort = "medium" }
-repo_recon = { harness = "pi", model = "pi-grok-4.7", effort = "low" }
-implementation = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }
-frontend = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-ui = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }
-ui_design = { harness = "codex", model = "gpt-6.1-terra", effort = "medium" }
-ui_review = { harness = "codex", model = "gpt-6.1-terra", effort = "medium" }
-deep_refactor = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-debugging = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-root_cause = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }
-review = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-second_opinion = { harness = "pi", model = "pi-glm-5.3-highspeed", effort = "low" }
-security = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-test_strategy = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }
-testing = { harness = "codex", model = "gpt-6.1-terra", effort = "medium" }
-devops = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-performance = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-data_sql = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }
-writing = { harness = "pi", model = "pi-minimax-m3.1-flash", effort = "low" }
-long_context = { harness = "dsh", model = "deepseek-flash", effort = "low" }
-quick = { harness = "claude", model = "claude-haiku-5-5", effort = "low" }
-spec_review = { harness = "codex", model = "gpt-6.2-sol", effort = "medium" }
-judge = { harness = "claude", model = "claude-sonnet-5-5", effort = "medium" }

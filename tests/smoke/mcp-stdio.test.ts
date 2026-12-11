@@ -10,11 +10,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { ProgressCallback, RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { stringify } from "smol-toml";
+import { parse, stringify } from "smol-toml";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AdapterRegistry } from "../../src/adapters/registry.js";
 import { ConfigManager, parseDefaultCatalog } from "../../src/config/resolver.js";
-import type { PresetRole } from "../../src/config/schema.js";
 import type { LogChunk } from "../../src/runtime/job-store.js";
 import type { PlanPreviewResult } from "../../src/planner/preview.js";
 import { createOrchestratorMcpServer } from "../../src/mcp/server.js";
@@ -120,13 +119,11 @@ interface Response<T> {
 interface CatalogResponse {
   harnesses: HarnessHealth[];
   models: Array<{ id: string; provenance: string; default_changed: boolean; is_stale: boolean; harness_ready: boolean }>;
-  presets: Record<string, {
-    description: string;
-    enabled: boolean;
-    roles: string[] | Record<string, PresetRole>;
-    role_count?: number;
-    role_names?: string[];
-  }>;
+  /** The brief view's dictionary-interned model table: `rows[n][0]` is the model id, see POOL_COLUMNS in src/mcp/tools.ts. */
+  pool: { cols: string[]; rows: Array<[string, ...unknown[]]> };
+  config_warnings: string[];
+  /** Present only when the user config still carries retired preset keys. */
+  config_deprecations?: Array<{ code: string; keys: string[]; keys_total?: number; message?: string }>;
   available_roles: string[];
   omitted_models: number;
 }
@@ -267,8 +264,8 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     return { data: JSON.parse(text) as T, text, isError: reply.isError === true };
   }
 
-  function run(prompt: string, options: Record<string, unknown> = {}) {
-    return call<JobRecord>("orch_run", { cwd: directory, model: MODEL, mode: "readonly", prompt, ...options });
+  function run(prompt: string, options: Record<string, unknown> = {}, requestOptions?: RequestOptions) {
+    return call<JobRecord>("orch_run", { cwd: directory, model: MODEL, mode: "readonly", prompt, ...options }, requestOptions);
   }
 
   async function mockPid(path = mockPidPath): Promise<number> {
@@ -292,25 +289,45 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     expect(instructions).toMatch(/subtasks\[\]\.shards[^\n]*effective_cap[^\n]*native_subagents[^\n]*never pass inherit_mcp:true/);
     expect(instructions).toMatch(/orch_run\(\{continue_from_job_id,timeout_sec\}\)[^\n]*fresh:true[^\n]*part:"checkpoint"/);
     expect(instructions).toMatch(/INVALID_INPUT error lists details\.missing and details\.example/);
-    expect(instructions).toMatch(/shards:1 equals omitting it[^\n]*claude, codex, opencode and dsh[^\n]*gemini[^\n]*unknown with a warning/);
+    expect(instructions).toMatch(/shards:1 equals omitting it/);
+    expect(instructions).toMatch(/native_subagents:"off" clamps it only on drivers whose ecosystem_envelopes report enforced_clamp, disabled_in_mode or always_off; unverified drivers only warn/);
     expect(instructions).toMatch(/pending_count > 0 or unseen_count > 0[^\n]*_meta\.progressToken/);
     expect(instructions).toMatch(/safe_to_reroute:false and no error\.resume[^\n]*poisoned checkout[^\n]*error\.resume\.args[^\n]*plan_id and subtask_id[^\n]*require_plan_id/);
     expect(instructions).toMatch(/part:"files"\}\) first and use orch_logs\(\{job_id,part:"diff"\}\) only when the file list is not enough[^\n]*captured result_commit diff, which includes added files and binary changes[^\n]*force_cleanup:true only after confirming/);
     expect(instructions).toMatch(/depends_on[^\n]*scope[^\n]*acceptance[^\n]*output contracts[^\n]*cwd_from/);
-    expect(instructions).toMatch(/workflow templates[^\n]*blind Best-of-N[^\n]*spec compliance, then code quality/);
+    expect(instructions).toMatch(/Workflow templates are optional[^\n]*blind Best-of-N/);
+    expect(instructions).toMatch(/workflow\.tier[^\n]*a tier below the server-computed floor is refused/);
+    expect(instructions).not.toMatch(/spec compliance, then code quality/);
     expect(instructions).toMatch(/orch_run\(\{plan_id,launch:"ready"\}\)[^\n]*orch_cancel\(\{plan_id\}\)[^\n]*pause auto-advance/);
     expect(instructions).toMatch(/plan_progress[^\n]*next_actions[^\n]*structured verdicts[^\n]*judge_label_map[^\n]*stall_signal/);
     expect(instructions).toMatch(/check -> stage -> verify -> apply or discard[^\n]*orch_integrate[^\n]*Verify[^\n]*Apply leaves uncommitted changes/);
-    expect(instructions).toMatch(/never N subtasks dealt 1-per-model with overrides[^\n]*workflow\.deliverables[^\n]*"per_deliverable"[^\n]*"unified"[^\n]*research_review[^\n]*visual_review[^\n]*explorer_roles[^\n]*peer_route_skew[^\n]*peer_single_pass/);
-    expect(instructions).toMatch(/worktree\.changed_files_count[^\n]*worktree\.diff_shortstat[^\n]*absent = unknown[^\n]*rename counts twice[^\n]*once in the shortstat when Git detects renames[^\n]*diff\.renames=false/);
-    expect(instructions).toMatch(/start with orch_logs\(\{job_id,part:"files"\}\) and stop if the file list resolves the trigger; read bounded part:"diff" pages or escalate to independent review only if the file list leaves the trigger unresolved \(triggers:[^\n]*scope_violations[^\n]*patch_report\.files_changed[^\n]*routine reviewed writes need no duplicate host diff read[^\n]*auto_advance off[^\n]*launch:"ready"/);
-    expect(instructions).toMatch(/Intent check: before launch verify that acceptance covers the user's request[^\n]*before landing or completing, confirm that the required approvals cover both the original user request[^\n]*not merely a mis-translated acceptance[^\n]*and the current artifact[^\n]*shared writes treat git diff --stat as a size hint only[^\n]*staged and untracked[^\n]*git status --short --untracked-files=all[^\n]*git diff --stat[^\n]*git diff --cached --stat[^\n]*before the run[^\n]*without a baseline do not attribute checkout changes to the worker/);
+    // Peer deliverables are one workflow, never dealt one per model; each documented knob and diagnostic is named.
+    expect(instructions).toMatch(/never N subtasks dealt 1-per-model with overrides/);
+    for (const term of ["workflow.deliverables", '"per_deliverable"', '"unified"', "research_review", "visual_review", "explorer_roles", "peer_route_skew", "peer_single_pass"]) {
+      expect(instructions, term).toContain(term);
+    }
+    // Wake-up triage: files first, deeper reads only on an unresolved trigger, host diff reads skipped for routine reviewed writes.
+    expect(instructions).toMatch(/start with orch_logs\(\{job_id,part:"files"\}\) and stop if the file list resolves the trigger/);
+    expect(instructions).toMatch(/read bounded part:"diff" pages or escalate to independent review only if it stays unresolved/);
+    expect(instructions).toMatch(/triggers:[^)]*scope_violations[^)]*patch_report\.files_changed/);
+    expect(instructions).toMatch(/routine reviewed writes need no duplicate host diff read/);
+    expect(instructions).toMatch(/Keep auto_advance off and use launch:"ready" when host triage must gate the next wave/);
+    // Intent check and the shared-write baseline stay intact.
+    expect(instructions).toMatch(/Intent check: before launch verify that acceptance covers the user's request, constraints and deliverables/);
+    expect(instructions).toMatch(/before landing or completing, confirm that the required approvals cover both the original user request[^\n]*not merely a mis-translated acceptance\) and the current artifact/);
+    expect(instructions).toMatch(/shared writes treat git diff --stat as a size hint only[^\n]*git status --short --untracked-files=all, git diff --stat and git diff --cached --stat[^\n]*do not attribute checkout changes to the worker/);
     const mcpLines = (instructions ?? "").split("\n").filter((line) => /^MCP:/.test(line));
     expect(mcpLines).toHaveLength(1);
     expect(mcpLines[0]).not.toMatch(/unconditionally/);
-    expect(mcpLines[0]).toMatch(/inherit_mcp and mcp_allowlist are tighten-only[^\n]*on drivers with enforced MCP isolation, readonly loads no MCP and the agent-router server is always excluded \(drivers and wrapper binaries without CLI-level enforcement report mcp_isolation:"unverified" in ecosystem_envelopes\)[^\n]*codex, claude, opencode, dsh, gemini and freehand[^\n]*RECURSION_BLOCKED/);
+    expect(mcpLines[0]).toMatch(/inherit_mcp and mcp_allowlist are tighten-only/);
+    expect(mcpLines[0]).toMatch(/SANDBOX_POLICY_VIOLATION/);
+    expect(mcpLines[0]).toMatch(/ecosystem_envelopes\[mode\]\.mcp_isolation[^\n]*readonly loads no MCP and the agent-router server is always excluded/);
+    expect(mcpLines[0]).toMatch(/unverified or none[^\n]*readonly only warns[^\n]*RECURSION_BLOCKED/);
+    expect(mcpLines[0]).toMatch(/selective mcp_allowlist works only in write mode[^\n]*fails closed otherwise/);
     expect(instructions).toContain("A Freehand host runs this server behind a persistent daemon with a 300 s idle timeout and a 120 s per-call timeout: wait with wait_ms:90000");
-    expect(instructions).toContain("freehand on Linux once its bwrap is verified (it fails closed otherwise)");
+    // Driver capabilities come from the live envelopes, never from a static driver list.
+    for (const term of ["execution_envelope", "readonly_envelope", "ecosystem_envelopes"]) expect(instructions, term).toContain(term);
+    expect(instructions).not.toMatch(/freehand on Linux once its bwrap|claude and antigravity are cwd_only|codex and dsh are os_sandbox|codex, claude, opencode, dsh, gemini and freehand/);
     const progressLines = (instructions ?? "").split("\n").filter((line) => /^Progress:/.test(line));
     expect(progressLines).toHaveLength(1);
     const [progressLine] = progressLines;
@@ -318,12 +335,14 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     expect(progressLine).toContain("after each wake, report what finished, any reroute/stall, and what starts next, and skip duplicate lines");
     const skill = readFileSync(join(ROOT, "skills/orchestrate/SKILL.md"), "utf8");
     expect(skill).toContain("## 4a. Visible progress narration");
-    const optionA = /\*\*Option A[\s\S]*?\*\*Option B/.exec(skill)?.[0] ?? "";
-    expect(optionA).toMatch(/Sequence: post the\s+visible progress announcement naming what is starting and awaited \(§4a\) -> launch the workers ->\s+launch the background `agrmcp wait` -> end the turn/);
-    expect(optionA.indexOf("post the")).toBeLessThan(optionA.indexOf("launch the workers"));
-    expect(optionA.indexOf("launch the workers")).toBeLessThan(optionA.indexOf("launch the background"));
-    expect(optionA).toMatch(/turn-buffered hosts[\s\S]*same turn that launches the async\s+workers and wait, never after completion/);
-    expect(skill).toMatch(/BEFORE launching the workers and BEFORE starting the background wait/);
+    const flatSkill = skill.replace(/\s+/g, " ");
+    const asyncWait = /\*\*Async shell notifications\*\*[\s\S]*?\*\*MCP-only clients:\*\*/.exec(flatSkill)?.[0] ?? "";
+    expect(asyncWait).not.toBe("");
+    expect(asyncWait).toContain("Sequence: post the visible progress announcement naming what is starting and awaited (§4a) -> launch the workers -> launch the background `agrmcp wait` -> end the turn");
+    expect(asyncWait).toMatch(/turn-buffered hosts[\s\S]*same turn that launches the async workers and wait, never after completion/);
+    expect(flatSkill).toMatch(/BEFORE launching the workers and BEFORE starting the background wait/);
+    // The wait-notification details (rename counting in the triage counters) live in the skill.
+    expect(flatSkill).toMatch(/worktree\.changed_files_count[\s\S]{0,400}Absent means unknown[\s\S]{0,200}A rename counts twice[\s\S]{0,200}once in `diff_shortstat` when Git detects renames[\s\S]{0,100}diff\.renames=false/);
     expect(skill).toMatch(/Announce BEFORE launching or waiting[^\n]*NEVER only after/);
     expect(skill).toMatch(/NEVER\s+keep it only in internal thinking\/reasoning/);
     const bannedPhrase = /finish\s+(directly|yourself)|do it yourself/i;
@@ -356,9 +375,12 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     expect(catalog.data.models).toMatchObject([
       { id: MODEL, provenance: "default", default_changed: false, is_stale: expect.any(Boolean), harness_ready: true },
     ]);
-    expect(catalog.data.presets).toHaveProperty("balanced");
+    expect(catalog.data).not.toHaveProperty("presets");
+    expect(catalog.data).not.toHaveProperty("config_deprecations");
     const limited = await call<CatalogResponse>("orch_catalog", { harness: "codex", limit: 1 });
-    expect(limited.data.models).toHaveLength(1);
+    expect(limited.data.pool.rows).toHaveLength(1);
+    // The catalog's own order: the first built-in model of the codex harness.
+    expect(limited.data.pool.rows[0][0]).toBe(Object.entries(DEFAULT_CATALOG.models).find(([, model]) => model.harness === "codex")?.[0]);
     expect(limited.data.omitted_models).toBeGreaterThan(0);
 
     const plan = await call<PlanPreviewResult>("orch_plan_preview", {
@@ -542,7 +564,7 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     expect(status).toMatchObject({ isError: false, data: { jobs: [{ job_id: child.data.job_id, ...continuation }] } });
 
     const received = child.data.result?.summary;
-    expect(received).toMatch(/^<prior_job_context untrusted="true"[^>]*>[\s\S]*<\/prior_job_context>$/);
+    expect(received).toMatch(/^<role_brief role="review" source="builtin">[\s\S]*<\/role_brief>\n\n<prior_job_context untrusted="true"[^>]*>[\s\S]*<\/prior_job_context>$/);
     expect(received).toContain(`job ${parent.data.job_id}`);
     expect(received).toContain("Goal: Review the initial artifact");
     expect(received).toContain("Result: mock answer: [REDACTED]");
@@ -575,7 +597,7 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     await connect();
     const plan = await call<PlanPreviewResult>("orch_plan_preview", {
       intent: "design_consult", host_vendor: "openai",
-      subtasks: [{ id: "advisor", title: "Research the design", task_type: "research", override: { model: MODEL } }],
+      subtasks: [{ id: "advisor", title: "Review the architecture", task_type: "architecture", override: { model: MODEL } }],
     });
     expect(plan.isError).toBe(false);
     expect(plan.data.items[0].warnings).toContainEqual(expect.stringMatching(/same vendor \(openai\) as the host agent/));
@@ -584,8 +606,9 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
   it("returns a brief default catalog within 8000 bytes", async () => {
     await connect();
     const reply = await call<{
-      harnesses: HarnessHealth[]; unavailable_harnesses: string[]; presets: Record<string, string>;
-      models: Array<Record<string, unknown>>; returned: number; total: number;
+      harnesses: HarnessHealth[]; unavailable_harnesses: string[]; presets?: Record<string, string>;
+      pool_version: number; pool: { cols: string[]; rows: Array<[string, ...unknown[]]> }; dict: Record<string, string[]>;
+      returned: number; total: number;
     }>("orch_catalog");
     expect(reply.isError).toBe(false);
     expect(Buffer.byteLength(reply.text)).toBeLessThanOrEqual(8000);
@@ -596,15 +619,18 @@ OrchestratorRunner.prototype.savePlanDurable = async function (plan) {
     expect(reply.data.harnesses[0]).toMatchObject({ readonly_envelope: { read_scope: "host_readable", shell: "readonly_sandboxed" } });
     expect(reply.data.harnesses[0]).not.toHaveProperty("execution_envelopes");
     expect(reply.data.unavailable_harnesses).toContain("cursor");
-    expect(reply.data.models.length).toBeGreaterThan(0);
-    expect(reply.data.returned).toBe(reply.data.models.length);
-    for (const card of reply.data.models) {
-      const keys = ["id", "harness", "tier", "cost_tier", "default_effort", "harness_ready"];
-      if (card.is_stale === true) keys.push("is_stale");
-      expect(Object.keys(card).sort()).toEqual(keys.sort());
+    expect(reply.data.pool_version).toBe(2);
+    expect(reply.data.pool.cols).toEqual(["id", "h", "v", "t", "c", "d", "e", "fit", "avoid", "s", "ctx", "f"]);
+    expect(reply.data.pool.rows.length).toBeGreaterThan(0);
+    expect(reply.data.returned).toBe(reply.data.pool.rows.length);
+    // Only codex is ready here, so every row names it through the interned harness list and the page lists no other harness.
+    expect(reply.data.dict.h).toEqual(["codex"]);
+    for (const row of reply.data.pool.rows) {
+      expect(row).toHaveLength(reply.data.pool.cols.length);
+      expect(row[1]).toBe(0);
     }
-    expect(reply.data.presets.balanced).toEqual(expect.any(String));
-    for (const description of Object.values(reply.data.presets)) expect(typeof description).toBe("string");
+    // Preset prose never competes with the model table unless a preset is asked for.
+    expect(reply.data).not.toHaveProperty("presets");
   });
 
   it("waits for every planned job through queue transitions over stdio", async () => {
@@ -806,60 +832,55 @@ if (process.argv.includes("--version")) {
     }
   }, 12_000);
 
-  it("keeps eight expanded presets compact at the catalog byte limit and expands them on request", async () => {
+  it("serves an old config with eight legacy preset tables: a notice, no preset map, the same byte budgets", async () => {
+    const LEGACY_PRESET_COUNT = 8;
     const defaultModelCount = Object.keys(DEFAULT_CATALOG.models).length;
-    const defaultPresetCount = Object.keys(DEFAULT_CATALOG.presets).length;
     const modelCount = Math.max(28, defaultModelCount);
-    const presetCount = Math.max(8, defaultPresetCount);
     const models = Object.fromEntries(Array.from({ length: modelCount - defaultModelCount }, (_, index) => [
       `smoke-model-${index}`, { ...DEFAULT_CATALOG.models[MODEL], display_name: `Smoke Model ${index}` },
     ]));
-    const balanced = DEFAULT_CATALOG.presets.balanced;
-    const presetEntries = [...Object.entries(DEFAULT_CATALOG.presets),
-      ...Array.from({ length: presetCount - defaultPresetCount }, (_, index) => [`smoke-preset-${index}`, balanced] as const)];
-    const presets = Object.fromEntries(presetEntries.map(([id, preset]) => [
-      id, {
-        ...preset,
-        roles: {
-          ...Object.fromEntries(CATALOG_ROLES.map((role) => [role, balanced.roles.implementation])),
-          ...preset.roles,
-        },
-      },
+    // What the retired preset system stored: one full role map per preset, plus the two retired defaults.
+    const legacyRole = { harness: "codex", model: MODEL, effort: "high" };
+    const presets = Object.fromEntries(Array.from({ length: LEGACY_PRESET_COUNT }, (_, index) => [
+      `legacy-preset-${index}`,
+      { description: `Legacy preset ${index}. `.repeat(20), enabled: true, roles: Object.fromEntries(CATALOG_ROLES.map((role) => [role, legacyRole])) },
     ]));
-    await writeFile(configPath, `${await readFile(configPath, "utf8")}\n${stringify({ models, presets })}`);
+    const legacyKeys = [...Object.keys(presets).map((id) => `presets.${id}`), "defaults.default_preset", "defaults.auto_presets"];
+    const current = parse(await readFile(configPath, "utf8")) as { defaults: Record<string, unknown> };
+    await writeFile(configPath, stringify({
+      ...current, defaults: { ...current.defaults, default_preset: "auto", auto_presets: { fast: "legacy-preset-0" } }, models, presets,
+    }));
     await connect();
 
-    const compact = await call<CatalogResponse>("orch_catalog", { detail: "full", limit: modelCount });
-    expect(compact.isError).toBe(false);
-    expect(Buffer.byteLength(compact.text)).toBeLessThan(24_000);
-    expect(Buffer.byteLength(JSON.stringify(compact.data.presets))).toBeLessThan(8_000);
-    expect(compact.data.available_roles.toSorted()).toEqual(CATALOG_ROLES.toSorted());
-    expect(compact.data.models.length + compact.data.omitted_models).toBe(modelCount);
-    expect(Object.keys(compact.data.presets).toSorted()).toEqual(Object.keys(presets).toSorted());
-    for (const preset of Object.values(compact.data.presets)) {
-      expect(preset).toMatchObject({
-        description: expect.any(String), enabled: expect.any(Boolean), role_count: CATALOG_ROLES.length,
-      });
-      expect(preset.roles).toEqual(expect.arrayContaining(CATALOG_ROLES));
-      expect(preset.role_names).toEqual(preset.roles);
-    }
+    const full = await call<CatalogResponse>("orch_catalog", { detail: "full", limit: modelCount });
+    expect(full.isError, full.text.slice(0, 400)).toBe(false);
+    expect(Buffer.byteLength(full.text)).toBeLessThanOrEqual(24_000);
+    expect(full.data.available_roles.toSorted()).toEqual(CATALOG_ROLES.toSorted());
+    expect(full.data.models.length + full.data.omitted_models).toBe(modelCount);
+    expect(full.data).not.toHaveProperty("presets");
+    // A notice, never a warning: the old file loads and the tool says which keys it ignores.
+    expect(full.data.config_warnings).toEqual([]);
+    expect(full.data.config_deprecations).toHaveLength(1);
+    expect(full.data.config_deprecations![0]).toMatchObject({ code: "LEGACY_PRESETS_IGNORED", keys_total: legacyKeys.length });
+    expect(legacyKeys).toEqual(expect.arrayContaining(full.data.config_deprecations![0].keys));
+    expect(full.text).not.toContain("Legacy preset 0.");
 
-    const full = await call<CatalogResponse>("orch_catalog", { preset: "balanced" });
-    expect(full.isError).toBe(false);
-    expect(Object.keys(full.data.presets)).toEqual(["balanced"]);
-    expect(full.data.presets.balanced.roles).toEqual(presets.balanced.roles);
+    const brief = await call<CatalogResponse>("orch_catalog", {});
+    expect(brief.isError, brief.text.slice(0, 400)).toBe(false);
+    expect(Buffer.byteLength(brief.text)).toBeLessThanOrEqual(8_000);
+    expect(brief.data.pool.rows.length).toBeGreaterThan(0);
+    expect(brief.data).not.toHaveProperty("presets");
+    expect(brief.data.config_deprecations).toEqual([expect.objectContaining({ code: "LEGACY_PRESETS_IGNORED", keys_total: legacyKeys.length })]);
 
-    const all = await call<CatalogResponse>("orch_catalog", { detail: "full", include_preset_roles: true, limit: modelCount });
-    expect(all.isError).toBe(false);
-    expect(Object.keys(all.data.presets)).toHaveLength(presetCount);
-    expect(all.data.presets.balanced.roles).toEqual(presets.balanced.roles);
-    // The expanded presets leave no room for full model cards: the page sheds probe diagnostics and card prose instead,
-    // while the compact-preset page keeps the full cards.
-    expect(all.data).toHaveProperty("diagnostics_trimmed", expect.any(String));
-    for (const card of all.data.models) expect(card).not.toHaveProperty("strengths");
-    expect(compact.data).not.toHaveProperty("diagnostics_trimmed");
-    expect(compact.data.models[0]).toHaveProperty("strengths");
-    expect(Buffer.byteLength(all.text)).toBeLessThanOrEqual(24_000);
+    // The retired `preset` argument and the retired config keys are two separate notices; routing ignores both.
+    const plan = await call<PlanPreviewResult & { config_deprecations?: Array<{ code: string }>; deprecations?: Array<{ code: string }> }>("orch_plan_preview", {
+      cwd: directory, preset: "legacy-preset-0", subtasks: [{ id: "review", title: "Review", task_type: "review", override: { model: MODEL } }],
+    });
+    expect(plan.isError, plan.text.slice(0, 400)).toBe(false);
+    expect(plan.data.plan_id).toEqual(expect.any(String));
+    expect(plan.data.items[0]).toMatchObject({ harness: "codex", model: MODEL });
+    expect(plan.data.config_deprecations).toEqual([expect.objectContaining({ code: "LEGACY_PRESETS_IGNORED" })]);
+    expect(plan.data.deprecations).toEqual([expect.objectContaining({ code: "LEGACY_PRESET_ARGUMENT_IGNORED" })]);
   });
 
   describe("execution envelopes over stdio", () => {
@@ -897,8 +918,8 @@ else {
       await enableMockClaude();
       await connect();
       const instructions = client!.getInstructions() ?? "";
-      expect(instructions).toMatch(/CAPABILITY_MISMATCH[^\n]*DELEGATION_UNAVAILABLE/);
-      expect(instructions).toMatch(/requires[^\n]*external_read_paths/);
+      expect(instructions).toMatch(/CAPABILITY_MISMATCH \(plan-local, zero spawns, not DELEGATION_UNAVAILABLE\)/);
+      expect(instructions).toMatch(/subtasks\[\]\.requires \(\{read_scope\?, external_read_paths\?, shell\?\}\)/);
 
       const routed = await call<PlanPreviewResult>("orch_plan_preview", {
         cwd: directory,
@@ -1064,7 +1085,7 @@ else {
     const filtered = await call<CatalogResponse>("orch_catalog", { harness: "codex", limit: 1 });
     expect(filtered.data.harnesses.map((entry) => entry.harness)).toEqual(["codex"]);
     const beyond = await call<CatalogResponse>("orch_catalog", { offset: modelIds.length });
-    expect(beyond.data).toMatchObject({ models: [], omitted_models: 0 });
+    expect(beyond.data).toMatchObject({ pool: { rows: [] }, omitted_models: 0 });
   });
 
   it("matches a catalog task alias as its canonical role", async () => {
@@ -1072,9 +1093,9 @@ else {
     const canonical = await call<CatalogResponse>("orch_catalog", { include_unavailable: true, task_type: "architecture" });
     const alias = await call<CatalogResponse>("orch_catalog", { include_unavailable: true, task_type: " Planning " });
     expect(canonical.isError).toBe(false);
-    expect(canonical.data.models).not.toHaveLength(0);
+    expect(canonical.data.pool.rows).not.toHaveLength(0);
     expect(alias.isError).toBe(false);
-    expect(alias.data.models).toEqual(canonical.data.models);
+    expect(alias.data.pool.rows).toEqual(canonical.data.pool.rows);
   });
 
   it("wakes long-poll on async completion and leaves the job alive when a wait is cancelled", async () => {
@@ -1106,6 +1127,26 @@ else {
     }]);
   });
 
+  it("keeps the worker running when the host aborts a synchronous orch_run after the job was spawned", async () => {
+    await connect();
+    const controller = new AbortController();
+    const first = run("hold", { client_request_id: "first-call-dropped" }, { signal: controller.signal });
+    const rejection = expect(first).rejects.toThrow();
+    const pid = await mockPid();
+    controller.abort();
+    await rejection;
+    // A cancelled wait is not a cancelled job: once the server handled the abort, the same process is still running.
+    await client!.ping({ timeout: REQUEST_TIMEOUT });
+    await delay(300);
+    expect(isAlive(pid)).toBe(true);
+    const listed = await call<StatusResponse>("orch_status", {});
+    expect(listed.data.jobs).toMatchObject([{ status: "running" }]);
+    // The retry with the same client_request_id finds the live job instead of starting a second one.
+    await writeFile(releasePath, "");
+    const retry = await run("hold", { client_request_id: "first-call-dropped" });
+    expect(retry).toMatchObject({ isError: false, data: { status: "completed" } });
+  });
+
   it("reroutes a planned job after a verbatim quota failure and completes the replacement", async () => {
     const raw = "Error: You've hit your usage limit · resets 8pm";
     const binary = join(directory, "mock-claude.cjs");
@@ -1135,9 +1176,12 @@ else { console.log(${JSON.stringify(raw)}); process.exitCode = 1; }
     }
     const catalog = () => call<CatalogResponse>("orch_catalog", { harness: "claude" });
     expect((await catalog()).data.harnesses[0].runtime_warning).toContain(raw);
+    // The pool pick simply leaves a harness on cooldown out: there is no preset route to report as replaced, and the reason
+    // stays on the harness's catalog row (asserted above).
     const automatic = await preview();
+    expect(automatic.isError, automatic.text.slice(0, 400)).toBe(false);
     expect(automatic.data.items[0].harness).toBe("codex");
-    expect(automatic.data.warnings.join(" ")).toContain(raw);
+    expect(automatic.data.items[0].harness_ready).toBe(true);
     const replacement = await preview({ exclude_harnesses: ["claude"] });
     expect(replacement.data.items[0].harness).toBe("codex");
     expect(await launch(replacement.data)).toMatchObject({ data: { status: "completed", result: { summary: expect.stringContaining("mock answer") } } });
@@ -1211,13 +1255,14 @@ else { console.log(${JSON.stringify(raw)}); process.exitCode = 1; }
     await connect();
     const preview = await call<PlanPreviewResult & { ignored_arguments?: string[] }>("orch_plan_preview", {
       cwd: directory, exclude_harnesses: ["codex"],
-      // The misplaced top-level `harness` inside the subtask must be reported, not dropped silently.
-      subtasks: [{ id: "a", title: "Hold", task_type: "review", override: { model: MODEL }, harness: "codex" }],
+      // `harness` on the subtask is a declared key (the same explicit route as override.harness); an invented key is still reported.
+      subtasks: [{ id: "a", title: "Hold", task_type: "review", override: { model: MODEL }, harness: "codex", vendor_family: "openai" }],
     });
     expect(preview).toMatchObject({ isError: false, data: {
       launchable: true, exclude_harnesses: ["codex"], explicit_models: [MODEL],
-      ignored_arguments: ['subtasks[0].harness (did you mean "override.harness"?)'],
+      ignored_arguments: ["subtasks[0].vendor_family"],
     } });
+    expect(preview.data.items[0]).toMatchObject({ harness: "codex", model: MODEL });
     const timedOut = await call<JobRecord>("orch_run", {
       plan_id: preview.data.plan_id, subtask_id: "a", cwd: directory, prompt: "hold", timeout_sec: 1,
     });
@@ -1312,10 +1357,14 @@ else { console.log(${JSON.stringify(raw)}); process.exitCode = 1; }
 
   it("returns structured planning and admission errors and retains failed job IDs", async () => {
     await connect();
-    const plan = await call<{ error: StructuredError }>("orch_plan_preview", {
+    // The retired `preset` argument is accepted and ignored, even when it names a preset that never existed.
+    const plan = await call<PlanPreviewResult & { deprecations?: Array<{ code: string; keys: string[] }> }>("orch_plan_preview", {
       preset: "missing", subtasks: [{ id: "a", title: "A", task_type: "review" }],
     });
-    expect(plan).toMatchObject({ isError: true, data: { error: { code: "PLAN_NOT_FOUND" } } });
+    expect(plan).toMatchObject({ isError: false, data: {
+      plan_id: expect.any(String), deprecations: [{ code: "LEGACY_PRESET_ARGUMENT_IGNORED", keys: ["preset"] }],
+    } });
+    expect(plan.data).not.toHaveProperty("config_deprecations");
     const empty = await call<{ error: StructuredError }>("orch_plan_preview", { subtasks: [] });
     expect(empty).toMatchObject({ isError: true, data: { error: { code: "INVALID_INPUT", details: {
       missing: ["subtasks"], example: { subtasks: [expect.objectContaining({ id: expect.any(String), task_type: expect.any(String) })] },
@@ -1351,7 +1400,7 @@ else { console.log(${JSON.stringify(raw)}); process.exitCode = 1; }
       detail: null, search: "", task_type: null, preset: " ", include_preset_roles: "false", harness: "", tier: null,
       include_unavailable: "false", refresh_health: "false", limit: "2", offset: null,
     });
-    expect(catalog).toMatchObject({ isError: false, data: { models: [expect.anything(), expect.anything()] } });
+    expect(catalog).toMatchObject({ isError: false, data: { pool: { rows: [expect.anything(), expect.anything()] } } });
     expect(catalog.data.harnesses.map((entry) => entry.harness)).toEqual(["codex"]);
 
     const plan = await call<PlanPreviewResult>("orch_plan_preview", {
@@ -1667,6 +1716,73 @@ describe("orch_status hold calibration over in-memory MCP", () => {
     await vi.advanceTimersByTimeAsync(learnedCap);
     expect(await next).toMatchObject({ wake_reason: "deadline", held_ms: learnedCap });
     expect(waitDetailed.mock.calls[1][0].waitMs).toBe(learnedCap);
+  });
+
+  async function orchRun(args: Record<string, unknown>, options: RequestOptions = {}) {
+    return client.callTool({ name: "orch_run", arguments: { prompt: "p", cwd: ROOT, model: MODEL, ...args } }, undefined, { timeout: 600_000, ...options });
+  }
+
+  it("never gives orch_run the status cap a progress token ramped, because orch_run sends no progress heartbeat", async () => {
+    // Two orch_status holds with progress ramp the status cap to its third step.
+    let args: Record<string, unknown> = waitArgs;
+    for (const cap of [initialCap, 90_000]) {
+      const pending = hold(args, { onprogress() {} });
+      await vi.advanceTimersByTimeAsync(cap);
+      args = (await pending).next!.args;
+    }
+    const run = vi.spyOn(runner, "run").mockResolvedValue(liveJob);
+    for (const options of [{ onprogress() {} }, {}]) {
+      run.mockClear();
+      expect((await orchRun({}, options)).isError).toBeFalsy();
+      expect(run.mock.calls[0][0].wait_ms, JSON.stringify(Object.keys(options))).toBe(initialCap);
+    }
+    // An explicit wait_ms below the cap still wins; one above it is lowered to the same cap.
+    run.mockClear();
+    await orchRun({ wait_ms: 600_000 }, { onprogress() {} });
+    expect(run.mock.calls[0][0].wait_ms).toBe(initialCap);
+  });
+
+  it("holds a replayed orch_run under the same cap and learns a shorter one when the host drops that wait", async () => {
+    const run = vi.spyOn(runner, "run").mockResolvedValue(liveJob);
+    const replayArgs = { client_request_id: "replay-1", wait_ms: 600_000 };
+    expect((await orchRun(replayArgs)).isError).toBeFalsy();
+    expect(run).toHaveBeenCalledTimes(1);
+
+    const controller = new AbortController();
+    const replay = orchRun(replayArgs, { signal: controller.signal });
+    const rejected = expect(replay).rejects.toThrow("host stopped waiting");
+    await vi.advanceTimersByTimeAsync(hostLimit);
+    controller.abort(new Error("host stopped waiting"));
+    await rejected;
+    // The replay answered from the ledger (no second run), waited under the one deadline, and its drop lowered the cap.
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(waitDetailed.mock.calls[0][0]).toMatchObject({ waitMs: initialCap });
+    const next = hold();
+    await vi.advanceTimersByTimeAsync(learnedCap);
+    expect(await next).toMatchObject({ wake_reason: "deadline", held_ms: learnedCap });
+    expect(waitDetailed.mock.calls[1][0].waitMs).toBe(learnedCap);
+
+    // The learned cap bounds the next orch_run too.
+    run.mockClear();
+    await orchRun({ client_request_id: "after-learning" });
+    expect(run.mock.calls[0][0].wait_ms).toBe(learnedCap);
+  });
+
+  it("learns a shorter cap when the host drops a first orch_run wait, and tells the runner to keep the live job", async () => {
+    const run = vi.spyOn(runner, "run").mockImplementation(({ signal }) => new Promise<JobRecord>((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    }));
+    const controller = new AbortController();
+    const pending = orchRun({}, { signal: controller.signal });
+    const rejected = expect(pending).rejects.toThrow("host stopped waiting");
+    await vi.advanceTimersByTimeAsync(hostLimit);
+    controller.abort(new Error("host stopped waiting"));
+    await rejected;
+    expect(run.mock.calls[0][0]).toMatchObject({ detachOnAbort: true, wait_ms: initialCap });
+
+    const next = hold();
+    await vi.advanceTimersByTimeAsync(learnedCap);
+    expect(await next).toMatchObject({ held_ms: learnedCap });
   });
 
   it("ramps every continuation with progress and retains the conservative tokenless ceiling", async () => {

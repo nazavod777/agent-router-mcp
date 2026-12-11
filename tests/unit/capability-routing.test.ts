@@ -85,7 +85,9 @@ describe("capability-aware planner routing", () => {
     expect(item.blocked_reason).toBeUndefined();
     expect(plan.launchable).toBe(true);
     expect(plan.blocked_reason).toBeUndefined();
-    expect(item.warnings.some((warning) => /Role codebase_qa in preset balanced .* cannot serve the subtask's requires/.test(warning))).toBe(true);
+    // The pool only offers capable candidates, so a requires-driven pick needs no "preset cannot serve" explanation.
+    expect(item.selection_source).toBe("pool");
+    expect(item.warnings.some((warning) => /preset/i.test(warning))).toBe(false);
   });
 
   it("routes external_read_paths to a host-readable harness and stores the canonical absolute path", () => {

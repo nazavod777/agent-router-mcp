@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ConfigManager, type ConfigSnapshot } from "../../src/config/resolver.js";
-import { inferVendorFamily } from "../../src/roles/registry.js";
+import { effortRank } from "../../src/planner/admission.js";
+import { ROLES, inferVendorFamily } from "../../src/roles/registry.js";
 import {
   COMPLEXITY_EXEMPT_ROLES, DEFAULT_MODEL_LATENCY, PlanPreviewError, buildPlanPreview, matchesScope, scopesOverlap, pickStrictIndependentAlternatives, suggestRuntimeAlternatives,
   type PlanPreviewItem, type PlanSubtaskInput,
@@ -355,7 +356,7 @@ describe("subtask complexity", () => {
   const route = (input: PlanSubtaskInput, cfg = config) => item(buildPlanPreview({ config: cfg, subtasks: [input] }), input.id);
 
   it("standard (or omitted) routes byte-identically to today", () => {
-    for (const role of Object.keys(config.presets.balanced.roles)) {
+    for (const role of Object.keys(ROLES)) {
       const plain = JSON.stringify(route(subtask(role)));
       expect(JSON.stringify(route(subtask(role, { complexity: "standard" })))).toBe(plain);
     }
@@ -365,38 +366,38 @@ describe("subtask complexity", () => {
     expect(planError(() => route(subtask("implementation", { complexity: "huge" as never }))).message).toMatch(/complexity must be one of fast, standard, deep/);
   });
 
-  it("uses the preset's effort_tiers route for fast and deep, recorded as a preset selection", () => {
-    const tiered = loadConfig();
-    tiered.presets.balanced.effort_tiers = {
-      implementation: { fast: { model: "claude-haiku-5-5", effort: "low" }, deep: { effort: "xhigh" } },
-    };
-    expect(route(subtask("implementation", { complexity: "fast" }), tiered)).toMatchObject({
-      model: "claude-haiku-5-5", effort: "low", selection_source: "preset",
-    });
-    expect(route(subtask("implementation", { complexity: "deep" }), tiered)).toMatchObject({
-      model: "claude-sonnet-5-5", effort: "xhigh", selection_source: "preset",
-    });
-    expect(route(subtask("implementation"), tiered)).toMatchObject({ model: "claude-sonnet-5-5", effort: "high", selection_source: "preset" });
+  it("shifts the pool pick's effort one rung for fast and deep and keeps the pool's model", () => {
+    expect(route(subtask("implementation", { complexity: "fast" }))).toMatchObject({ model: "claude-sonnet-5-5", effort: "medium", selection_source: "pool" });
+    expect(route(subtask("implementation", { complexity: "deep" }))).toMatchObject({ model: "claude-sonnet-5-5", effort: "xhigh", selection_source: "pool" });
+    expect(route(subtask("implementation"))).toMatchObject({ model: "claude-sonnet-5-5", effort: "high", selection_source: "pool" });
   });
 
-  it("falls back to a built-in effort shift without effort_tiers: fast never raises, deep never lowers", () => {
-    expect(route(subtask("implementation", { complexity: "fast" }))).toMatchObject({ model: "claude-sonnet-5-5", effort: "medium", selection_source: "fallback" });
-    expect(route(subtask("codebase_qa", { complexity: "deep" }))).toMatchObject({ model: "claude-opus-5-5", effort: "high", selection_source: "fallback" });
-    expect(route(subtask("codebase_qa", { complexity: "fast" }))).toMatchObject({ effort: "medium", selection_source: "preset" });
-    expect(route(subtask("implementation", { complexity: "deep" }))).toMatchObject({ effort: "high", selection_source: "preset" });
-    expect(route(subtask("repo_recon", { complexity: "fast" }))).toMatchObject({ effort: "low", selection_source: "preset" });
+  it("never raises effort for fast and never lowers it for deep, on any role", () => {
+    const rank = (row: PlanPreviewItem): number => effortRank(row.effort, config.models[row.model]) ?? -1;
+    for (const role of Object.keys(ROLES)) {
+      const standard = route(subtask(role));
+      const fast = route(subtask(role, { complexity: "fast" }));
+      const deep = route(subtask(role, { complexity: "deep" }));
+      expect(fast.model, role).toBe(standard.model);
+      expect(deep.model, role).toBe(standard.model);
+      expect(rank(fast), `${role} fast`).toBeLessThanOrEqual(rank(standard));
+      expect(rank(deep), `${role} deep`).toBeGreaterThanOrEqual(rank(standard));
+    }
+    // At the end of the ladder there is nothing to shift into: codebase_qa (top of its ladder) and a model whose only efforts are low/medium.
+    expect(route(subtask("codebase_qa", { complexity: "deep" })).effort).toBe(route(subtask("codebase_qa")).effort);
+    const capped = onlyModels("gpt-6.2-sol");
+    capped.models["gpt-6.2-sol"].efforts = ["low", "medium"];
+    capped.models["gpt-6.2-sol"].default_effort = "medium";
+    expect(route(subtask("implementation", { complexity: "deep" }), capped).effort).toBe("medium");
+    expect(route(subtask("implementation", { complexity: "fast" }), capped).effort).toBe("low");
   });
 
-  it("never down-tiers review, spec_review, security or judge, even with an effort_tiers entry", () => {
+  it("never down-tiers review, spec_review, security or judge, whatever the complexity says", () => {
     expect([...COMPLEXITY_EXEMPT_ROLES].sort()).toEqual(["judge", "review", "security", "spec_review"]);
-    const tiered = loadConfig();
-    tiered.presets.balanced.effort_tiers = Object.fromEntries(
-      [...COMPLEXITY_EXEMPT_ROLES].map((role) => [role, { fast: { effort: "low" }, deep: { effort: "low" } }]),
-    );
     for (const role of [...COMPLEXITY_EXEMPT_ROLES, "security_review", "spec_compliance", "blind_judge"]) {
       for (const complexity of ["fast", "deep"] as const) {
-        const plain = route(subtask(role), tiered);
-        expect(route(subtask(role, { complexity }), tiered), `${role}/${complexity}`).toMatchObject({
+        const plain = route(subtask(role));
+        expect(route(subtask(role, { complexity })), `${role}/${complexity}`).toMatchObject({
           model: plain.model, effort: plain.effort, selection_source: plain.selection_source,
         });
       }
@@ -411,95 +412,59 @@ describe("subtask complexity", () => {
       model: "claude-sonnet-5-5", effort: "xhigh", selection_source: "override",
     });
   });
-
-  it("uses the standard route and says so when a tier route cannot be used", () => {
-    const broken = loadConfig();
-    broken.presets.balanced.effort_tiers = { implementation: { fast: { model: "claude-haiku-5-5", effort: "xhigh" } } };
-    const row = route(subtask("implementation", { complexity: "fast" }), broken);
-    expect(row).toMatchObject({ model: "claude-sonnet-5-5", effort: "high", selection_source: "preset" });
-    expect(row.warnings.join(" ")).toContain("Complexity fast route of role implementation");
-  });
 });
 
 describe("complexity routing under effort overrides and unavailable routes", () => {
   const route = (config: ConfigSnapshot, subtask: PlanSubtaskInput, extra: Partial<Parameters<typeof buildPlanPreview>[0]> = {}) =>
     item(buildPlanPreview({ config, subtasks: [subtask], ...extra }), subtask.id);
   const impl = (extra: Partial<PlanSubtaskInput> = {}): PlanSubtaskInput => ({ id: "t", title: "t", task_type: "implementation", ...extra });
-  const tieredConfig = (): ConfigSnapshot => {
+
+  it("honors an effort-only override over the complexity shift, on the pool's model", () => {
     const config = loadConfig();
-    config.presets.balanced.effort_tiers = { implementation: { fast: { model: "claude-haiku-5-5", effort: "low" } } };
-    return config;
-  };
-
-  it("honors an effort-only override by keeping the standard model when the fast tier model cannot support that effort", () => {
-    const config = tieredConfig();
-    expect(config.models["claude-haiku-5-5"].efforts).not.toContain("xhigh");
-    const row = route(config, impl({ complexity: "fast", override: { effort: "xhigh" } }));
-    expect(row).toMatchObject({ model: "claude-sonnet-5-5", effort: "xhigh", selection_source: "override" });
-    // The same override that the tier model does support still takes the lighter route.
-    expect(route(config, impl({ complexity: "fast", override: { effort: "low" } }))).toMatchObject({ model: "claude-haiku-5-5", effort: "low" });
+    expect(route(config, impl({ complexity: "fast", override: { effort: "xhigh" } }))).toMatchObject({ model: "claude-sonnet-5-5", effort: "xhigh", selection_source: "override" });
+    expect(route(config, impl({ complexity: "fast", override: { effort: "low" } }))).toMatchObject({ model: "claude-sonnet-5-5", effort: "low", selection_source: "override" });
+    expect(route(config, impl({ complexity: "fast" }))).toMatchObject({ model: "claude-sonnet-5-5", effort: "medium" });
   });
 
-  it("falls back to the standard route (with its effort) when the tier model is uninstalled, never leaking the tier effort", () => {
-    const config = tieredConfig();
-    const row = route(config, impl({ complexity: "fast" }), { healthByHarness: { claude: health("claude"), codex: health("codex") } });
-    expect(row).toMatchObject({ model: "claude-haiku-5-5", effort: "low" });
-    const modelHarness = config.models["claude-haiku-5-5"].harness;
-    config.models["claude-haiku-5-5"].harness = "codex";
-    const moved = route(config, impl({ complexity: "fast" }), {
-      healthByHarness: { claude: health("claude"), codex: health("codex", { installed: false }) },
-    });
-    config.models["claude-haiku-5-5"].harness = modelHarness;
-    expect(moved.model).toBe("claude-sonnet-5-5");
-    expect(moved.effort).toBe("high");
-    expect(moved.selection_source).toBe("preset");
+  it("checks availability before the complexity shift: an offline primary's replacement shifts from its own effort", () => {
+    const config = onlyModels("claude-sonnet-5-5", "gpt-6.2-sol");
+    const offline = { claude: health("claude", { installed: false }), codex: health("codex") };
+    const ready = { claude: health("claude"), codex: health("codex") };
+    const solEffort = { fast: "low", standard: "medium", deep: "high" } as const;
+    for (const complexity of ["fast", "standard", "deep"] as const) {
+      const extra = complexity === "standard" ? {} : { complexity };
+      // Unavailable Sonnet (not installed, logged out, excluded): Sol runs at its own default shifted by the complexity, never Sonnet's.
+      for (const options of [
+        { healthByHarness: offline },
+        { healthByHarness: { ...offline, claude: health("claude", { auth_status: "unauthenticated" }) } },
+        { excludeModels: ["claude-sonnet-5-5"] },
+      ]) {
+        expect(route(config, impl(extra), options), `${complexity} ${JSON.stringify(Object.keys(options))}`).toMatchObject({
+          model: "gpt-6.2-sol", effort: solEffort[complexity], selection_source: "pool",
+        });
+      }
+    }
+    // Control: with the primary available the same request takes Sonnet and its own shifted effort.
+    expect(route(config, impl({ complexity: "fast" }), { healthByHarness: ready })).toMatchObject({ model: "claude-sonnet-5-5", effort: "medium", selection_source: "pool" });
   });
 
-  it("falls back to the standard route when the tier model is excluded or disabled", () => {
-    const excluded = route(tieredConfig(), impl({ complexity: "fast" }), { excludeModels: ["claude-haiku-5-5"] });
-    expect(excluded).toMatchObject({ model: "claude-sonnet-5-5", effort: "high", selection_source: "preset" });
-    const disabled = tieredConfig();
-    disabled.models["claude-haiku-5-5"].enabled = false;
-    expect(route(disabled, impl({ complexity: "fast" }))).toMatchObject({ model: "claude-sonnet-5-5", effort: "high", selection_source: "preset" });
-  });
-
-  it("keeps the preset role's high effort when a disabled or excluded Sonnet falls back to a catalog replacement", () => {
+  it("replaces a disabled or excluded Sonnet from the catalog at the replacement's own effort", () => {
     const disabled = loadConfig();
     disabled.models["claude-sonnet-5-5"].enabled = false;
     const excluded = loadConfig();
     for (const [config, extra] of [[disabled, {}], [excluded, { excludeModels: ["claude-sonnet-5-5"] }]] as const) {
       const row = route(config, impl(), extra);
       expect(row.model, "replacement").not.toBe("claude-sonnet-5-5");
-      expect(row.selection_source).toBe("catalog_match");
-      expect(config.models[row.model].efforts).toContain("high");
-      expect(row.effort).toBe("high");
+      expect(row.selection_source).toBe("pool");
+      expect(config.models[row.model].efforts).toContain(row.effort);
     }
   });
 
-  it("does not carry the preset effort onto a replacement that cannot support it", () => {
-    const config = loadConfig();
-    config.models["claude-sonnet-5-5"].enabled = false;
-    for (const [id, model] of Object.entries(config.models)) if (id !== "gpt-6.2-sol") model.enabled = id === "gpt-6.2-sol";
+  it("never carries another model's effort onto a replacement that cannot support it", () => {
+    const config = onlyModels("gpt-6.2-sol");
     config.models["gpt-6.2-sol"].efforts = ["low", "medium"];
     config.models["gpt-6.2-sol"].default_effort = "medium";
-    expect(route(config, impl())).toMatchObject({ model: "gpt-6.2-sol", effort: "medium", selection_source: "catalog_match" });
-  });
-
-  it("checks availability before the built-in complexity shift: an offline primary's replacement keeps the preset effort", () => {
-    const config = onlyModels("claude-sonnet-5-5", "gpt-6.2-sol");
-    expect(config.presets.balanced.effort_tiers).toBeUndefined();
-    expect(config.models["gpt-6.2-sol"].efforts).toContain("high");
-    const offline = { claude: health("claude", { installed: false }), codex: health("codex") };
-    const standard = route(config, impl(), { healthByHarness: offline });
-    expect(standard).toMatchObject({ model: "gpt-6.2-sol", effort: "high", selection_source: "catalog_match" });
-    // Fast on the unavailable Sonnet route must not leak the shifted medium onto Sol.
-    expect(route(config, impl({ complexity: "fast" }), { healthByHarness: offline })).toMatchObject({ model: "gpt-6.2-sol", effort: "high", selection_source: "catalog_match" });
-    expect(route(config, impl({ complexity: "fast" }), { healthByHarness: { ...offline, claude: health("claude", { auth_status: "unauthenticated" }) } }))
-      .toMatchObject({ model: "gpt-6.2-sol", effort: "high" });
-    expect(route(config, impl({ complexity: "fast" }), { excludeModels: ["claude-sonnet-5-5"] })).toMatchObject({ model: "gpt-6.2-sol", effort: "high" });
-    // Control: with the primary available the same request still takes the shifted route.
-    expect(route(config, impl({ complexity: "fast" }), { healthByHarness: { claude: health("claude"), codex: health("codex") } }))
-      .toMatchObject({ model: "claude-sonnet-5-5", effort: "medium", selection_source: "fallback" });
+    expect(route(config, impl())).toMatchObject({ model: "gpt-6.2-sol", effort: "medium", selection_source: "pool" });
   });
 
   it("warns about a short prompt on a deep model for an exempt role whose complexity: deep was ignored", () => {
@@ -517,19 +482,18 @@ describe("complexity routing under effort overrides and unavailable routes", () 
 });
 
 describe("selection source and fallback effort", () => {
-  it("keeps the preset role's effort when the replacement model supports it", () => {
+  it("routes around an uninstalled harness with an effort the replacement model supports", () => {
     const config = loadConfig();
     const plan = buildPlanPreview({
       config, healthByHarness: { claude: health("claude", { installed: false }), codex: health("codex") },
       subtasks: [{ id: "a", title: "Design", task_type: "architecture" }],
     });
     const row = item(plan, "a");
-    expect(row).toMatchObject({ harness: "codex", selection_source: "catalog_match" });
+    expect(row).toMatchObject({ harness: "codex", selection_source: "pool" });
     expect(config.models[row.model].efforts).toContain(row.effort);
-    expect(row.effort).toBe(config.presets.balanced.roles.architecture.effort);
   });
 
-  it("drops to the model default when the replacement does not support the role's effort", () => {
+  it("runs a replacement at its own default effort when it cannot support the role's usual effort", () => {
     const config = onlyModels("claude-haiku-5-5", "gpt-6.2-sol");
     config.models["gpt-6.2-sol"].efforts = ["low", "medium"];
     config.models["gpt-6.2-sol"].default_effort = "medium";
@@ -537,42 +501,45 @@ describe("selection source and fallback effort", () => {
       config, healthByHarness: { claude: health("claude", { installed: false }), codex: health("codex") },
       subtasks: [{ id: "a", title: "Design", task_type: "architecture" }],
     }), "a");
-    expect(row).toMatchObject({ model: "gpt-6.2-sol", effort: "medium", selection_source: "catalog_match" });
+    expect(row).toMatchObject({ model: "gpt-6.2-sol", effort: "medium", selection_source: "pool" });
   });
 
-  describe("a ready preset model that cannot honour the requested effort", () => {
-    const review = (config: ConfigSnapshot, effort: string, droid: HarnessHealth = health("droid")) => buildPlanPreview({
-      config, healthByHarness: { gemini: health("gemini"), droid },
-      subtasks: [{ id: "a", title: "Review", task_type: "review", override: { effort } }],
+  describe("a pool model that cannot honour the requested effort", () => {
+    const run = (config: ConfigSnapshot, task_type: string, effort: string) => buildPlanPreview({
+      config, healthByHarness: { gemini: health("gemini"), droid: health("droid") },
+      subtasks: [{ id: "a", title: "Work", task_type, override: { effort } }],
     });
-    const geminiReviewConfig = (): ConfigSnapshot => {
-      const config = onlyModels("gemini-cli-4-argon", "droid-default");
-      config.presets.balanced.roles.review = { harness: "gemini", model: "gemini-cli-4-argon", effort: "default" };
-      return config;
-    };
+    const geminiConfig = (): ConfigSnapshot => onlyModels("gemini-cli-4-argon", "droid-default");
 
     it("keeps searching for a ready model that supports the effort instead of failing with MODEL_UNSUPPORTED", () => {
-      const config = geminiReviewConfig();
+      const config = geminiConfig();
       expect(config.models["gemini-cli-4-argon"].efforts).toEqual(["default"]);
-      const row = item(review(config, "high"), "a");
+      const row = item(run(config, "codebase_qa", "high"), "a");
       expect(row).toMatchObject({ harness: "droid", model: "droid-default", effort: "high", selection_source: "override" });
-      expect(row.warnings.join(" ")).toContain("gemini-cli-4-argon");
     });
 
-    it("still keeps the preset model when it supports the effort", () => {
-      expect(item(review(geminiReviewConfig(), "default"), "a")).toMatchObject({ model: "gemini-cli-4-argon", effort: "default" });
+    it("still uses the model that supports the pinned effort", () => {
+      expect(item(run(geminiConfig(), "codebase_qa", "default"), "a")).toMatchObject({ model: "gemini-cli-4-argon", effort: "default" });
     });
 
-    it("still reports the unsupported effort when no ready model can honour it", () => {
-      const error = planError(() => review(geminiReviewConfig(), "high", health("droid", { installed: false })));
+    it("still reports the unsupported effort when no enabled model can honour it", () => {
+      const error = planError(() => run(onlyModels("gemini-cli-4-argon"), "codebase_qa", "high"));
       expect(error.structured.code).toBe("MODEL_UNSUPPORTED");
       expect(error.structured.details).toMatchObject({ model: "gemini-cli-4-argon", effort: "high" });
+    });
+
+    it("shows the real blocker, not an unsupported effort, when the role floor leaves the pool empty", () => {
+      // Both models sit below the review role's floor, so the pool is empty: the row names the floor on the model that supports the effort.
+      const row = item(run(geminiConfig(), "review", "high"), "a");
+      expect(row).toMatchObject({ model: "droid-default", effort: "high", launchable: false, blocked_reason: "CAPABILITY_MISMATCH" });
+      expect(row.missing_capabilities?.join(" ")).toContain("role_floor:");
     });
   });
 
   it("records a selection_source on every planned item", () => {
     const plan = buildPlanPreview({ config: loadConfig(), workflow: spec("two_stage_review", { tier: "high_stakes" }) });
-    expect(plan.items.every((entry) => ["override", "preset", "catalog_match", "fallback"].includes(entry.selection_source))).toBe(true);
+    expect(plan.items.every((entry) => ["override", "route", "pool"].includes(entry.selection_source))).toBe(true);
+    expect(plan.items.every((entry) => entry.selection_source === "pool")).toBe(true);
   });
 });
 
@@ -785,7 +752,7 @@ describe("prospective review slicing advisory", () => {
 });
 
 describe("warn-only preview hints", () => {
-  it("warns when an overridden role omits effort and inherits a high or xhigh model default", () => {
+  it("no longer warns about an inherited effort: a model-only override runs at the pool's effort for that model and role", () => {
     const config = loadConfig();
     const plan = buildPlanPreview({
       config, subtasks: [
@@ -795,16 +762,16 @@ describe("warn-only preview hints", () => {
         { id: "mild", title: "x", task_type: "implementation", override: { model: "gpt-6.2-sol" } },
       ],
     });
-    const inherited = item(plan, "inherit");
-    expect(inherited.effort).toBe("xhigh");
-    expect(inherited.warnings.find((warning) => warning.startsWith("inherited_effort — "))).toContain("preset's high");
-    for (const id of ["pinned", "same", "mild"]) {
-      expect(item(plan, id).warnings.some((warning) => warning.startsWith("inherited_effort"))).toBe(false);
+    expect(item(plan, "inherit")).toMatchObject({ effort: "xhigh", selection_source: "override" });
+    expect(item(plan, "pinned").effort).toBe("high");
+    expect(item(plan, "same").effort).toBe("high");
+    for (const entry of plan.items) {
+      expect(entry.warnings.some((warning) => warning.startsWith("inherited_effort")), entry.id).toBe(false);
     }
     expect(plan.launchable).toBe(true);
   });
 
-  it("ships built-in latency baselines for the core models, in code, without touching the catalog or any preset", () => {
+  it("ships built-in latency baselines for the core models, in code, without touching the catalog", () => {
     const config = loadConfig();
     expect(config.latency).toBeUndefined();
     for (const id of ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"]) {
@@ -813,8 +780,10 @@ describe("warn-only preview hints", () => {
       expect(hint.readonly_p50_sec).toBeLessThanOrEqual(hint.readonly_p90_sec!);
       expect(hint.write_p50_sec).toBeLessThanOrEqual(hint.write_p90_sec!);
     }
-    expect(config.presets.balanced.roles.implementation).toEqual({ harness: "claude", model: "claude-sonnet-5-5", effort: "high" });
-    expect(config.presets.balanced.roles.review.effort).toBe("high");
+    // The baselines cover the models the pool actually routes the core write role to.
+    const implementation = buildPlanPreview({ config, subtasks: [{ id: "impl", title: "Implement", task_type: "implementation" }] }).items[0];
+    expect(implementation).toMatchObject({ harness: "claude", model: "claude-sonnet-5-5", effort: "high", selection_source: "pool" });
+    expect(DEFAULT_MODEL_LATENCY[implementation.model]).toBeDefined();
   });
 
   it("reports wave_floor_p50 per wave naming the slowest subtask, and warns when it is 2x the wave median", () => {
@@ -865,7 +834,8 @@ describe("warn-only preview hints", () => {
     const config = loadConfig();
     const base: PlanSubtaskInput = { id: "w", title: "w", task_type: "deep_refactor", mode: "write", prompt: "Rename the helper." };
     const warned = item(buildPlanPreview({ config, subtasks: [base] }), "w");
-    expect(warned.warnings.find((warning) => warning.startsWith("deep_model_short_prompt — "))).toContain("claude-opus-5-5");
+    expect(config.models[warned.model].tier).toBe("deep");
+    expect(warned.warnings.find((warning) => warning.startsWith("deep_model_short_prompt — "))).toContain(warned.model);
     const confirmed = item(buildPlanPreview({ config, subtasks: [{ ...base, complexity: "deep" }] }), "w");
     expect(confirmed.warnings.some((warning) => warning.startsWith("deep_model_short_prompt"))).toBe(false);
     const long = item(buildPlanPreview({ config, subtasks: [{ ...base, prompt: "x".repeat(1_500) }] }), "w");
@@ -977,54 +947,60 @@ describe("unified review independence (initial review and its delta re-review)",
     expect(item(plan, "unified_review_r2")).toMatchObject({ model: "claude-opus-5-5", launchable: false, blocked_reason: "CAPABILITY_MISMATCH" });
   });
 
-  it("searches for a ready independent reviewer when the preset model's harness has no health record at all", () => {
+  it("searches for a ready independent reviewer when the pool's first choice has no health record at all", () => {
     const config = loadConfig();
-    const ready = { claude: health("claude"), gemini: health("gemini") };
+    // Gemini's models sit below the review role's quality floor, so the independent reviewer must come from a floor-meeting harness.
+    const ready = { claude: health("claude"), dsh: health("dsh") };
     // Control: an explicitly uninstalled Codex is skipped and the review lands on a ready independent harness.
     const control = buildPlanPreview({ config, workflow: unifiedWorkflow("implementation"), healthByHarness: { ...ready, codex: health("codex", { installed: false }) } });
     const controlReview = item(control, "unified_review");
     expect(controlReview.launchable).toBeUndefined();
-    expect(controlReview.harness).toBe("gemini");
+    expect(controlReview.harness).toBe("dsh");
     // A missing record is just as unavailable as installed: false.
     const plan = buildPlanPreview({ config, workflow: unifiedWorkflow("implementation"), healthByHarness: ready });
     const review = item(plan, "unified_review");
-    expect(review.harness).toBe("gemini");
+    expect(review.harness).toBe("dsh");
     expect(review.launchable).toBeUndefined();
     expect(vendorOf(config, plan, "unified_review")).not.toBe(vendorOf(config, plan, "author"));
     expect(plan.launchable).toBe(true);
   });
 
   it("keeps searching past a ready harness that lacks the requested effort until a compatible independent reviewer is found", () => {
-    const config = loadConfig();
+    // Codex's Sol would win the independent review on its own, but this catalog's Sol tops out at medium.
+    const config = onlyModels("claude-opus-5-5", "claude-sonnet-5-5", "gpt-6.2-sol", "deepseek-v4-pro");
+    config.models["gpt-6.2-sol"].efforts = ["low", "medium"];
+    config.models["gpt-6.2-sol"].default_effort = "medium";
     const delta = buildDeltaReviewSubtasks({ repair_id: "author", prior_review_ids: ["unified_review"], round: 2, review_mode: "unified" });
     const withEffort = delta.map((node) => node.id === "unified_review_r2" ? { ...node, override: { effort: "high" } } : node);
-    const droid = { claude: health("claude"), droid: health("droid") };
-    // Control: Claude + Droid ready, Codex omitted -> Droid.
-    const control = buildPlanPreview({ config, workflow: unifiedWorkflow("implementation"), subtasks: withEffort, healthByHarness: droid });
-    expect(item(control, "unified_review_r2")).toMatchObject({ harness: "droid", effort: "high" });
-    expect(item(control, "unified_review_r2").launchable).toBeUndefined();
-    // Gemini only supports the default effort: it is skipped, not a dead end.
-    const plan = buildPlanPreview({
-      config, workflow: unifiedWorkflow("implementation"), subtasks: withEffort,
-      healthByHarness: { claude: health("claude"), gemini: health("gemini"), droid: health("droid") },
-    });
+    const ready = { claude: health("claude"), codex: health("codex"), dsh: health("dsh") };
+    // Control: without a pinned effort the pool keeps Sol.
+    const control = buildPlanPreview({ config, workflow: unifiedWorkflow("implementation"), subtasks: delta, healthByHarness: ready });
+    expect(item(control, "unified_review_r2")).toMatchObject({ harness: "codex", model: "gpt-6.2-sol" });
+    // Sol cannot run high: it is skipped, not a dead end.
+    const plan = buildPlanPreview({ config, workflow: unifiedWorkflow("implementation"), subtasks: withEffort, healthByHarness: ready });
     const review = item(plan, "unified_review_r2");
-    expect(review).toMatchObject({ harness: "droid", effort: "high" });
+    expect(review).toMatchObject({ harness: "dsh", model: "deepseek-v4-pro", effort: "high" });
     expect(review.launchable).toBeUndefined();
     expect(vendorOf(config, plan, "unified_review_r2")).not.toBe(vendorOf(config, plan, "author"));
     expect(plan.launchable).toBe(true);
+    // With no ready independent model that supports the effort, the unsupported effort is still reported.
+    const error = planError(() => buildPlanPreview({
+      config, workflow: unifiedWorkflow("implementation"), subtasks: withEffort, healthByHarness: { claude: health("claude"), codex: health("codex") },
+    }));
+    expect(error.structured.code).toBe("MODEL_UNSUPPORTED");
   });
 
   it("marks a unified review unlaunchable when the full catalog has only Claude installed and no independent ready reviewer exists", () => {
     const config = loadConfig();
-    for (const [healthByHarness, expectedReason] of [
-      [{ claude: health("claude") }, "reviewer_route: not installed or not authenticated"],
-      [{ claude: health("claude"), codex: health("codex", { installed: false }) }, "independent_reviewer: not anthropic"],
-    ] as const) {
+    // A harness with no probe record and one that is not installed are the same dead end: the pool holds no independent model.
+    for (const healthByHarness of [
+      { claude: health("claude") },
+      { claude: health("claude"), codex: health("codex", { installed: false }) },
+    ]) {
       const plan = buildPlanPreview({ config, workflow: unifiedWorkflow("implementation"), healthByHarness });
       const review = item(plan, "unified_review");
       expect(review, JSON.stringify(Object.keys(healthByHarness))).toMatchObject({ launchable: false, blocked_reason: "CAPABILITY_MISMATCH" });
-      expect(review.missing_capabilities?.join(" ")).toContain(expectedReason);
+      expect(review.missing_capabilities?.join(" ")).toContain("independent_reviewer: not anthropic");
       expect(review.warnings.some((warning) => warning.startsWith("unified review blocked"))).toBe(true);
       expect(plan).toMatchObject({ launchable: false, blocked_reason: "CAPABILITY_MISMATCH" });
       expect(item(plan, "author").launchable).toBeUndefined();

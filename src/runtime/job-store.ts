@@ -887,6 +887,7 @@ function compactMetaRecord(record: JobRecord, fieldBytes: number, detailed: bool
     warnings: ["meta.json was reduced to its identity and decision to stay under its size bound; see the job's log files."],
     ...(record.role !== undefined ? { role: short(record.role) } : {}),
     ...(record.plan_id !== undefined ? { plan_id: short(record.plan_id) } : {}),
+    ...(typeof record.plan_governed === "boolean" ? { plan_governed: record.plan_governed } : {}),
     ...(record.subtask_id !== undefined ? { subtask_id: short(record.subtask_id) } : {}),
     ...(record.context_id !== undefined ? { context_id: short(record.context_id) } : {}),
     ...(detailed && record.label !== undefined ? { label: cutUtf8(record.label, MAX_POINTER_FIELD_CHARS).text } : {}),
@@ -1270,14 +1271,23 @@ export class JobStore {
    * (default 50). Offloaded structured output stays summarized here (see `readStoredJobMeta`).
    */
   async listStoredJobs(limit = DEFAULT_LIST_LIMIT): Promise<StoredJob[]> {
-    const max = Math.max(1, cappedInteger(limit, MAX_LIST_LIMIT));
+    return (await this.listStoredJobsWithMeta({ limit })).jobs;
+  }
+
+  /**
+   * `listStoredJobs`, plus whether the directory scan hit its cap: `scan_truncated` is true when more than `MAX_LIST_SCAN` job
+   * directories exist, so older ones were never read. It is decided before metadata is filtered and before `limit` applies, so a
+   * caller that got fewer than `limit` readable records can still tell that the history is incomplete.
+   */
+  async listStoredJobsWithMeta(options: { limit?: number } = {}): Promise<{ jobs: StoredJob[]; scan_truncated: boolean }> {
+    const max = Math.max(1, cappedInteger(options.limit ?? DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT));
     let entries: Dirent[];
     let canonicalRuns: string;
     try {
       entries = await readdir(this.runsDir, { withFileTypes: true });
       canonicalRuns = await this.canonicalRunsDir();
     } catch (error) {
-      if (isMissingPath(error)) return [];
+      if (isMissingPath(error)) return { jobs: [], scan_truncated: false };
       throw error;
     }
     const dated: Array<{ job_id: string; dir: string; mtimeMs: number }> = [];
@@ -1296,7 +1306,7 @@ export class JobStore {
       const meta = await readMeta(candidate.dir, join(canonicalRuns, candidate.job_id));
       if (meta) insertNewest(jobs, { ...candidate, meta }, max);
     }
-    return jobs;
+    return { jobs, scan_truncated: dated.length > MAX_LIST_SCAN };
   }
 
   async saveResult(jobId: string, text: string): Promise<void> {

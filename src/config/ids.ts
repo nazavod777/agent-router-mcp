@@ -1,5 +1,5 @@
 /**
- * The single creation policy for harness, model, preset, and alias IDs. Writer, CLI, settings server, and UI share it.
+ * The single creation policy for harness, model, and alias IDs. Writer, CLI, settings server, and UI share it.
  * It applies to NEW IDs only: an ID that already exists in the catalog or the user file stays editable and deletable.
  */
 

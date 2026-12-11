@@ -7,27 +7,42 @@ import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { stringify } from "smol-toml";
+import { ROLES } from "../roles/registry.js";
 import { assertValidEntityId } from "./ids.js";
-import { HARNESS_UNSETTABLE_FIELDS, MODEL_UNSETTABLE_FIELDS } from "./schema.js";
+import { HARNESS_UNSETTABLE_FIELDS, MODEL_UNSETTABLE_FIELDS, ROLE_UNSETTABLE_FIELDS } from "./schema.js";
 import {
   ConfigManager,
+  LEGACY_PRESET_DEFAULTS_KEYS,
   computeConfigRevision,
   computeEntityHash,
+  hasLegacyPresetKeys,
   parseDefaultCatalog,
+  parseUserConfig,
   parseUserOverrides,
   quarantineFailure,
   readOptionalConfig,
   resolveConfig,
   resolveModelAlias,
 } from "./resolver.js";
-import type { ConfigSnapshot } from "./resolver.js";
-import type { Catalog, ConfigOverrides, DefaultsPatch, HarnessPatch, ModelPatch, PresetPatch } from "./schema.js";
+import type { ConfigSnapshot, LegacyPresetTables } from "./resolver.js";
+import type { Catalog, ConfigOverrides, DefaultsPatch, HarnessPatch, ModelPatch, RolePatch } from "./schema.js";
 
 type Table = Record<string, unknown>;
-type EntitySection = "harnesses" | "models" | "presets";
-export type ConfigSection = "defaults" | "aliases" | EntitySection;
-/** Returning "unchanged" means the file must not be rewritten at all (not even re-formatted). */
-type Mutation = (overrides: ConfigOverrides, base: Catalog) => void | "unchanged";
+type EntitySection = "harnesses" | "models";
+/** Sections whose entries are sparse tables keyed by ID: the entities plus the `[roles.<role>]` tables. */
+type TableSection = EntitySection | "roles";
+export type ConfigSection = "defaults" | "aliases" | TableSection;
+/**
+ * Edits the active overrides in place. `legacy` holds the retired preset keys of the file: they are written back as they are
+ * unless the mutation removes them. Returning "unchanged" means the file must not be rewritten at all (not even re-formatted).
+ */
+type Mutation = (overrides: ConfigOverrides, base: Catalog, legacy: LegacyPresetTables) => void | "unchanged";
+
+/** What `resetLegacyPresets` did: the keys it removed (`[]` when the file had none and was left untouched). */
+export interface ResetLegacyPresetsResult {
+  snapshot: ConfigSnapshot;
+  removed: string[];
+}
 
 /** A batch for one atomic model import: new custom models plus existing models to switch on. */
 export interface ImportModelBatch {
@@ -314,25 +329,11 @@ function findNull(value: unknown, path: string): string | undefined {
 
 /**
  * Rejects a `null` anywhere in a patch before it is merged or serialized: it would be dropped without a trace, and a safety
- * setting (for example `allow_unsandboxed_write = false`) would quietly revert to the built-in value. The one exception is
- * `presets.<id>.roles.<role> = null`, which deletes a preset role on purpose.
+ * setting (for example `allow_unsandboxed_write = false`) would quietly revert to the built-in value.
  */
 function assertNoNull(patch: unknown, path: string): void {
-  if (!isTable(patch)) {
-    if (patch === null) throw new Error(nullMessage(path));
-    return;
-  }
-  for (const [key, value] of Object.entries(patch)) {
-    if (path.startsWith("presets.") && key === "roles" && isTable(value)) {
-      for (const [role, roleValue] of Object.entries(value)) {
-        const found = roleValue === null ? undefined : findNull(roleValue, `${path}.roles.${role}`);
-        if (found !== undefined) throw new Error(nullMessage(found));
-      }
-      continue;
-    }
-    const found = findNull(value, `${path}.${key}`);
-    if (found !== undefined) throw new Error(nullMessage(found));
-  }
+  const found = findNull(patch, path);
+  if (found !== undefined) throw new Error(nullMessage(found));
 }
 
 function nullMessage(path: string): string {
@@ -340,56 +341,39 @@ function nullMessage(path: string): string {
     "_unset to clear it, or reset it to its built-in value.";
 }
 
+const UNSETTABLE_FIELDS: Readonly<Record<TableSection, readonly string[]>> = {
+  harnesses: HARNESS_UNSETTABLE_FIELDS,
+  models: MODEL_UNSETTABLE_FIELDS,
+  roles: ROLE_UNSETTABLE_FIELDS,
+};
+
 /** `_unset` must be an array of known, clearable field names; anything else is an error instead of being dropped. */
-function assertValidUnset(section: EntitySection, id: string, unset: unknown): void {
+function assertValidUnset(section: TableSection, id: string, unset: unknown): void {
   if (unset === undefined) return;
-  if (!Array.isArray(unset)) throw new Error(`_unset must be a JSON array of field names, for example ["profile"]`);
-  const allowed: readonly string[] = section === "harnesses" ? HARNESS_UNSETTABLE_FIELDS : section === "models" ? MODEL_UNSETTABLE_FIELDS : [];
+  if (!Array.isArray(unset)) throw new Error(`_unset must be a JSON array of field names, for example ["${UNSETTABLE_FIELDS[section][0]}"]`);
+  const allowed = UNSETTABLE_FIELDS[section];
   for (const entry of unset) {
     if (typeof entry !== "string") {
       throw new Error(`_unset for ${section}.${id} must contain only field names (strings), got ${entry === null ? "null" : typeof entry}`);
     }
     if (!allowed.includes(entry)) {
-      throw new Error(`_unset for ${section}.${id} cannot clear ${JSON.stringify(entry)}; ${
-        allowed.length > 0 ? `clearable fields: ${allowed.join(", ")}` : `${section} have no clearable fields`}`);
+      throw new Error(`_unset for ${section}.${id} cannot clear ${JSON.stringify(entry)}; clearable fields: ${allowed.join(", ")}`);
     }
   }
 }
 
-function assertValidEntityPatch(section: EntitySection, id: string, patch: unknown): void {
+function assertValidEntityPatch(section: TableSection, id: string, patch: unknown): void {
   assertNoNull(patch, `${section}.${id}`);
   if (isTable(patch)) assertValidUnset(section, id, patch._unset);
 }
 
-function mergeRolePatch(previous: Table, patch: Table): Table {
-  const changes = Object.entries(defined(patch)).map(([name, role]) => {
-    if (role === null || (isTable(role) && Object.keys(defined(role)).length === 0)) return [name, {}];
-    const existing = ownValue(previous, name);
-    return [name, isTable(role) ? { ...(isTable(existing) ? existing : {}), ...defined(role) } : role];
-  });
-  return { ...previous, ...Object.fromEntries(changes) };
-}
-
 function sparsePatch(candidate: Table, base: Table): Table {
-  const patch: Table = Object.fromEntries(Object.entries(candidate).filter(([key, value]) =>
+  return Object.fromEntries(Object.entries(candidate).filter(([key, value]) =>
     key !== "_base_hash" && !isDeepStrictEqual(value, ownValue(base, key)),
   ));
-
-  if (isTable(patch.roles) && isTable(base.roles)) {
-    const roles = Object.entries(patch.roles).flatMap(([name, role]) => {
-      const inherited = ownValue(base.roles as Table, name);
-      if (!isTable(role)) return [[name, role]];
-      if (Object.keys(role).length === 0) return inherited === undefined ? [] : [[name, role]];
-      const differences = isTable(inherited) ? sparsePatch(role, inherited) : role;
-      return Object.keys(differences).length === 0 ? [] : [[name, differences]];
-    });
-    if (roles.length === 0) delete patch.roles;
-    else patch.roles = Object.fromEntries(roles);
-  }
-  return patch;
 }
 
-function setEntity(overrides: ConfigOverrides, section: EntitySection, id: string, entity: Table): void {
+function setEntity(overrides: ConfigOverrides, section: TableSection, id: string, entity: Table): void {
   const entries = { ...overrides[section] };
   if (Object.keys(entity).length === 0) delete entries[id];
   else Object.defineProperty(entries, id, { value: entity, enumerable: true });
@@ -413,20 +397,19 @@ function stringList(value: unknown): string[] {
  * Merges a patch into the user's sparse entry for one entity. `_unset` in the patch clears fields (so an inherited optional
  * value can be removed); setting a field again takes it off the clear list.
  */
-function applyUpsert(overrides: ConfigOverrides, base: Catalog, section: EntitySection, id: string, patch: Table): void {
+function applyUpsert(overrides: ConfigOverrides, base: Catalog, section: TableSection, id: string, patch: Table): void {
   // A malformed entity (not a table) is replaced outright: saving a valid entity is how it gets repaired.
   const stored = ownValue<unknown>(overrides[section], id);
   const existing = isTable(stored) ? stored : undefined;
   const inherited = ownValue<Table>(base[section], id);
-  if (!inherited && existing === undefined) assertValidEntityId(id);
+  // A role table is keyed by a canonical role, never by a new ID of the user's choosing.
+  if (section === "roles") assertCanonicalRole(id);
+  else if (!inherited && existing === undefined) assertValidEntityId(id);
 
   assertValidEntityPatch(section, id, patch);
   const { _unset: unsetPatch, ...fields } = defined(patch);
   const previous = existing ?? {};
   const candidate: Table = { ...previous, ...fields };
-  if (section === "presets" && isTable(patch.roles)) {
-    candidate.roles = mergeRolePatch(isTable(previous.roles) ? previous.roles : {}, patch.roles);
-  }
 
   const cleared = new Set([...stringList(previous._unset).filter((name) => !Object.hasOwn(fields, name)), ...stringList(unsetPatch)]);
   for (const name of cleared) delete candidate[name];
@@ -437,12 +420,35 @@ function applyUpsert(overrides: ConfigOverrides, base: Catalog, section: EntityS
     // Only a field the built-in actually has can be cleared; for anything else there is nothing to remember.
     const unset = [...cleared].filter((name) => Object.hasOwn(inherited, name));
     if (unset.length > 0) sparse._unset = unset;
-    if (Object.keys(sparse).length > 0) sparse._base_hash = computeEntityHash(inherited);
+    // Role tables carry no `_base_hash`: their schema is strict and has no "default changed" marker.
+    if (section !== "roles" && Object.keys(sparse).length > 0) sparse._base_hash = computeEntityHash(inherited);
     setEntity(overrides, section, id, sparse);
   } else {
     delete candidate._base_hash;
     setEntity(overrides, section, id, candidate);
   }
+}
+
+function assertCanonicalRole(role: string): void {
+  if (!Object.hasOwn(ROLES, role)) throw new Error(`roles.${role} is not a canonical role; use one of ${Object.keys(ROLES).join(", ")}`);
+}
+
+/** The file content to write: the active overrides with the retired preset keys put back where they were. */
+function serializeUserConfig(overrides: ConfigOverrides, legacy: LegacyPresetTables): string {
+  const content: Table = { ...overrides, schema_version: 1 };
+  const legacyDefaults = legacy.defaults ?? {};
+  if (Object.keys(legacyDefaults).length > 0) content.defaults = { ...overrides.defaults, ...legacyDefaults };
+  // The table is passed on as the same object, so every key the parser produced survives the round trip.
+  if (Object.hasOwn(legacy, "presets")) content.presets = legacy.presets;
+  return stringify(content);
+}
+
+/** The retired preset keys held in `legacy`, as the paths they have in the file. */
+function legacyKeyNames(legacy: LegacyPresetTables): string[] {
+  return [
+    ...(Object.hasOwn(legacy, "presets") ? ["presets"] : []),
+    ...Object.keys(legacy.defaults ?? {}).map((key) => `defaults.${key}`),
+  ];
 }
 
 /**
@@ -486,7 +492,12 @@ export class ConfigWriter {
       const next = sparsePatch({ ...overrides.defaults, ...defined(patch) }, base.defaults);
       if (Object.keys(next).length === 0) delete overrides.defaults;
       else overrides.defaults = next;
-    }, [], () => assertNoNull(patch, "defaults"));
+    }, [], () => {
+      assertNoNull(patch, "defaults");
+      // A retired key would be written and then silently ignored on the next load, so it is refused here instead.
+      const retired = LEGACY_PRESET_DEFAULTS_KEYS.find((key) => Object.hasOwn(patch, key));
+      if (retired !== undefined) throw new Error(`defaults.${retired} was retired together with routing presets and cannot be set.`);
+    });
   }
 
   upsertModelOverride(id: string, patch: ModelPatch, expectedRevision?: string): Promise<ConfigSnapshot> {
@@ -513,12 +524,40 @@ export class ConfigWriter {
     return this.resetEntity("harnesses", id, expectedRevision);
   }
 
-  upsertPresetOverride(id: string, patch: PresetPatch, expectedRevision?: string): Promise<ConfigSnapshot> {
-    return this.upsert("presets", id, patch, expectedRevision);
+  /**
+   * Sets fields of one `[roles.<role>]` table (`prefer_models`, `persona`, `persona_file`, `skill_hints`). `_unset` in the
+   * patch drops fields again; a table left with no fields is removed from the file.
+   */
+  upsertRoleOverride(role: string, patch: RolePatch, expectedRevision?: string): Promise<ConfigSnapshot> {
+    return this.upsert("roles", role, patch, expectedRevision);
   }
 
-  resetOrDeletePreset(id: string, expectedRevision?: string): Promise<ConfigSnapshot> {
-    return this.resetEntity("presets", id, expectedRevision);
+  /** Removes one field of the user's `[roles.<role>]` table, so the role falls back to its built-in behavior for it. */
+  resetRoleField(role: string, field: (typeof ROLE_UNSETTABLE_FIELDS)[number], expectedRevision?: string): Promise<ConfigSnapshot> {
+    if (!(ROLE_UNSETTABLE_FIELDS as readonly string[]).includes(field)) {
+      return Promise.reject(new Error(`roles.${role}.${field} is not a role field; use one of ${ROLE_UNSETTABLE_FIELDS.join(", ")}`));
+    }
+    return this.resetField("roles", role, field, expectedRevision);
+  }
+
+  /** Removes the user's whole `[roles.<role>]` table. */
+  resetRole(role: string, expectedRevision?: string): Promise<ConfigSnapshot> {
+    return this.resetEntity("roles", role, expectedRevision);
+  }
+
+  /**
+   * Removes the retired preset keys of an old user file (top-level `presets`, `defaults.default_preset`,
+   * `defaults.auto_presets`) and nothing else, after saving a backup of the file. A file without them is left untouched.
+   */
+  async resetLegacyPresets(expectedRevision?: string): Promise<ResetLegacyPresetsResult> {
+    let removed: string[] = [];
+    const snapshot = await this.mutate(expectedRevision, (_overrides, _base, legacy) => {
+      removed = legacyKeyNames(legacy);
+      if (!hasLegacyPresetKeys(legacy)) return "unchanged";
+      delete legacy.presets;
+      delete legacy.defaults;
+    }, [], undefined, true);
+    return { snapshot, removed };
   }
 
   /** Sets (or changes) a user alias. A target equal to the built-in alias just drops the override. */
@@ -585,9 +624,14 @@ export class ConfigWriter {
     return { snapshot, imported, enabled, skipped };
   }
 
+  /**
+   * Removes the user's whole table of one section. Resetting `defaults` removes every key of the user's `[defaults]` table,
+   * the retired preset keys in it included; the top-level `presets` table goes only through `resetLegacyPresets`.
+   */
   resetSection(section: ConfigSection, expectedRevision?: string): Promise<ConfigSnapshot> {
-    return this.mutate(expectedRevision, (overrides) => {
+    return this.mutate(expectedRevision, (overrides, _base, legacy) => {
       delete overrides[section];
+      if (section === "defaults") delete legacy.defaults;
     });
   }
 
@@ -595,14 +639,14 @@ export class ConfigWriter {
     return this.mutate(expectedRevision);
   }
 
-  private upsert(section: EntitySection, id: string, patch: Table, expectedRevision?: string): Promise<ConfigSnapshot> {
+  private upsert(section: TableSection, id: string, patch: Table, expectedRevision?: string): Promise<ConfigSnapshot> {
     return this.mutate(
       expectedRevision, (overrides, base) => applyUpsert(overrides, base, section, id, patch), [`${section}.${id}`],
       () => assertValidEntityPatch(section, id, patch),
     );
   }
 
-  private resetField(section: "harnesses" | "models", id: string, field: string, expectedRevision?: string): Promise<ConfigSnapshot> {
+  private resetField(section: TableSection, id: string, field: string, expectedRevision?: string): Promise<ConfigSnapshot> {
     return this.mutate(expectedRevision, (overrides) => {
       const stored = ownValue<unknown>(overrides[section], id);
       const entity = { ...(isTable(stored) ? stored : {}) };
@@ -618,12 +662,16 @@ export class ConfigWriter {
     }, [`${section}.${id}`]);
   }
 
-  private resetEntity(section: EntitySection, id: string, expectedRevision?: string): Promise<ConfigSnapshot> {
+  private resetEntity(section: TableSection, id: string, expectedRevision?: string): Promise<ConfigSnapshot> {
     return this.mutate(expectedRevision, (overrides) => setEntity(overrides, section, id, {}));
   }
 
+  /**
+   * The one write path: revision check, cross-process lock, validation of the result, atomic replace. Without `change` the
+   * file is reset to an empty config. `backupBeforeWrite` saves the previous file first, as a full reset always does.
+   */
   private async mutate(
-    expectedRevision?: string, change?: Mutation, touched: readonly string[] = [], validate?: () => void,
+    expectedRevision?: string, change?: Mutation, touched: readonly string[] = [], validate?: () => void, backupBeforeWrite = false,
   ): Promise<ConfigSnapshot> {
     validate?.();
     const { defaultPath, userPath } = this.manager;
@@ -650,10 +698,11 @@ export class ConfigWriter {
       };
 
       const base = parseDefaultCatalog(defaultText);
-      const overrides = change ? parseUserOverrides(userBytes?.toString("utf8") ?? null) : {};
+      // The retired preset keys of an old file are carried through every edit untouched; only a reset drops them.
+      const { overrides, legacy } = change ? parseUserConfig(userBytes?.toString("utf8") ?? null) : { overrides: {}, legacy: {} };
       const quarantinedBefore = change ? quarantineKeys(base, overrides) : new Set<string>();
-      if (change?.(overrides, base) === "unchanged") return this.manager.load();
-      const content = stringify({ ...overrides, schema_version: 1 });
+      if (change?.(overrides, base, legacy) === "unchanged") return this.manager.load();
+      const content = serializeUserConfig(overrides, legacy);
       // A hand-broken entity that was already quarantined does not block unrelated edits; anything new or touched must be valid.
       const touchedKeys = new Set(touched);
       const offending = resolveConfig(base, parseUserOverrides(content)).quarantined.find(({ section, id }) => {
@@ -664,7 +713,7 @@ export class ConfigWriter {
 
       if (!userBytes?.equals(Buffer.from(content))) {
         assertFileUnchanged();
-        if (!change && userBytes !== null) backupConfig(path, userBytes);
+        if ((!change || backupBeforeWrite) && userBytes !== null) backupConfig(path, userBytes);
         writeAtomically(path, content, assertFileUnchanged);
       } else if (!change && userBytes !== null) {
         backupConfig(path, userBytes);

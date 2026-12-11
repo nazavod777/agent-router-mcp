@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { AntigravityAdapter } from "../../src/adapters/antigravity.js";
+import { AntigravityAdapter, antigravityPinnedEffort } from "../../src/adapters/antigravity.js";
 import { ClaudeAdapter } from "../../src/adapters/claude.js";
 import { CodexAdapter } from "../../src/adapters/codex.js";
 import { DshAdapter } from "../../src/adapters/dsh.js";
@@ -136,6 +136,76 @@ describe("write mode refuses sandbox-weakening extra_args unless allow_unsandbox
   it("does not refuse harmless codex extra_args in write mode", async () => {
     const invocation = await build(new CodexAdapter(), request("codex", "write", { extraArgs: ["--color", "never", "-c", "model_verbosity=\"low\""] }));
     expect(invocation.args).toEqual(expect.arrayContaining(["--color", "never"]));
+  });
+});
+
+describe("extra_args never replace the route a run was admitted on (claude, antigravity)", () => {
+  const ROUTE_REFUSED = { ...VIOLATION, retryable: false, message: expect.stringContaining("may not change the route") };
+  /** The fixture request is admitted on model `demo` at effort `high`. */
+  const pinnedModel = (input: BuildInvocationInput, cliModel: string): BuildInvocationInput => ({ ...input, model: { ...input.model, cli_model: cliModel } });
+
+  it("claude refuses another model, a fallback model and another effort in every spelling, readonly and write", async () => {
+    const claude = new ClaudeAdapter();
+    const replacing = [
+      ["--model", "opus"], ["--model=opus"], ["-m", "opus"], ["-mopus"], ["--fallback-model", "opus"], ["--fallback-model=demo-fast"],
+      ["--effort", "max"], ["--effort=low"], ["--effort"],
+      // Behind other options, and where an earlier flag repeats the admitted value: the CLI honors the last one.
+      ["--verbose", "--model", "opus"], ["--model", "demo", "--model", "opus"], ["--effort=high", "--effort", "low"],
+    ];
+    for (const args of replacing) {
+      for (const mode of ["readonly", "write"] as const) {
+        await expect(build(claude, request("claude", mode, { extraArgs: args })), `${mode} ${args.join(" ")}`).rejects.toMatchObject(ROUTE_REFUSED);
+      }
+    }
+  });
+
+  it("claude keeps a flag that repeats the admitted route, and never reads another option's value as a route flag", async () => {
+    const claude = new ClaudeAdapter();
+    for (const args of [["--model", "demo"], ["--model=demo"], ["--effort", "high"], ["--effort=high"], ["--verbose"]]) {
+      const invocation = await build(claude, request("claude", "write", { extraArgs: args }));
+      expect(invocation.args, args.join(" ")).toEqual(expect.arrayContaining(args));
+      expect(invocation.nativeEffort).toBe("high");
+    }
+    // `--model` here is the text of the system prompt, not an option; a longer flag is not the route flag either.
+    for (const args of [["--append-system-prompt", "--model"], ["--name", "--effort"], ["--model-note"], ["--effort-note=low"]]) {
+      const invocation = await build(claude, request("claude", "write", { extraArgs: args }));
+      expect(invocation.args, args.join(" ")).toEqual(expect.arrayContaining(args));
+    }
+  });
+
+  it("antigravity refuses another model or effort and keeps a flag that repeats the admitted one", async () => {
+    const antigravity = new AntigravityAdapter();
+    for (const args of [["--model", "other"], ["--model=other"], ["--effort", "low"], ["--effort=max"], ["--effort"], ["--model", "demo", "--model=other"]]) {
+      for (const mode of ["readonly", "write"] as const) {
+        await expect(build(antigravity, request("antigravity", mode, { extraArgs: args })), `${mode} ${args.join(" ")}`).rejects.toMatchObject(ROUTE_REFUSED);
+      }
+    }
+    for (const args of [["--model", "demo"], ["--effort=high"], ["--model-note"]]) {
+      const invocation = await build(antigravity, request("antigravity", "write", { extraArgs: args }));
+      expect(invocation.args, args.join(" ")).toEqual(expect.arrayContaining(args));
+      expect(invocation.nativeEffort).toBe("high");
+    }
+  });
+
+  it("antigravity runs a model whose name pins an effort at that effort, and admits no --effort next to it", async () => {
+    const antigravity = new AntigravityAdapter();
+    expect(["gemini-4-neon-high", "demo-low", "demo-xhigh", "demo-max", "demo", "demo-higher", "high-demo"].map(antigravityPinnedEffort))
+      .toEqual(["high", "low", "xhigh", "max", undefined, undefined, undefined]);
+
+    // The request asks for `high`; the suffix decides, is reported as the native effort, and no --effort flag is passed.
+    const pinned = await build(antigravity, pinnedModel(request("antigravity", "write"), "demo-low"));
+    expect(pinned.nativeEffort).toBe("low");
+    expect(pinned.args).toEqual(expect.arrayContaining(["--model", "demo-low"]));
+    expect(pinned.args).not.toContain("--effort");
+    // Even the effort the suffix names is refused as a flag: with a suffix the model name alone carries the effort.
+    for (const args of [["--effort", "low"], ["--effort=high"]]) {
+      await expect(build(antigravity, pinnedModel(request("antigravity", "write", { extraArgs: args }), "demo-low")), args.join(" "))
+        .rejects.toMatchObject(ROUTE_REFUSED);
+    }
+    // Negative control: without a suffix the requested effort is the one passed and reported.
+    const plain = await build(antigravity, request("antigravity", "write"));
+    expect(plain.nativeEffort).toBe("high");
+    expect(plain.args).toEqual(expect.arrayContaining(["--model", "demo", "--effort", "high"]));
   });
 });
 
@@ -713,5 +783,64 @@ describe("planner: pi per-model provider auth", () => {
     expect(plan.items[0].harness_auth_status).toBe("unauthenticated");
     expect(plan.items[1].harness_auth_status).toBe("unknown");
     expect(plan.items[1].warnings.join(" ")).not.toContain("not authenticated");
+  });
+});
+
+describe("antigravity: synthetic loopback SSH_CONNECTION handling", () => {
+  it("clears only the exact synthetic loopback SSH_CONNECTION sentinel in buildInvocation and probe", async () => {
+    const adapter = new AntigravityAdapter();
+    const synthetic = await build(adapter, {
+      ...request("antigravity", "readonly"),
+      env: { ...process.env, SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0" },
+    });
+    expect(synthetic.envOverrides?.SSH_CONNECTION).toBe("");
+
+    for (const kept of [
+      "192.168.1.10 54321 192.168.1.2 22",
+      " 127.0.0.1 0 127.0.0.1 0",
+      "127.0.0.1 0 127.0.0.1 0\t",
+      "127.0.0.1 54321 127.0.0.1 22",
+    ]) {
+      const res = await build(adapter, {
+        ...request("antigravity", "readonly"),
+        env: { ...process.env, SSH_CONNECTION: kept },
+      });
+      expect(res.envOverrides?.SSH_CONNECTION).toBeUndefined();
+    }
+
+    const unset = await build(adapter, {
+      ...request("antigravity", "readonly"),
+      env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "SSH_CONNECTION")),
+    });
+    expect(unset.envOverrides?.SSH_CONNECTION).toBeUndefined();
+
+    // Exercise probe(): stub binary echoes version on --version and requires empty SSH_CONNECTION on `models`.
+    const stub = join(root, "agy-ssh-probe-stub.sh");
+    writeFileSync(stub, [
+      "#!/bin/sh",
+      'if [ "$1" = "--version" ]; then echo "1.5.27"; exit 0; fi',
+      'if [ "$1" = "models" ]; then',
+      '  if [ -n "${SSH_CONNECTION:-}" ]; then echo "Error: Please sign in"; exit 1; fi',
+      '  echo "gemini-4-neon-high"; exit 0',
+      "fi",
+    ].join("\n"), { mode: 0o755 });
+    const prevSsh = process.env.SSH_CONNECTION;
+    try {
+      process.env.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
+      const okHealth = await adapter.probe("antigravity", {
+        driver: "antigravity", display_name: "Antigravity", binary: stub, enabled: true, extra_args: [],
+      });
+      expect(okHealth.auth_status).toBe("ready");
+
+      process.env.SSH_CONNECTION = " 127.0.0.1 0 127.0.0.1 0";
+      const paddedHealth = await adapter.probe("antigravity", {
+        driver: "antigravity", display_name: "Antigravity", binary: stub, enabled: true, extra_args: [],
+      });
+      expect(paddedHealth.auth_status).toBe("unauthenticated");
+    } finally {
+      if (prevSsh === undefined) delete process.env.SSH_CONNECTION;
+      else process.env.SSH_CONNECTION = prevSsh;
+      rmSync(stub, { force: true });
+    }
   });
 });

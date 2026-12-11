@@ -1,7 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, unlink, writeFile, type FileHandle } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
@@ -15,26 +15,33 @@ import { mcpPolicyViolation, resolveEffectiveMcpPolicy, type EffectiveMcpPolicy 
 import { assertCommandLineFits } from "../adapters/parsers.js";
 import { harnessEcosystemEnvelopes } from "../adapters/registry.js";
 import { discoverCliLimits, type CliLimitDiscoveryOptions } from "../config/cli-limits.js";
-import { getLocksDir, getWorktreesDir } from "../config/paths.js";
+import { getLocksDir, getStateDir, getWorktreesDir } from "../config/paths.js";
 import { DRIVER_METADATA } from "../drivers.js";
 import { resolveModelAlias, type ConfigManager, type ConfigSnapshot } from "../config/resolver.js";
-import type { DefaultsConfig, HarnessConfig, ModelConfig, NativeSubagentPolicy } from "../config/schema.js";
+import { DEFAULT_MAX_NODE_REROUTES } from "../config/schema.js";
+import type { DefaultsConfig, HarnessConfig, ModelConfig, NativeSubagentPolicy, RoleOverrideConfig } from "../config/schema.js";
 import { logger, redactBoundedUnifiedDiff, redactSecrets, registerSecretValues, unifiedDiffRedactionLookahead } from "../logging.js";
 import { invalidInputError } from "../mcp/input.js";
 import { canonicalMcpAllowlist, canonicalMcpRequest } from "../mcp/idempotency.js";
 import {
-  delegationAvailability, findScopeViolations, rightSizedDeltaEffort, suggestRuntimeAlternatives, validateScopePatterns, type ArtifactInputEdge,
+  delegationAvailability, findScopeViolations, normalizeHostVendor, rightSizedDeltaEffort, suggestRuntimeAlternatives,
+  validateScopePatterns,
+  type ArtifactInputEdge,
   type PlanPreviewResult, type PlanTournamentGroup,
 } from "../planner/preview.js";
+import { admitRoute, nativeRouteEffort, policyCappedEffort } from "../planner/admission.js";
+import { activeDegradation, resolvePoolEffort, selectFromPool } from "../planner/pool.js";
 import {
   buildAccessRemediation, envelopeSatisfiesRequirements, normalizeRequirements, requirementsMatchSaved, resolveExecutionEnvelope,
 } from "../planner/capabilities.js";
 import { COHERENCE_NODE_ID, type WorkflowKind } from "../planner/workflows.js";
+import { renderRoleBrief, resolveRolePersona } from "../roles/personas.js";
 import { getRoleDefinition, inferVendorFamily, isKnownVendor, resolveRoleId, UNKNOWN_VENDOR } from "../roles/registry.js";
 import type {
   AccessDenial, ContentRefusalRemediation, ContractKind, ErrorCode, ExecutionEnvelope, FailureScope, HarnessConcurrencyInfo, HarnessHealth, IsolationMode, JobPhase, JobProgressSummary, JobRecord, LiveProgressStats, OverrideReason,
-  BudgetPressure, JobTimeoutInfo, PhaseTimings, ProgressCheckpoint, ProgressToolStep, RunMode, SelectionSource, StallSignal, StatusWaitUntil,
-  StructuredError, SubtaskRequirements, TimeoutKind, WorktreeInfo, WorktreeSnapshotInfo, ReviewExhaustedDetails,
+  BudgetPressure, JobTimeoutInfo, PhaseTimings, ProgressCheckpoint, ProgressToolStep, RouteAdmissionSource, RunMode, SelectionSource, StallSignal, StatusWaitUntil,
+  StructuredError, SubtaskRequirements, TimeoutKind, WorktreeInfo, WorktreeSnapshotInfo, ReviewExhaustedDetails, PlanBudgetPolicy,
+  OriginGateTarget, VerificationEvidence,
 } from "../types.js";
 import {
   allowedRootsFromEnv, buildChildEnv, checkRecursionLimit, getCurrentOrchDepth, IGNORE_SUBMODULES, isInsidePath, isolatedGitEnvironment, revalidateCwd,
@@ -48,8 +55,13 @@ import {
   formatCheckpointForHandoff, MAX_DIFF_EXCERPT_BYTES, MAX_LIVE_TARGET_BYTES, MAX_TARGET_BYTES, neutralizeTags, sanitizeCheckpoint, sanitizeProgressStep,
 } from "./checkpoint.js";
 import {
-  buildContractRepairPrompt, buildContractSystemContext, canonicalFindingId, contractJsonSchema, extractAndValidateContract, openBlockingCount,
-  verdictApprovalEvidence, type ContractValidationOptions, type MustFixItem, type VerdictContract,
+  acquireCheckoutLease, CheckoutLeaseConflictError, CheckoutQuarantineConflictError, checkoutKeysConflict, listCheckoutQuarantines, noteCheckoutLeaseWriter,
+  promoteLeaseToQuarantine, recordCheckoutQuarantine, releaseCheckoutLease, withCheckoutGuard, type CheckoutLockKind,
+  type CheckoutLease, type CheckoutQuarantineEntry, type CheckoutRef,
+} from "./checkout-quarantine.js";
+import {
+  buildContractRepairPrompt, buildContractSystemContext, canonicalFindingId, contractJsonSchema, extractAndValidateContract, JUDGE_NO_WINNER,
+  openBlockingCount, verdictApprovalEvidence, type ContractValidationOptions, type MustFixItem, type VerdictContract,
 } from "./contracts.js";
 import {
   attestationVetoReason, computeLosslessScopedFingerprint, currentLineageOwner, deriveLineageId, deriveRepoKey, isDeltaOnlyReview,
@@ -64,11 +76,14 @@ import {
 } from "./integrate.js";
 import {
   buildPersistedPlanRecord, computePlanProgress, DEFAULT_MAX_REVIEW_ROUNDS, evaluateEvidencePrerequisite, evaluateNodePrerequisite, fingerprintSchemeKey,
-  isEvidenceOnlyEdge, isReviewNode, staleGatingAncestor,
-  coherenceSetVersionKey, logicalArtifactId, PlanLedger, syncDirectory,
-  validateSerializedPlanSize,
-  type PersistedPlanNode, type PersistedPlanRecord, type PersistedRefusal, type PlanNodeState, type PlanProgressSummary, type ReviewedUpstream,
+  deriveIntegrationGates, effectiveIntegrationGates, isEvidenceOnlyEdge, isJudgeNode, isReviewNode, judgedCandidatesOf, staleGatingAncestor,
+  coherenceSetVersionKey, evaluatePlanBudget, logicalArtifactId, MAX_SKIP_REASON_BYTES, nodeRerouteReplay, PlanLedger, reviewedWriteProducers,
+  syncDirectory, tournamentModelClash, validateSerializedPlanSize, withLedgerFileLock,
+  type DeadReservationRollbackResult, type FailedRoute, type NodeAdmissionReservation, type NodeMcpRecord, type NodeRerouteReservation, type NodeRerouteSnapshot, type NodeSkipResult,
+  type PersistedMcpTightening, type PersistedPlanNode, type PersistedPlanRecord, type PersistedRefusal, type PlanAdmissionResult, type PlanNodeState,
+  type PlanProgressSummary, type PlanTerminalUsageResult, type ReviewedUpstream, type WriterIntegrationGates,
 } from "./plan-ledger.js";
+import { PlanEventLog, type PlanEventInput } from "./plan-events.js";
 import { SemanticStuckDetector, type NormalizedActionEvent, type StuckSignalResult } from "./stuck-detector.js";
 import {
   buildNativeSubagentsControl, ConcurrencyLedger, nativeSubagentsOverrideWarnings, planAdmissions, resolveHarnessConcurrency, type BlockReason, type QueuedSlotRequest,
@@ -120,6 +135,26 @@ const INTERRUPTED_RESULT_BYTES = 2_000;
 /** The full redacted prompt is kept in RAM (same TTL as excerpts) so a retry never loses the goal's details. */
 const MAX_STORED_PROMPT_BYTES = 16_384;
 const MAX_REROUTE_REQUEST_BYTES = 256 * 1024;
+/**
+ * Largest caller `system_context` in UTF-8 bytes. Some adapters pass it as ONE argv element (Codex `-c developer_instructions=…`),
+ * and Linux refuses any single argument over 128 KiB (MAX_ARG_STRLEN); the cap leaves room for the handoff, contract and
+ * requirement blocks the runner appends.
+ */
+export const MAX_SYSTEM_CONTEXT_BYTES = 32 * 1024;
+/** The warning a blind judge's job carries when the caller's `system_context` was dropped. */
+export const BLIND_JUDGE_SYSTEM_CONTEXT_WARNING = "Ignored caller system_context for blind judge to preserve candidate anonymity.";
+
+/** Refuses a caller `system_context` over `MAX_SYSTEM_CONTEXT_BYTES` before any admission or spawn. */
+export function assertSystemContextFits(systemContext: unknown): void {
+  if (typeof systemContext !== "string") return;
+  const bytes = Buffer.byteLength(systemContext, "utf8");
+  if (bytes > MAX_SYSTEM_CONTEXT_BYTES) {
+    throw invalidInputError(
+      `system_context is ${bytes} bytes (UTF-8); the limit is ${MAX_SYSTEM_CONTEXT_BYTES} bytes (32 KiB). ` +
+      "Move long reference material into the prompt, a file inside cwd, or plan inputs.",
+    );
+  }
+}
 const PROMPT_EXCERPT_CHARS = 1_500;
 const OLDER_PROMPT_EXCERPT_CHARS = 400;
 const LATEST_STEP_SUMMARY_BYTES = 4_000;
@@ -148,11 +183,13 @@ const MAX_DIFF_PATHS = 64;
 const GIT_DIFF_BUFFER_BYTES = 512 * 1024;
 const GIT_PROBE_BUFFER_BYTES = 64 * 1024;
 const MAX_CHECKPOINT_FILES = 100;
-const POISONED_CHECKOUT_WARNING = "An earlier shared write job in this checkout could not terminate its process tree, so escaped " +
-  "processes may still be changing files here; review the changes carefully.";
-const POISONED_CONTINUATION_MESSAGE = "Cannot continue a shared write in this checkout: an earlier shared write job here could not " +
-  'terminate its process tree, so escaped processes may still be changing files. Stop them manually, restart the orchestrator, ' +
-  'or use isolation "worktree".';
+/** What a quarantined checkout refuses; names the blocked operation in the CHECKOUT_QUARANTINED message. */
+type QuarantinedOperation =
+  | "shared write" | "continuation of a shared write" | "integration apply"
+  | "continuation in a worktree" | "write in a worktree" | "readonly inspection of a worktree" | "integration of a worktree result";
+/** Why a tournament candidate is not integrated (`details.reason` of TOURNAMENT_NOT_WINNER). */
+type TournamentRefusalReason =
+  | "unjudged" | "judge_unresolved" | "no_winner" | "label_unmapped" | "stale_candidate" | "not_winner" | "judges_disagree";
 /** Most queued jobs the host holds at once, whatever the per-session `max_queue_size` allows. */
 const MAX_TOTAL_QUEUED = 256;
 /** Most per-(session, harness) CLI limit entries kept; idle ones are evicted oldest-first beyond this. */
@@ -171,15 +208,34 @@ const UPSTREAM_TAG = /<(\/?)(upstream_artifacts)/gi;
 const UPSTREAM_VERDICT_SHARE = 0.45;
 /** Used for a blind judge whose plan stored no prompt; the anonymous candidate packet carries the real context. */
 const DEFAULT_JUDGE_PROMPT = "Judge the anonymous candidates in <upstream_artifacts> against the acceptance criteria. Use only " +
-  "the candidate labels, read the patch files if needed, and return the judge contract.";
+  "the candidate labels. Inspect each candidate's inline patch_excerpt in the evidence bundle. Only when patch_truncated is true, " +
+  "read its patch_file if your sandbox can; if it is truncated and you cannot read the file, say in your rationale that the " +
+  "evidence was incomplete instead of assuming a full review. Return the judge contract.";
 /** Largest plan the runner advances on its own (mirrors the planner's limit). */
 const MAX_AUTO_ADVANCE_NODES = 16;
-/** Automatic reroutes of one failed plan node before auto_advance leaves it to the caller. */
-const MAX_AUTO_REROUTES = 2;
+/**
+ * Pre-spawn admission failures that say the node's saved route is unavailable. An ordinary run of a node that never started an
+ * attempt records one of them on the node (`last_admission_error`), which is what later allows a caller reroute of that node.
+ */
+const REROUTABLE_PRE_SPAWN_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
+  "HARNESS_UNAVAILABLE", "AUTH_REQUIRED", "CLI_NOT_FOUND", "MODEL_UNSUPPORTED", "CAPABILITY_MISMATCH", "QUOTA_EXCEEDED", "RATE_LIMITED",
+  "SANDBOX_UNAVAILABLE", "PROVIDER_OVERLOADED",
+]);
+/**
+ * Exact requests of failed plan jobs kept for a caller reroute (newest last; the oldest is dropped first). Each is at most
+ * `MAX_REROUTE_REQUEST_BYTES`, so the cache holds a few megabytes at worst.
+ */
+const MAX_REMEMBERED_REROUTE_REQUESTS = 32;
+/** Introduces the starting angle of a tournament candidate at the end of its prompt. */
+const APPROACH_ANGLE_HEADING = "\n\nApproach angle (focus your candidate solution on this specific direction):\n";
+/** Skip reason of a node a batch launch did not start because the plan budget is in wind-down. */
+const BUDGET_WIND_DOWN_REASON = "budget_wind_down";
 /** Plan ledger files are small; together they may use at most this much disk before the oldest are pruned. */
 const MAX_PLAN_LEDGER_BYTES = 64 * 1024 * 1024;
 const MAX_JUDGE_MAP_BYTES = 16 * 1024;
 const MAX_STAGE_DESCRIPTOR_BYTES = 256 * 1024;
+/** How long record_verification, apply and discard of one staged integration wait for each other's interprocess lock. */
+const STAGE_LOCK_WAIT_MS = 15_000;
 const MAX_TASK_REQUIREMENTS_BYTES = 4_096;
 const COMMIT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const MAX_SCOPE_WARNING_PATHS = 10;
@@ -775,6 +831,64 @@ function vendorOfModel(config: ConfigSnapshot, modelId: string): string | undefi
   const model = Object.hasOwn(config.models, modelId) ? config.models[modelId] : undefined;
   const harness = model && Object.hasOwn(config.harnesses, model.harness) ? config.harnesses[model.harness] : undefined;
   return model && harness ? inferVendorFamily(model, harness.driver, harness.default_upstream_provider) : undefined;
+}
+
+/**
+ * Route admission, the same gate the plan preview applies (`admitRoute`), run before any queue slot, review round or process
+ * exists. It refuses a route outside the operator's routing policy (`defaults.allowed_models`, `allowed_vendors`,
+ * `max_cost_tier`, `max_effort`; judged for every run, role-bound or not), and under `defaults.enforce_role_floors` a role-bound
+ * route that breaches its role's quality floor (verdict roles) or that the model's structured `avoid_roles` rules out (any role).
+ * The refusal is a job-scoped CAPABILITY_MISMATCH, so it is never rerouted and no harness cooldown follows. `selectionSource`
+ * "preset" marks an unchanged intentional preset pick, the only source exempt from the role floor.
+ */
+function assertRouteAdmission(input: {
+  config: ConfigSnapshot; role: string | undefined; harnessId: string; harness: HarnessConfig; modelId: string; model: ModelConfig;
+  effort: string; selectionSource: RouteAdmissionSource;
+}): void {
+  const { config, role, harnessId, harness, modelId, model, selectionSource } = input;
+  const admission = admitRoute({ config, role, candidate: { modelId, model, harness }, effort: input.effort, selectionSource });
+  if (admission.ok) return;
+  // Reported on the effort the gate judged (the CLI's native one), which is what the refusal is about.
+  const effort = admission.effort;
+  const route = `model ${JSON.stringify(modelId)} at effort ${JSON.stringify(effort)}`;
+  const policyReasons = admission.policy.violations.map(({ policy, reason }) => `${policy}: ${reason}`);
+  const floorReasons = admission.floorBlocked ? admission.floor?.reasons ?? [] : [];
+  const problems = [
+    ...(policyReasons.length > 0
+      ? [`Harness ${JSON.stringify(harnessId)} ${route} is outside the operator's routing policy (${policyReasons.join("; ")}).`] : []),
+    ...(floorReasons.length > 0
+      ? [`Role ${admission.role} cannot run on ${route}: it is below the role's quality floor (${floorReasons.join("; ")}) and ` +
+        "defaults.enforce_role_floors is enabled."] : []),
+  ];
+  const remedies = [
+    ...(policyReasons.length > 0 ? ["pick a route within the policy or change the named [defaults] key"] : []),
+    ...(floorReasons.length > 0 ? ["pick a model and effort that meet the floor, or set defaults.enforce_role_floors = false"] : []),
+  ];
+  throw {
+    ...failure("CAPABILITY_MISMATCH", `${problems.join(" ")} No worker was started. To proceed: ${remedies.join("; ")}.`),
+    failure_scope: "job",
+    safe_to_reroute: false,
+    details: {
+      ...(admission.role !== undefined ? { role: admission.role } : {}),
+      harness: harnessId, model: modelId, effort,
+      ...(floorReasons.length > 0 ? { role_floor: [...floorReasons] } : {}),
+      ...(policyReasons.length > 0 ? { policy: admission.policy.violations.map((violation) => ({ ...violation })) } : {}),
+      missing_capabilities: [...admission.missingCapabilities],
+    },
+  } satisfies StructuredError;
+}
+
+/**
+ * The source a route is admitted under. A preset pick keeps its floor exemption only while it is unchanged: with another
+ * effort it is the caller's own choice ("override"). A route no plan row chose is a runtime replacement ("reroute") or one the
+ * caller named directly ("route").
+ */
+function admissionSourceOf(input: {
+  selectionSource: SelectionSource | undefined; unchangedPreset: boolean; reroute: boolean;
+}): RouteAdmissionSource {
+  const { selectionSource, unchangedPreset, reroute } = input;
+  if (selectionSource === "preset") return unchangedPreset ? "preset" : "override";
+  return selectionSource ?? (reroute ? "reroute" : "route");
 }
 
 /**
@@ -1864,6 +1978,12 @@ export interface RunJobRequest {
   async?: boolean;
   wait_ms?: number;
   signal?: AbortSignal;
+  /**
+   * Internal (never part of a fingerprint or the MCP schema): once the job exists, an aborted `signal` only stops the wait. The live
+   * job keeps running, because the caller (an MCP host that dropped its request) can still find it by `client_request_id`. Without it,
+   * an abort of a synchronous run cancels the job it started.
+   */
+  detachOnAbort?: boolean;
   /** Structured output contract the worker must return; a plan subtask's own `output` takes precedence. */
   output?: ContractKind;
   /** Repo-relative paths or globs a write job may change; a plan subtask's own `scope` takes precedence. */
@@ -1872,6 +1992,13 @@ export interface RunJobRequest {
   acceptance?: string[];
   /** Readonly access the run needs from its harness; refused on write, and a saved plan subtask's own `requires` takes precedence. */
   requires?: SubtaskRequirements;
+  /**
+   * Node-level reroute of a saved plan subtask whose route failed: needs `plan_id`, `subtask_id` and `client_request_id`. `model`,
+   * `harness` and `effort` name the new route; without a model the next eligible route is picked from the pool. The subtask's
+   * contract (role, mode, isolation, scope, acceptance, requires, output) cannot change, and the reroute spends one of the node's
+   * `defaults.max_node_reroutes`.
+   */
+  reroute?: boolean;
 }
 
 type ResolvedRunRequest = RunJobRequest & { model: string; mode: RunMode; cwd: string; prompt: string };
@@ -1912,6 +2039,8 @@ export interface StoredPlanItem {
   effort_pinned?: boolean;
   /** F10a: the routed effort a `delta_review` item was right-sized from; restored while the review holds a round-1 lineage. */
   base_effort?: string;
+  /** Tournament starting angle of a candidate; appended to its prompt only, never to a judge's prompt or bundle. */
+  approach_angle?: string;
 }
 
 export interface StoredPlan {
@@ -1946,14 +2075,29 @@ export interface StoredPlan {
   tournament_groups?: Record<string, PlanTournamentGroup>;
   /** Workflow review policy (tier and repair allowance); it caps the review rounds of every logical artifact. */
   workflow_policy?: PersistedPlanRecord["workflow_policy"];
+  /** Plan-level budget resolved at preview time; enforced at every admission. */
+  budget_policy?: PlanBudgetPolicy;
+  /** Consecutive non-throttle failures after which the plan is halted; absent or 0 disables the breaker. */
+  kill_after_consecutive_failures?: number;
 }
 
 export interface IntegrateRequest {
-  action: "check" | "stage" | "apply" | "discard";
+  action: "check" | "stage" | "apply" | "discard" | "record_verification";
   plan_id?: string;
   job_ids?: string[];
-  /** For `apply` (and `discard`): a previously staged integration. */
+  /** For `apply` (and `discard`): a previously staged integration. For `record_verification`: the staged integration that was checked. */
   integration_id?: string;
+  /** `record_verification`: outcome of the check the host (or a delegated testing job) ran. */
+  status?: VerificationEvidence["status"];
+  /** `record_verification`: short name of the check (at most 128 characters). */
+  check_id?: string;
+  exit_code?: number;
+  /** `record_verification`: short redacted summary (at most 1024 bytes). */
+  summary?: string;
+  /** `record_verification`: the commit the check ran against; must equal the target's current captured/staged commit. */
+  candidate_sha?: string;
+  /** `record_verification`: a finished testing/readonly job that ran the check in the candidate's worktree (delegated_sandbox). */
+  source_job_id?: string;
   /** Checkout to integrate into; defaults to the plan's or the first candidate's directory. */
   target_cwd?: string;
   /** For `apply`: remove the candidate and staging worktrees once the change is applied. */
@@ -1973,6 +2117,10 @@ export interface IntegrateResponse {
   discard?: { results: { job_id: string; removed: boolean; reason?: string }[] };
   /** True when every candidate was already integrated, so nothing was applied again. */
   already_integrated?: boolean;
+  /** `record_verification`: the evidence that was stored. */
+  verification?: VerificationEvidence;
+  /** `record_verification` on `job_ids`: the jobs whose record now carries the evidence. */
+  verified_job_ids?: string[];
   warnings: string[];
 }
 
@@ -2069,6 +2217,12 @@ export interface RunnerOptions {
   configManager: ConfigManager;
   adapterRegistry: AdapterRegistryLike;
   runsDir?: string;
+  /**
+   * Private state directory that holds the durable checkout quarantine (`quarantine.json`), outside every checkout and outside
+   * job retention. Defaults to the parent of `runsDir` when that is given (the layout `<state>/runs`), else the user state directory.
+   * Runners that share it share the quarantine.
+   */
+  stateDir?: string;
   worktreesDir?: string;
   locksDir?: string;
   allowedCwdRoots?: string[];
@@ -2103,6 +2257,8 @@ interface Execution {
   sessionKey: string;
   /** Plan subtask this job runs, with the contract and scope it must honour. */
   plan?: { item?: StoredPlanItem; output?: ContractKind; scope?: string[]; acceptance?: string[] };
+  /** `[roles.<role>]` tables of the config the job was admitted under (persona source and skill hints). */
+  roles?: Record<string, RoleOverrideConfig>;
 }
 
 /** A queue slot request that also names its model, so admission can see a model pool held after PROVIDER_OVERLOADED. */
@@ -2127,7 +2283,13 @@ export interface ConcurrencySnapshot {
 }
 
 /** Path of a held shared-write lock; `git` tells a git top level (exact match only) from a plain directory (nesting collides). */
-type SharedWriteLocks = Map<string, { git: boolean }>;
+type SharedWriteLocks = Map<string, CheckoutLockKind>;
+/**
+ * A shared checkout poisoned in this process: the job whose process tree escaped, and when that was observed. `durable` tells
+ * that the quarantine also reached the on-disk store, which is then the authority: once an operator clears that entry, this
+ * in-memory copy is dropped too. A poison that never reached the store holds until the process restarts.
+ */
+type PoisonedSharedWrite = CheckoutLockKind & { jobId: string; quarantinedAt: string; durable: boolean };
 
 export interface SavedSubtaskRef {
   planId: string;
@@ -2155,6 +2317,8 @@ interface JobState {
   beforeTree?: string;
   /** HEAD before a shared write job started: a commit the worker made during the job is part of what it touched. */
   beforeHead?: string;
+  /** HEAD and working-state tree of the checkout a readonly or testing job started in; compared with its end state (`verified_checkout`). */
+  checkoutBefore?: { head: string; tree: string };
   /** Lossless internal fingerprint surface of a finished shared write (never shown; see `FingerprintSurface`). */
   fingerprintSurface?: FingerprintSurface;
   /** Review-lineage rounds this verdict job holds; recorded on completion, released on any other outcome. */
@@ -2174,8 +2338,23 @@ interface JobState {
   spawnedAt?: number;
   termination?: Promise<void>;
   terminationError?: string;
-  /** The process tree could not be inspected after a clean exit; reported, but it does not poison later shared writes. */
+  /** The checkout quarantine of this job's unconfirmed termination reached the durable store (see `settleCheckoutWriter`). */
+  quarantinePersisted?: boolean;
+  /**
+   * The durable writer lease this job holds on the checkout its CLI writes into (see `acquireWriterLease`): taken before the
+   * spawn, released only once the process tree is proven stopped, else turned into a quarantine. `worktreePath` is set when the
+   * checkout is a reused worktree.
+   */
+  checkoutLease?: CheckoutRef & { worktreePath?: string };
+  /** Settles once the spawned CLI's PID was noted on the lease (never rejects); awaited before the lease is settled. */
+  leaseWriterNote?: Promise<void>;
+  /** The process tree could not be inspected after a clean exit; reported, and (for a leased writer) quarantined like a failed termination. */
   terminationWarning?: string;
+  /**
+   * Why the writer's process tree is not proven stopped although no termination failed outright (set by `settleCheckoutWriter`
+   * for a leased writer after a clean exit whose tree was never verified); the durable quarantine and the in-memory poison use it.
+   */
+  unconfirmedTermination?: string;
   /** Aborted as soon as `stop` is set, so worktree and CLI setup (lock waits, Git, adapter work) end promptly. */
   abort: AbortController;
   /** A worktree this job created: reserved in `activeWorktrees` before it exists, released once its diff is collected. */
@@ -2293,11 +2472,15 @@ interface StagedIntegration {
   candidate_sha: string;
   status: "staged" | "applied" | "discarded";
   commonDir?: string;
+  /** Git top-level of the repository the stage integrates into (the validated integration target), persisted with the descriptor. */
+  target_repo_path?: string;
   created_at: string;
   cleaned_job_ids?: string[];
   /** Snapshot-based stage only: tree of the target working state the stage starts from; apply requires the target to still match it. */
   base_snapshot_tree?: string;
   base_snapshot_commit?: string;
+  /** Latest recorded verification of exactly this staged tree (bound to `candidate_sha` and the worktree's `artifact_digest`). */
+  verification?: VerificationEvidence;
 }
 
 type RecordedWorktree = WorktreeInfo & { cleaned?: boolean };
@@ -2307,6 +2490,13 @@ interface CandidateEntry {
   commonDir?: string;
   integrated: boolean;
   order: number;
+}
+
+/** The job records whose integration gates are judged under one plan, and whether the caller (or the staged integration) named that plan. */
+interface PlanGateGroup {
+  planId: string;
+  records: readonly JobRecord[];
+  namedByCaller: boolean;
 }
 
 /** A repo-scoped review lineage a verdict job will reserve a round in (see `LineageLedger`). */
@@ -2540,6 +2730,11 @@ interface LineageReservationHold {
 
 /** Internal-only switches of `run()`. */
 /** Reservations one admission holds until its job is queued (`committed`); `releaseHold` gives them back otherwise. */
+/** What remains of a caller's `wait_ms` after the admission work that already ran, so admission and the wait share one deadline. */
+function remainingWaitMs(waitMs: number | undefined, hold: Pick<RunHold, "enteredAt">): number | undefined {
+  return waitMs === undefined ? undefined : Math.max(0, waitMs - (performance.now() - hold.enteredAt));
+}
+
 interface RunHold {
   refusal?: { key: string; planId?: string; subtaskId?: string; previous: number; viaLedger: boolean };
   /** Review rounds this admission added (a reused round is never listed, so it is never released). */
@@ -2555,8 +2750,44 @@ interface RunHold {
   /** Producer links this admission added to a first round (M10); taken back with the reservations when the run is refused. */
   producerLinks?: Array<{ repoKey: string; lineageId: string; jobId: string }>;
   committed: boolean;
+  /** When this run entered admission (`performance.now()`): admission and the wait for completion share the caller's one `wait_ms` deadline. */
+  enteredAt: number;
   /** Opens the `client_request_id` admission gate for concurrent duplicates (idempotent); set while this admission owns the gate. */
   openRequestGate?: () => void;
+  /** The plan budget admission this run counted; given back when the run is refused before its job was queued. */
+  planAdmission?: { planId: string; jobId: string };
+  /** The job ID this run reserved in the plan ledger while its record does not exist yet (see `OrchestratorRunner.reservedJobIds`). */
+  reservedJobId?: string;
+  /**
+   * The node reroute this admission spent in the plan ledger (the shared `reroutes` counter, the node marked queued on `jobId`, and
+   * the node's new saved route, which the cached plan follows). Given back when the run is refused before its job was queued.
+   */
+  nodeReroute?: {
+    planId: string; subtaskId: string; jobId: string; snapshot: NodeRerouteSnapshot; reroutesUsed: number;
+    /** Whether an integration gate of the plan binds the node, as read under the plan lock. */
+    integrationGated: boolean;
+  };
+  /**
+   * The ordinary (not rerouted) admission of a plan node: the node was checked not to be skipped and marked queued on `jobId` in
+   * one write under the plan lock. Given back when the run is refused before its job was queued.
+   */
+  nodeAdmission?: { planId: string; subtaskId: string; jobId: string; snapshot: PlanNodeState; integrationGated: boolean };
+  /** The plan subtask this admission is validating (`plan\0subtask`); a skip of that node waits for it instead of racing it. */
+  admittingKey?: string;
+}
+
+/** The failed attempt a reroute replaces: its job (none for a node that never started one) and the route that failed. */
+interface RerouteSource {
+  failedJobId?: string;
+  failedRoute: FailedRoute;
+}
+
+/** What a caller reroute (`orch_run` with `reroute: true`) resolved before the ordinary admission continues on the new route. */
+interface CallerReroute extends RerouteSource {
+  /** Fingerprint of the caller's own payload, kept durably beside its `client_request_id`. */
+  fingerprint: string;
+  /** The MCP tightening the failed attempt and its plan ran under: the rerouted attempt is recorded under it, never wider. */
+  inheritedMcp?: LaunchReadyMcpOptions;
 }
 
 /** A logical subtask (or standalone continuation chain) whose latest attempt ended in CONTENT_REFUSAL. */
@@ -2579,6 +2810,8 @@ interface RefusalGate {
 interface RunInternalOptions {
   /** auto_advance reroute: the plan's harness/model/effort may be replaced by a suggested alternative. */
   reroute?: boolean;
+  /** auto_advance reroute: the failed attempt it replaces, so the node's shared reroute counter is spent against that exact attempt. */
+  reroutedFrom?: RerouteSource;
   planCancelGen?: number;
   /**
    * The MCP tightening of the batch launch (`launch: "ready"` or auto_advance) that started this job, readonly jobs included
@@ -2587,6 +2820,8 @@ interface RunInternalOptions {
   planMcp?: LaunchReadyMcpOptions;
   /** Re-read and merge `planMcpTightening` in the synchronous admission section (auto_advance waves and reroutes). */
   followPlanMcp?: boolean;
+  /** Batch launches and auto_advance waves refuse brand-new nodes once the plan budget is in wind-down; direct runs never do. */
+  respectWindDown?: boolean;
 }
 
 /**
@@ -2619,8 +2854,194 @@ function resolveRunMcpPolicy(input: {
   return policy;
 }
 
-function failure<Code extends ErrorCode>(code: Code, message: string, retryable = false) {
-  return { code, message, retryable };
+function failure<Code extends ErrorCode>(code: Code, message: string, retryable = false, extras: { details?: Record<string, unknown> } = {}) {
+  return { code, message, retryable, ...extras };
+}
+
+/**
+ * The plan node a run is an attempt of, as one (plan_id, subtask_id) pair, or undefined when it belongs to no node. The subtask
+ * is the one the call names, else the saved subtask the call resolved to under its own plan_id (the only node of a strict
+ * single-subtask plan), else the node its parent ran when the run continues a job of the same plan.
+ */
+function nodeTargetOf(input: {
+  request: Pick<RunJobRequest, "plan_id" | "subtask_id">; plannedItem: Pick<StoredPlanItem, "id"> | undefined;
+  parent: Pick<JobRecord, "plan_id" | "subtask_id"> | undefined; planId: string | undefined;
+}): { planId: string; subtaskId: string } | undefined {
+  const { request, plannedItem, parent, planId } = input;
+  if (planId === undefined) return undefined;
+  const subtaskId = request.subtask_id
+    ?? (request.plan_id !== undefined ? plannedItem?.id : undefined)
+    ?? (parent?.plan_id === planId ? parent.subtask_id : undefined);
+  return subtaskId === undefined ? undefined : { planId, subtaskId };
+}
+
+/** Most plan nodes one continuation chain may carry gates of; a longer chain is refused instead of forgetting a node. */
+const MAX_ORIGIN_GATE_TARGETS = 32;
+/** Most `continued_from` hops walked to rebuild the origin targets of a record saved before they were persisted. */
+const MAX_ORIGIN_WALK_HOPS = 64;
+
+/** The node a job ran as its own origin target, or undefined for a job of no plan. */
+function ownOriginGateTarget(record: Pick<JobRecord, "job_id" | "plan_id" | "subtask_id">): OriginGateTarget | undefined {
+  if (record.plan_id === undefined) return undefined;
+  return { plan_id: record.plan_id, ...(record.subtask_id !== undefined ? { subtask_id: record.subtask_id } : {}), job_id: record.job_id };
+}
+
+/** Origin targets as stored on a record, or undefined when the value is not a well-formed, bounded list of them. */
+function parseOriginGateTargets(value: unknown): OriginGateTarget[] | undefined {
+  if (!Array.isArray(value) || value.length > MAX_ORIGIN_GATE_TARGETS) return undefined;
+  const targets: OriginGateTarget[] = [];
+  for (const item of value) {
+    if (typeof item !== "object" || item === null) return undefined;
+    const { plan_id: planId, subtask_id: subtaskId, job_id: jobId } = item as Record<string, unknown>;
+    if (typeof planId !== "string" || !planId || typeof jobId !== "string" || !SAFE_JOB_ID.test(jobId)) return undefined;
+    if (subtaskId !== undefined && typeof subtaskId !== "string") return undefined;
+    targets.push({ plan_id: planId, ...(subtaskId !== undefined ? { subtask_id: subtaskId } : {}), job_id: jobId });
+  }
+  return targets;
+}
+
+/**
+ * The origin targets of a run from the nodes of the jobs it continues, nearest ancestor first: one entry per node (the nearest
+ * ancestor is that node's newest attempt), without the node the run is an attempt of itself (that node's own gates decide it).
+ */
+function distinctOriginGateTargets(
+  nearestFirst: readonly OriginGateTarget[], destination: { planId: string | undefined; subtaskId: string | undefined },
+): OriginGateTarget[] {
+  const byNode = new Map<string, OriginGateTarget>();
+  for (const target of nearestFirst) {
+    if (target.plan_id === destination.planId && target.subtask_id === destination.subtaskId) continue;
+    const key = JSON.stringify([target.plan_id, target.subtask_id ?? null]);
+    if (!byNode.has(key)) byNode.set(key, target);
+  }
+  return [...byNode.values()];
+}
+
+/**
+ * The origin targets a continuation of `parent` records at admission: the parent's own node and everything the parent inherited.
+ * Undefined when the parent is itself a continuation saved without them (an older record): the chain is then resolved, and
+ * failed closed on, when the result is integrated, instead of being recorded here as complete.
+ */
+function inheritedOriginGateTargets(
+  parent: JobRecord, destination: { planId: string | undefined; subtaskId: string | undefined },
+): OriginGateTarget[] | undefined {
+  const inherited = parent.continued_from === undefined ? [] : parseOriginGateTargets(parent.origin_gate_targets);
+  if (inherited === undefined) return undefined;
+  const own = ownOriginGateTarget(parent);
+  return distinctOriginGateTargets([...(own ? [own] : []), ...inherited], destination);
+}
+
+/** Whether two role spellings name the same role (aliases resolved). */
+function sameRole(first: string, second: string): boolean {
+  return resolveRoleId(first) === resolveRoleId(second);
+}
+
+/** A skipped node is terminal: no launch path (direct run, reroute, batch launch, auto_advance) ever starts it again. */
+function nodeSkippedError(planId: string, subtaskId: string, state: Pick<PlanNodeState, "skip_reason" | "skipped_at">): StructuredError {
+  return {
+    code: "NODE_SKIPPED",
+    message: `Subtask ${JSON.stringify(subtaskId)} of plan ${JSON.stringify(planId)} was skipped and is never launched again.`,
+    retryable: false, failure_scope: "job", safe_to_reroute: false,
+    details: {
+      plan_id: planId, subtask_id: subtaskId,
+      ...(state.skip_reason !== undefined ? { skip_reason: state.skip_reason } : {}),
+      ...(state.skipped_at !== undefined ? { skipped_at: state.skipped_at } : {}),
+    },
+  };
+}
+
+/** A node-level reroute that the node's state or the requested route rules out; rerouting again with the same call cannot help. */
+function rerouteNotAllowed(message: string, details: Record<string, unknown>): StructuredError {
+  return { code: "REROUTE_NOT_ALLOWED", message, retryable: false, failure_scope: "job", safe_to_reroute: false, details };
+}
+
+/** A reroute refused for the plan's own structure (peer parity, reviewer independence, no eligible route): job-scoped, never rerouted. */
+function rerouteCapabilityMismatch(message: string, details: Record<string, unknown>): StructuredError {
+  return { code: "CAPABILITY_MISMATCH", message, retryable: false, failure_scope: "job", safe_to_reroute: false, details };
+}
+
+/** `defaults.max_node_reroutes` as a whole count; 0 switches node reroutes off. A hand-built config without the key gets the default. */
+function maxNodeReroutesOf(config: Pick<ConfigSnapshot, "defaults">): number {
+  return Math.max(0, Math.floor(config.defaults.max_node_reroutes ?? DEFAULT_MAX_NODE_REROUTES));
+}
+
+/** The node's shared reroute budget (`defaults.max_node_reroutes`, caller and auto_advance reroutes together) is spent. */
+function rerouteLimitExceeded(planId: string, subtaskId: string, used: number, max: number): StructuredError {
+  return {
+    code: "REROUTE_LIMIT_EXCEEDED",
+    message: `Subtask ${JSON.stringify(subtaskId)} was already rerouted ${used} time(s); defaults.max_node_reroutes allows ${max}. ` +
+      "Stop rerouting it: report the failure, or create a new plan.",
+    retryable: false, failure_scope: "job", safe_to_reroute: false,
+    details: { plan_id: planId, subtask_id: subtaskId, reroutes_used: used, max_node_reroutes: max },
+  };
+}
+
+/** What `OrchestratorRunner.skipNode` answers: the node's durable skip (the first one, when it was skipped before). */
+export interface SkipNodeResult {
+  plan_id: string;
+  subtask_id: string;
+  status: "skipped";
+  skip_reason: string;
+  skipped_at: string;
+}
+
+function routeLabel(route: { harness: string; model: string }): string {
+  return `${route.harness}/${route.model}`;
+}
+
+/**
+ * The failed route that rules `harnessId`/`modelId` out: a harness-scoped failure rules out its whole harness, any other failure
+ * the model it ran on.
+ */
+function failedRouteCovering(failed: readonly FailedRoute[], harnessId: string, modelId: string): FailedRoute | undefined {
+  return failed.find((route) => route.scope === "harness" ? route.harness === harnessId : route.model === modelId && route.harness === harnessId);
+}
+
+function sameStringList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  return JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
+}
+
+/**
+ * A reroute replaces the route of a saved subtask and nothing else: a call that names another role, mode, isolation, output,
+ * scope or acceptance is refused instead of being silently overruled by the saved values. (`requires` is checked with every run
+ * of a saved subtask.)
+ */
+function assertRerouteKeepsContract(input: RunJobRequest, node: PersistedPlanNode): void {
+  const changed = [
+    ...(input.role !== undefined && resolveRoleId(input.role) !== resolveRoleId(node.task_type) ? ["role"] : []),
+    ...(input.mode !== undefined && input.mode !== node.mode ? ["mode"] : []),
+    ...(input.isolation !== undefined && input.isolation !== node.isolation ? ["isolation"] : []),
+    ...(input.output !== undefined && input.output !== node.output ? ["output"] : []),
+    ...(input.scope !== undefined && !sameStringList(input.scope, node.scope) ? ["scope"] : []),
+    ...(input.acceptance !== undefined && !sameStringList(input.acceptance, node.acceptance) ? ["acceptance"] : []),
+  ];
+  if (changed.length === 0) return;
+  throw invalidInputError(`reroute: true changes only the route (harness, model, effort) of subtask ${JSON.stringify(node.id)}; ` +
+    `${changed.join(", ")} must stay as saved in the plan. Omit ${changed.length === 1 ? "it" : "them"}, or create a new plan.`, changed);
+}
+
+/**
+ * A reroute may only tighten the MCP policy the failed attempt ran under (merged with the plan's own tightening): asking for
+ * `inherit_mcp: true` or for a server outside that allowlist would hand the new route a wider policy than the node had.
+ */
+function assertRerouteKeepsMcp(input: RunJobRequest, reference: LaunchReadyMcpOptions | undefined, subtaskId: string): void {
+  if (!reference) return;
+  const narrowed = reference.inherit_mcp === false ? "inherit_mcp: false" : "an mcp_allowlist";
+  const allowed = reference.inherit_mcp === false ? new Set<string>() : new Set(canonicalMcpAllowlist(reference.mcp_allowlist ?? []));
+  const outside = canonicalMcpAllowlist(input.mcp_allowlist ?? []).filter((server) => !allowed.has(server));
+  if (input.inherit_mcp !== true && outside.length === 0) return;
+  throw mcpPolicyViolation(`reroute: true cannot widen the MCP policy of subtask ${JSON.stringify(subtaskId)}: its failed attempt ran under ` +
+    `${narrowed}. Omit inherit_mcp and mcp_allowlist to keep that policy, or only narrow it.`,
+  { subtask_id: subtaskId, ...(outside.length > 0 ? { outside_allowlist: outside } : {}) });
+}
+
+/**
+ * Raised inside a batch launch (`launch: "ready"` or auto_advance) when plan wind-down refuses a brand-new node; the launch
+ * records it as a skip with reason `budget_wind_down` instead of failing the batch.
+ */
+class BudgetWindDownSkip extends Error {
+  constructor() {
+    super("The plan budget is in wind-down: no new unstarted node is launched.");
+  }
 }
 
 /** The MCP tightening a batch launch (`launch: "ready"`) applies to every node it starts. */
@@ -2662,19 +3083,56 @@ export function mergeMcpTightening(
   return { mcp_allowlist: canonA.filter((name) => kept.has(name)) };
 }
 
+/** What the harness a reroute lands on is configured to load, and whether it can hold a run to named servers. */
+interface RouteMcpPolicy {
+  /** The harness may load MCP servers at all: its `inherit_mcp` is on and `allow_unsandboxed_write` permits them. */
+  mcpEnabled: boolean;
+  /** `harnesses.<id>.mcp_allowlist`, else `defaults.mcp_allowlist`; absent when config names no servers. */
+  configuredAllowlist?: readonly string[];
+  /** The harness loads MCP servers one by one (write ecosystem envelope `selective_allowlist`). */
+  selectiveAllowlist: boolean;
+}
+
+function routeMcpPolicy(harness: HarnessConfig, adapter: CliAdapter | undefined, defaults: DefaultsConfig): RouteMcpPolicy {
+  const configuredAllowlist = harness.mcp_allowlist ?? defaults.mcp_allowlist;
+  return {
+    mcpEnabled: (harness.inherit_mcp ?? defaults.inherit_mcp) && defaults.allow_unsandboxed_write,
+    ...(configuredAllowlist !== undefined ? { configuredAllowlist } : {}),
+    selectiveAllowlist: adapter !== undefined && harnessEcosystemEnvelopes(adapter, harness).write.mcp_isolation === "selective_allowlist",
+  };
+}
+
 /**
- * The MCP request of an automatic reroute: the failed job's own request narrowed by the plan's merged tightening. A
- * readonly node keeps its own request, since it always runs with MCP off and an allowlist would only make it refuse.
+ * An inherited allowlist as the destination harness can run it: the servers both it and the destination's configured
+ * allowlist name. A destination that shares none of them, has MCP off, or cannot load servers one by one gets MCP off:
+ * the inherited servers were all the node was ever allowed, so nothing else may be loaded in their place.
+ */
+function narrowMcpToDestination(request: LaunchReadyMcpOptions, destination: RouteMcpPolicy): LaunchReadyMcpOptions {
+  if (request.inherit_mcp === false || !request.mcp_allowlist?.length) return request;
+  if (!destination.mcpEnabled || !destination.selectiveAllowlist) return { inherit_mcp: false };
+  if (destination.configuredAllowlist === undefined) return request;
+  const configured = new Set(canonicalMcpAllowlist(destination.configuredAllowlist));
+  const shared = canonicalMcpAllowlist(request.mcp_allowlist).filter((server) => configured.has(server));
+  if (shared.length === 0) return { inherit_mcp: false };
+  return { ...(request.inherit_mcp !== undefined ? { inherit_mcp: request.inherit_mcp } : {}), mcp_allowlist: shared };
+}
+
+/**
+ * A run's own MCP request narrowed by the plan's merged tightening. A reroute names the `destination` it lands on, and its
+ * request is narrowed further to what that harness is configured to load (`narrowMcpToDestination`); a launch on the saved
+ * route passes none. A readonly node keeps its own request, since it always runs with MCP off and an allowlist would only
+ * make it refuse.
  */
 function rerouteMcpRequest(
-  mode: RunMode, remembered: LaunchReadyMcpOptions, planMcp: LaunchReadyMcpOptions | undefined,
+  mode: RunMode, remembered: LaunchReadyMcpOptions, planMcp: LaunchReadyMcpOptions | undefined, destination: RouteMcpPolicy | undefined,
 ): LaunchReadyMcpOptions {
   const own: LaunchReadyMcpOptions = {
     ...(remembered.inherit_mcp !== undefined ? { inherit_mcp: remembered.inherit_mcp } : {}),
     ...(remembered.mcp_allowlist !== undefined ? { mcp_allowlist: [...remembered.mcp_allowlist] } : {}),
   };
   if (mode === "readonly") return own;
-  return mergeMcpTightening(own, planMcp) ?? own;
+  const merged = mergeMcpTightening(own, planMcp) ?? own;
+  return destination ? narrowMcpToDestination(merged, destination) : merged;
 }
 
 export type LaunchReadyOptions = { cwd?: string; client_request_id_prefix?: string } & LaunchReadyMcpOptions;
@@ -2683,6 +3141,8 @@ export type LaunchReadyOptions = { cwd?: string; client_request_id_prefix?: stri
 interface LaunchReadyInternal {
   /** Re-read the plan's merged MCP tightening right before each node is admitted (auto_advance only). */
   followPlanMcp?: boolean;
+  /** The launch is an auto_advance wave: a halted or exhausted plan ends it quietly instead of throwing. */
+  autoAdvance?: boolean;
 }
 
 /**
@@ -2807,6 +3267,11 @@ async function canonicalCwd(cwd: string): Promise<string> {
   }
 }
 
+/** The canonical form of a worktree path (the key its checkout quarantine is stored under); the path itself once it no longer resolves. */
+async function canonicalWorktreePath(path: string): Promise<string> {
+  return realpath(path).catch(() => path);
+}
+
 async function requestFingerprint(request: ResolvedRunRequest): Promise<string> {
   const cwd = await canonicalCwd(request.cwd);
   const input = [
@@ -2819,6 +3284,52 @@ async function requestFingerprint(request: ResolvedRunRequest): Promise<string> 
     request.output, request.scope, request.acceptance, request.requires,
   ];
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+}
+
+/**
+ * The fingerprint the plan ledger keeps durably beside a `client_request_id`. Unlike the in-memory `requestFingerprint` it covers only
+ * the fields that identify the call itself and are the same in every server process: a plan hydrated from disk fills in derived
+ * fields (role, label, requires) that a process holding the original plan in memory never had, which must not look like a changed payload.
+ * Every caller field that changes what the job executes is covered (checkout ref, MCP policy, timeout, contract, scope, context), so a
+ * replayed `client_request_id` with a different execution payload is a conflict in every process. `cwdFrom` is the planned subtask's
+ * upstream-worktree edge, which is persisted with the plan and therefore identical after hydration.
+ */
+async function durableRequestFingerprint(
+  request: ResolvedRunRequest, cwdFrom?: string, extra?: { callerRole?: string; callerRequires?: SubtaskRequirements },
+): Promise<string> {
+  const input = [
+    request.plan_id, request.subtask_id, request.harness, request.model, request.effort, request.mode ?? "readonly",
+    request.isolation ?? "shared", request.prompt, request.continue_from_job_id, await canonicalCwd(request.cwd),
+    request.base_ref || "HEAD", request.inherit_mcp, request.mcp_allowlist === undefined ? undefined : canonicalMcpAllowlist(request.mcp_allowlist),
+    request.timeout_sec, Boolean(request.strict_timeout), request.output, request.scope, request.acceptance, cwdFrom,
+    request.system_context, request.context_id, Boolean(request.fresh),
+    extra?.callerRole, extra?.callerRequires,
+  ];
+  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+}
+
+/**
+ * The fingerprint kept durably beside a caller reroute's `client_request_id`. It covers the caller's own payload as it was sent
+ * (before a route is picked or the original prompt is restored), so a retry of the same call matches in every process and after
+ * the reroute changed the node, while a reused ID with another payload is a conflict.
+ */
+async function rerouteFingerprint(input: RunJobRequest, config: ConfigSnapshot): Promise<string> {
+  let model = input.model;
+  if (model !== undefined) {
+    try {
+      model = resolveModelAlias(model, config.aliases, config.models);
+    } catch {
+      // An unknown model is reported by the route selection; here the raw spelling only has to be deterministic.
+    }
+  }
+  const payload = [
+    input.plan_id, input.subtask_id, input.harness, model, input.effort, input.prompt, input.system_context,
+    input.cwd?.trim() ? await canonicalCwd(input.cwd) : undefined, input.base_ref, input.inherit_mcp,
+    input.mcp_allowlist === undefined ? undefined : canonicalMcpAllowlist(input.mcp_allowlist), input.timeout_sec,
+    Boolean(input.strict_timeout), input.context_id, Boolean(input.fresh), input.role, input.mode, input.isolation, input.output,
+    input.scope, input.acceptance, input.label,
+  ];
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
 function canonicalModel(model: string, config: ConfigSnapshot): string {
@@ -3070,14 +3581,90 @@ async function checkWorktreeReuse(
   }
 }
 
-/** A held lock conflicts with `key` when it is the same path, or when either side is a plain directory containing the other. */
-function conflictsWithLocks(locks: SharedWriteLocks, key: string, lock: { git: boolean }): boolean {
-  for (const [heldKey, held] of locks) {
-    if (heldKey === key) return true;
-    if (held.git && lock.git) continue; // Distinct git checkouts are independent, even when one lies inside the other.
-    if (isInsidePath(heldKey, key) || isInsidePath(key, heldKey)) return true;
+/**
+ * A held lock conflicts with `key` when it is the same path, or when either side is a plain directory containing the other
+ * (`checkoutKeysConflict`, the rule the durable checkout quarantine shares).
+ */
+function conflictsWithLocks(locks: ReadonlyMap<string, CheckoutLockKind>, key: string, lock: CheckoutLockKind): boolean {
+  return conflictingLock(locks, key, lock) !== undefined;
+}
+
+/** The first held lock that conflicts with `key` (see `conflictsWithLocks`), with its key. */
+function conflictingLock<Lock extends CheckoutLockKind>(
+  locks: ReadonlyMap<string, Lock>, key: string, lock: CheckoutLockKind,
+): [heldKey: string, held: Lock] | undefined {
+  for (const entry of locks) {
+    if (checkoutKeysConflict(entry[0], entry[1], key, lock)) return entry;
   }
-  return false;
+  return undefined;
+}
+
+/** An integration refused because a server-owned gate cannot be checked; retrying or another model changes nothing. */
+function integrationGateBlocked(message: string, details: Record<string, unknown>): StructuredError {
+  return { code: "INTEGRATION_GATE_BLOCKED", message, retryable: false, failure_scope: "job", safe_to_reroute: false, details };
+}
+
+/**
+ * The refusal of a gate a candidate inherited from a job it continues, told about the candidate (`carrier`) instead of that job:
+ * the code and retryability of the gate are kept, `details.job_id` names the candidate, and the job, plan and node the gate
+ * belongs to are listed as its origin.
+ */
+function inheritedGateRefusal(cause: unknown, carrier: JobRecord, ancestor: JobRecord & { plan_id: string }): StructuredError {
+  const refusal = asStructuredError(cause, []);
+  const { subtask_id: _originSubtask, plan_id: _originPlan, ...details } = refusal.details ?? {};
+  const origin = ancestor.subtask_id !== undefined
+    ? `subtask ${JSON.stringify(ancestor.subtask_id)} of plan ${ancestor.plan_id}` : `plan ${ancestor.plan_id}`;
+  return {
+    ...refusal,
+    message: `Integration refused: job ${carrier.job_id} continues job ${ancestor.job_id} (${origin}) and carries its work, so that ` +
+      `job's integration gates bind it too. ${refusal.message}`,
+    details: {
+      ...details,
+      ...(carrier.plan_id !== undefined ? { plan_id: carrier.plan_id } : {}),
+      ...(carrier.subtask_id !== undefined ? { subtask_id: carrier.subtask_id } : {}),
+      job_id: carrier.job_id, inherited_gate: true, origin_job_id: ancestor.job_id, origin_plan_id: ancestor.plan_id,
+      ...(ancestor.subtask_id !== undefined ? { origin_subtask_id: ancestor.subtask_id } : {}),
+    },
+  };
+}
+
+/**
+ * The refusal of an operation that would write into a quarantined checkout. Never retryable and never safe to reroute: another
+ * model would write into the same checkout, and only the local operator can lift the quarantine.
+ */
+function checkoutQuarantinedError(
+  quarantine: Pick<CheckoutQuarantineEntry, "key" | "job_id" | "quarantined_at">, operation: QuarantinedOperation,
+): StructuredError {
+  return {
+    code: "CHECKOUT_QUARANTINED",
+    message: `The ${operation} is refused: checkout ${quarantine.key} is quarantined because job ${quarantine.job_id} could not ` +
+      "terminate its process tree, so escaped processes may still be changing files there. Stop them, then let the local operator " +
+      `run "agrmcp worktrees quarantine clear --cwd <checkout> --expect-job ${quarantine.job_id}". No MCP call clears it; ` +
+      'use isolation "worktree" for work that must not wait.',
+    retryable: false,
+    failure_scope: "job",
+    safe_to_reroute: false,
+    details: { quarantined_job_id: quarantine.job_id, checkout_key: quarantine.key, quarantined_at: quarantine.quarantined_at },
+  };
+}
+
+/**
+ * The refusal of `operation` in a checkout another job's live writer lease overlaps. Nothing is quarantined: the writer may simply
+ * still be running (in this runner or another process), so the refusal ends once its lease is released.
+ */
+function checkoutLeasedError(
+  lease: Pick<CheckoutLease, "key" | "job_id" | "pid" | "acquired_at">, operation: QuarantinedOperation,
+): StructuredError {
+  return {
+    code: "CHECKOUT_QUARANTINED",
+    message: `The ${operation} is refused: checkout ${lease.key} is held by the live writer lease of job ${lease.job_id} ` +
+      `(runner process ${lease.pid}, since ${lease.acquired_at}), so a second writer or an apply there would race it. ` +
+      "Wait for that job to finish, then retry; no quarantine was recorded.",
+    retryable: true,
+    failure_scope: "job",
+    safe_to_reroute: false,
+    details: { live_writer_job_id: lease.job_id, checkout_key: lease.key, writer_lease_held: true },
+  };
 }
 
 function isMissing(error: unknown): boolean {
@@ -3615,7 +4202,6 @@ function persistedRecordOf(plan: StoredPlan): PersistedPlanRecord {
   const waveOf = new Map(waves.flatMap((ids, index) => ids.map((id) => [id, index + 1] as const)));
   const preview = {
     ...plan,
-    preset: plan.preset ?? "custom",
     created_at: plan.created_at ?? new Date().toISOString(),
     waves,
     items: items.map((item) => ({
@@ -3631,6 +4217,39 @@ function persistedRecordOf(plan: StoredPlan): PersistedPlanRecord {
   return plan.auto_advance_paused ? { ...record, auto_advance_paused: true } : record;
 }
 
+/** The compact `plan_created` journal entry of a plan: its shape and the limits it will be held to. */
+function planCreatedEvent(record: PersistedPlanRecord): PlanEventInput {
+  const budget = record.budget_policy;
+  const limits = budget === undefined ? [] : [
+    ...(budget.max_jobs !== undefined ? [`max_jobs=${budget.max_jobs}`] : []),
+    ...(budget.max_wall_clock_sec !== undefined ? [`max_wall_clock_sec=${budget.max_wall_clock_sec}`] : []),
+    ...(budget.max_output_tokens !== undefined ? [`max_output_tokens=${budget.max_output_tokens}`] : []),
+    ...(budget.max_cost_usd !== undefined ? [`max_cost_usd=${budget.max_cost_usd}`] : []),
+  ];
+  const parts = [
+    ...(record.preset !== undefined ? [`preset=${record.preset}`] : []), ...(record.workflow_kind ? [`workflow=${record.workflow_kind}`] : []), `nodes=${record.node_order.length}`,
+    ...limits, ...(record.kill_after_consecutive_failures ? [`kill_after=${record.kill_after_consecutive_failures}`] : []),
+  ];
+  return { kind: "plan_created", detail: parts.join(" "), ...(budget ? { ratio: budget.wind_down_ratio } : {}) };
+}
+
+/** The `verification_recorded` journal entry of one stored piece of evidence (metadata only, never the summary). */
+function verificationEvent(
+  evidence: VerificationEvidence, target: Pick<PlanEventInput, "job_id" | "subtask_id" | "integration_id">,
+): PlanEventInput {
+  return {
+    kind: "verification_recorded", ...target, status: evidence.status, source: evidence.source,
+    ...(evidence.check_id !== undefined ? { check_id: evidence.check_id } : {}),
+    ...(evidence.candidate_sha !== undefined ? { candidate_sha: evidence.candidate_sha } : {}),
+    ...(evidence.exit_code !== undefined ? { exit_code: evidence.exit_code } : {}),
+  };
+}
+
+/** Which limit put a plan into wind-down, and how far along it is (for the `budget_wind_down` journal entry). */
+function windDownDetail(budget: { triggering_metric?: string; max_ratio: number } | undefined): string | undefined {
+  return budget === undefined ? undefined : `${budget.triggering_metric ?? "limit"} at ${Math.round(budget.max_ratio * 100)}%`;
+}
+
 /** The in-memory plan rebuilt from its ledger record, so runs keep working after eviction or a server restart. */
 function storedPlanOf(record: PersistedPlanRecord): StoredPlan {
   return {
@@ -3643,6 +4262,8 @@ function storedPlanOf(record: PersistedPlanRecord): StoredPlan {
     waves: record.waves, workflow_kind: record.workflow_kind, auto_advance: record.auto_advance,
     auto_advance_paused: record.auto_advance_paused, tournament_groups: record.tournament_groups,
     ...(record.workflow_policy ? { workflow_policy: record.workflow_policy } : {}),
+    ...(record.budget_policy ? { budget_policy: record.budget_policy } : {}),
+    ...(record.kill_after_consecutive_failures ? { kill_after_consecutive_failures: record.kill_after_consecutive_failures } : {}),
     items: record.node_order.map((id) => {
       const { state: _state, ...node } = record.nodes[id];
       return { ...node };
@@ -3887,6 +4508,49 @@ function worktreeCwd(worktree: WorktreeInfo): string {
   return worktree.relative_cwd ? join(worktree.path, worktree.relative_cwd) : worktree.path;
 }
 
+const VERIFICATION_STATUSES: ReadonlySet<string> = new Set(["passed", "failed", "blocked", "unverified"]);
+const MAX_VERIFICATION_CHECK_ID_CHARS = 128;
+const MAX_VERIFICATION_SUMMARY_BYTES = 1_024;
+
+/**
+ * Whether a staged integration carries the evidence `defaults.require_verified_apply` demands: a passing result from the host or a
+ * delegated sandbox job (never a self-report) bound to this stage's exact commit and, when the stage has one, artifact digest.
+ */
+function verificationSatisfiesApply(staged: StagedIntegration): boolean {
+  const evidence = staged.verification;
+  if (!evidence || evidence.status !== "passed") return false;
+  if (evidence.source !== "host" && evidence.source !== "delegated_sandbox") return false;
+  if (typeof evidence.check_id !== "string" || evidence.check_id.trim().length === 0) return false;
+  if (evidence.exit_code !== undefined && evidence.exit_code !== 0) return false;
+  // A stage without an immutable artifact digest can never be matched to evidence: it is never accepted.
+  const digest = staged.worktree.artifact_digest;
+  if (!digest) return false;
+  return evidence.candidate_sha === staged.candidate_sha && evidence.artifact_digest === digest;
+}
+
+/** A verification read back from disk; anything malformed is dropped, so a damaged record never counts as evidence. */
+function parseStoredVerification(value: unknown): VerificationEvidence | undefined {
+  const raw = asJsonObject(value);
+  if (!raw || typeof raw.status !== "string" || !VERIFICATION_STATUSES.has(raw.status) ||
+      (raw.source !== "host" && raw.source !== "delegated_sandbox" && raw.source !== "self_reported") ||
+      typeof raw.recorded_at !== "string" || !Number.isFinite(Date.parse(raw.recorded_at))) return undefined;
+  // A present but malformed exit code damages the whole record: stripping it would make it look like an omitted exit code,
+  // which `verificationSatisfiesApply` accepts, so a corrupted failing result could pass as a clean one.
+  if (raw.exit_code !== undefined &&
+      (typeof raw.exit_code !== "number" || !Number.isSafeInteger(raw.exit_code) || raw.exit_code < 0)) return undefined;
+  const text = (field: string): string | undefined => typeof raw[field] === "string" ? raw[field] : undefined;
+  const exitCode = typeof raw.exit_code === "number" ? raw.exit_code : undefined;
+  return {
+    status: raw.status as VerificationEvidence["status"], source: raw.source, recorded_at: raw.recorded_at,
+    ...(text("candidate_sha") !== undefined ? { candidate_sha: text("candidate_sha") } : {}),
+    ...(text("artifact_digest") !== undefined ? { artifact_digest: text("artifact_digest") } : {}),
+    ...(text("check_id") !== undefined ? { check_id: text("check_id") } : {}),
+    ...(exitCode !== undefined ? { exit_code: exitCode } : {}),
+    ...(text("source_job_id") !== undefined ? { source_job_id: text("source_job_id") } : {}),
+    ...(text("summary") !== undefined ? { summary: text("summary") } : {}),
+  };
+}
+
 /** A remembered prompt: redacted, clipped, and whether either changed it (then it is no longer the caller's full task). */
 interface PromptExcerpt {
   excerpt: string;
@@ -3931,8 +4595,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   /** `client_request_id` -> settles once the admission that owns it queued its job or ended; a concurrent duplicate waits on it. */
   private readonly requestAdmissions = new Map<string, Promise<void>>();
   private readonly sharedWrites: SharedWriteLocks = new Map();
-  /** Shared-write locks whose job could not terminate its process tree: escaped processes may still change the checkout. */
-  private readonly poisonedSharedWrites: SharedWriteLocks = new Map();
+  /**
+   * Shared-write locks whose job could not terminate its process tree: escaped processes may still change the checkout. The
+   * in-process half of the checkout quarantine; the durable half is `<stateDir>/quarantine.json` (`checkout-quarantine.ts`), which
+   * survives a restart and is seen by every runner. Neither is ever cleared by this class.
+   */
+  private readonly poisonedSharedWrites = new Map<string, PoisonedSharedWrite>();
+  /** Directory of the durable checkout quarantine store. */
+  private readonly stateDir: string;
   private readonly ledger = new ConcurrencyLedger();
   /** Latest host-wide cap on running jobs, refreshed from the config of every run. */
   private hostCap = 0;
@@ -3960,6 +4630,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private seq = 0;
   private accepting = true;
   private readonly planLedger: PlanLedger;
+  /** Append-only, redacted, bounded decision journal of each plan (`<plansDir>/events/<plan_id>.jsonl`). */
+  private readonly eventLog: PlanEventLog;
   /** Durable repo-scoped review lineages (`<plansDir>/lineage/`): the review cap holds across plans, standalone reviews and continuations. */
   private readonly lineageLedger: LineageLedger;
   /** Bounded cache: working directory (and known Git common dir) -> lineage repository key. */
@@ -3993,6 +4665,13 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private readonly persistedExpiry = new Map<string, number>();
   /** Refusal reroutes admitted in this process per logical subtask (`plan\0subtask`); the ledger holds the persisted count. */
   private readonly refusalReroutesUsed = new Map<string, number>();
+  /**
+   * In-memory only: the exact request of a failed plan job that is safe to reroute, by job ID, so a caller reroute that omits the
+   * prompt restarts the subtask with its original prompt and system context. Bounded by `MAX_REMEMBERED_REROUTE_REQUESTS`.
+   */
+  private readonly rerouteRequests = new Map<string, RememberedRequest>();
+  /** Plan subtasks (`plan\0subtask`) with an admission in flight in this process; `skipNode` refuses to race one. */
+  private readonly admittingSubtasks = new Map<string, number>();
   /** One snapshot commit per plan wave and source checkout, shared by the parallel write worktrees that start from it. */
   private readonly waveSnapshots = new Map<string, Promise<WaveSnapshot>>();
   /** Git common dirs a wave snapshot was taken in, so `pruneDiskRuns` can expire their snapshot refs (bounded). */
@@ -4000,12 +4679,21 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
 
   /** Startup reconciliation of jobs a previous (dead) orchestrator left queued or running; awaited by `shutdown`. */
   private readonly startupReconcile: Promise<string[]>;
+  /** Job IDs this process reserved in a plan ledger whose own record does not exist yet; not a lost job while the admission runs. */
+  private readonly reservedJobIds = new Set<string>();
+  /** The error of the latest failed orphan reconciliation; set means startup recovery is incomplete, so plan admission is refused. */
+  private recoveryFailure: unknown;
+  /** Settles when startup recovery finished (never rejects); every plan-bound admission waits for it before judging a budget or breaker. */
+  private readonly recoveryReady: Promise<unknown>;
 
   constructor(private readonly options: RunnerOptions) {
     this.store = new JobStore(options.runsDir);
+    this.stateDir = resolve(options.stateDir ?? (options.runsDir !== undefined ? dirname(resolve(options.runsDir)) : getStateDir()));
     this.planLedger = options.planLedger ?? new PlanLedger(this.store.getPlansDir());
     this.lineageLedger = new LineageLedger(this.store.getPlansDir());
+    this.eventLog = new PlanEventLog(this.store.getPlansDir());
     this.startupReconcile = this.reconcileOrphanedJobs(true);
+    this.recoveryReady = this.startupReconcile;
   }
 
   getRuntimeDegradations(): RuntimeDegradation[] {
@@ -4172,7 +4860,10 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       logger.warn("Could not build the persistent plan record.", { error: asStructuredError(cause, []) });
       return;
     }
-    this.trackLedger(plan.plan_id, () => this.planLedger.savePlan(record, this.envSecrets()));
+    this.trackLedger(plan.plan_id, async () => {
+      await this.planLedger.savePlan(record, this.envSecrets());
+      await this.emitPlanEvent(plan.plan_id, planCreatedEvent(record));
+    });
   }
 
   async savePlanDurable<T extends Plan>(plan: T): Promise<void> {
@@ -4182,7 +4873,18 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     await this.writeLedger(plan.plan_id, async () => {
       await this.planLedger.savePlan(record, this.envSecrets());
       this.cachePlan(snapshot);
+      await this.emitPlanEvent(plan.plan_id, planCreatedEvent(record));
     });
+  }
+
+  /** Appends one decision to the plan's journal; redacted and bounded by the journal itself, and it never throws into a job. */
+  private async emitPlanEvent(planId: string | undefined, event: PlanEventInput): Promise<void> {
+    if (planId === undefined) return;
+    try {
+      await this.eventLog.appendSafe(planId, event, this.envSecrets());
+    } catch (cause) {
+      logger.warn("Could not append a plan event.", { planId, kind: event.kind, error: asStructuredError(cause, []) });
+    }
   }
 
   private cachePlan(plan: Plan): void {
@@ -4223,7 +4925,33 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     } catch {
       return undefined; // An ID the ledger cannot name is simply not stored.
     }
-    if (record && !this.plans.has(planId)) this.cachePlan(storedPlanOf(record) as Plan);
+    this.hydratePlan(planId, record);
+    return record;
+  }
+
+  /**
+   * Brings what the ledger knows about a plan into this process: the cached plan (so runs work after a restart) and the plan's
+   * durable MCP tightening, which only ever narrows the one remembered here (so a restart never widens a later wave or reroute).
+   */
+  private hydratePlan(planId: string, record: PersistedPlanRecord | undefined): void {
+    if (!record) return;
+    if (!this.plans.has(planId)) this.cachePlan(storedPlanOf(record) as Plan);
+    if (record.mcp_tightening !== undefined) this.notePlanMcpTightening(planId, record.mcp_tightening);
+  }
+
+  /**
+   * Like `getPersistedPlan`, but only a ledger that provably does not exist (ENOENT) is `undefined`. A malformed, oversized,
+   * unreadable or symlinked ledger throws PLAN_NOT_FOUND, so a plan whose limits cannot be read is never mistaken for an ungoverned one.
+   */
+  private async loadPersistedPlanStrict(planId: string): Promise<PersistedPlanRecord | undefined> {
+    await this.ledgerWrites.get(planId);
+    let record: PersistedPlanRecord | undefined;
+    try {
+      record = await this.planLedger.loadPlanStrict(planId);
+    } catch {
+      throw failure("PLAN_NOT_FOUND", "The plan ledger could not be read; no work is admitted against limits that cannot be checked.");
+    }
+    this.hydratePlan(planId, record);
     return record;
   }
 
@@ -4302,6 +5030,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private trackNode(planId: string, subtaskId: string, update: (state: PlanNodeState) => PlanNodeState | undefined): Promise<void> {
     return this.trackLedger(planId, () => this.planLedger.updatePlan(planId, (plan) => {
       const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+      // A skipped node is terminal: a late write of an earlier attempt never revives it.
+      if (node?.state.status === "skipped") return;
       const next = node && update(node.state);
       if (node && next) node.state = { ...next, updated_at: new Date().toISOString() };
     }, this.envSecrets()));
@@ -4333,15 +5063,26 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
    * run is refused before its job was queued, so a rejection never spends a reroute or a round.
    */
   private async runInternal(input: RunJobRequest, internal: RunInternalOptions): Promise<JobRecord> {
-    const hold: RunHold = { rounds: [], committed: false };
+    assertSystemContextFits(input.system_context);
+    const hold: RunHold = { rounds: [], committed: false, enteredAt: performance.now() };
+    this.enterSubtaskAdmission(input, hold);
     try {
       await this.enterRequestGate(input.client_request_id, hold);
       return await this.admitRun(input, internal, hold);
+    } catch (cause) {
+      if (!hold.committed) this.noteAdmissionFailure(input, internal, cause);
+      throw cause;
     } finally {
-      // Not queued (a refusal, or a replay that answered with an existing job): every reservation made on the way is given back.
-      hold.openRequestGate?.();
-      this.releaseClaim(hold);
-      if (!hold.committed) await this.releaseHold(hold);
+      // Not queued (a refusal, or a replay that answered with an existing job): every reservation made on the way is given back,
+      // BEFORE the request gate opens, so a concurrent retry of the same client_request_id sees the rolled-back state.
+      try {
+        this.leaveSubtaskAdmission(hold);
+        this.releaseClaim(hold);
+        if (hold.reservedJobId !== undefined) this.reservedJobIds.delete(hold.reservedJobId);
+        if (!hold.committed) await this.releaseHold(hold);
+      } finally {
+        hold.openRequestGate?.();
+      }
     }
   }
 
@@ -4369,13 +5110,73 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     hold.claim = undefined;
   }
 
+  /** Marks the plan subtask as being admitted until its job is queued (or the run is refused), so a skip never races the admission. */
+  private enterSubtaskAdmission(input: RunJobRequest, hold: RunHold): void {
+    if (typeof input.plan_id !== "string" || typeof input.subtask_id !== "string") return;
+    this.markSubtaskAdmission(input.plan_id, input.subtask_id, hold);
+  }
+
+  /** Marks one node as being admitted by `hold` (once: a call that named the node on entry already holds the marker). */
+  private markSubtaskAdmission(planId: string, subtaskId: string, hold: RunHold): void {
+    if (hold.admittingKey !== undefined) return;
+    const key = refusalKey(planId, subtaskId);
+    this.admittingSubtasks.set(key, (this.admittingSubtasks.get(key) ?? 0) + 1);
+    hold.admittingKey = key;
+  }
+
+  private leaveSubtaskAdmission(hold: RunHold): void {
+    const key = hold.admittingKey;
+    if (key === undefined) return;
+    hold.admittingKey = undefined;
+    const remaining = (this.admittingSubtasks.get(key) ?? 1) - 1;
+    if (remaining > 0) this.admittingSubtasks.set(key, remaining);
+    else this.admittingSubtasks.delete(key);
+  }
+
+  /**
+   * An ordinary run of a plan subtask that was refused before any job existed because its saved route is unavailable leaves that
+   * on the node (`last_admission_error`): the evidence a caller reroute of a never-started node needs. A reroute's own refusal is
+   * never recorded (it says nothing about the saved route), and the write is best effort behind the plan's earlier ledger writes.
+   */
+  private noteAdmissionFailure(input: RunJobRequest, internal: RunInternalOptions, cause: unknown): void {
+    const { plan_id: planId, subtask_id: subtaskId } = input;
+    if (typeof planId !== "string" || typeof subtaskId !== "string" || input.reroute === true || internal.reroute === true) return;
+    if (typeof cause !== "object" || cause === null || !("code" in cause) || !("retryable" in cause)) return;
+    const error = cause as StructuredError;
+    if (!REROUTABLE_PRE_SPAWN_CODES.has(error.code)) return;
+    const failureScope = error.failure_scope ?? defaultFailureScope(error.code);
+    void this.trackLedger(planId, () => this.planLedger.recordAdmissionError(planId, subtaskId, { code: error.code, failure_scope: failureScope }));
+  }
+
   private async releaseHold(hold: RunHold): Promise<void> {
+    // The node reroute goes back first: it restores the node as the refusal reroute's own release expects to find it.
+    const nodeReroute = hold.nodeReroute;
+    hold.nodeReroute = undefined;
+    if (nodeReroute) await this.releaseNodeReroute(nodeReroute);
+    // An ordinary node admission goes back the same way: the node is as it was before this run marked it queued.
+    const nodeAdmission = hold.nodeAdmission;
+    hold.nodeAdmission = undefined;
+    if (nodeAdmission) {
+      const { planId, subtaskId, jobId, snapshot } = nodeAdmission;
+      await this.trackLedger(planId, () => this.planLedger.releaseNodeAdmission(planId, subtaskId, jobId, snapshot));
+    }
     const refusal = hold.refusal;
     hold.refusal = undefined;
     const rounds = hold.rounds.splice(0);
     const lineage = hold.lineage?.splice(0) ?? [];
     const producerLinks = hold.producerLinks?.splice(0) ?? [];
     hold.lineageTargets = undefined;
+    // A run refused before its job was queued never used its place in the plan budget.
+    const admission = hold.planAdmission;
+    hold.planAdmission = undefined;
+    if (admission) {
+      const rollback = await this.planLedger.rollbackPlanAdmission(admission.planId, admission.jobId).catch(() => undefined);
+      // The ledger lifted a halt-induced pause: only the cached plan metadata follows it; `pausedPlans` is owned exclusively by manual `cancelPlan`.
+      if (rollback?.restored_auto_advance === true) {
+        const cached = this.plans.get(admission.planId);
+        if (cached) cached.auto_advance_paused = false;
+      }
+    }
     // M10: producer links this admission added go first, so releasing the reservation that created a brand-new lineage then
     // finds it unreferenced and deletes it: a refused admission never leaves an unused lineage behind.
     for (const link of producerLinks) {
@@ -4397,6 +5198,119 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     for (const round of rounds) await this.releasePlanRoundHold(round);
   }
 
+  /**
+   * Counts one new job against the plan's budget and circuit breaker, or refuses it. A plan without a budget or breaker is not
+   * touched. A refusal is journaled and thrown: BUDGET_EXHAUSTED at 100% of a limit, PLAN_HALTED once the plan was halted, and a
+   * `BudgetWindDownSkip` when a batch launch meets a brand-new node during wind-down. Returns the reservation to give back when
+   * the run is refused later, before its job is queued.
+   */
+  private async reservePlanAdmission(input: {
+    plan: StoredPlan | undefined; request: ResolvedRunRequest; jobId: string; respectWindDown: boolean; planId: string | undefined;
+    /** The parent job of a bare continuation ran on a plan explicitly recorded as ungoverned (`plan_governed === false`). */
+    config: ConfigSnapshot; parentUngoverned?: boolean;
+    /** Fingerprint of the request payload behind its `client_request_id` (see `durableRequestFingerprint`). */
+    fingerprint?: string;
+  }): Promise<{ reserved?: RunHold["planAdmission"]; replayJobId?: string; governed?: boolean }> {
+    const { plan, request, jobId, respectWindDown, planId, config, parentUngoverned, fingerprint } = input;
+    if (planId === undefined) return {};
+    // Startup recovery settles what a dead process left unaccounted; no admission against a plan may race ahead of it.
+    await this.recoveryReady;
+    await this.assertRecoveryComplete();
+    const tracks = (candidate: { budget_policy?: unknown; kill_after_consecutive_failures?: number; halt_state?: unknown } | undefined): boolean =>
+      candidate !== undefined &&
+      (candidate.budget_policy !== undefined || (candidate.kill_after_consecutive_failures ?? 0) > 0 || candidate.halt_state !== undefined);
+    // The persisted plan is authoritative: a budget or breaker another process added (or a cache this process outdated) still binds.
+    const persisted = await this.loadPersistedPlanStrict(planId);
+    if (!persisted) {
+      const operatorCapsActive =
+        (config.defaults.max_jobs_per_plan ?? 0) > 0 ||
+        (config.defaults.max_wall_clock_sec_per_plan ?? 0) > 0 ||
+        (config.defaults.max_cost_usd_per_plan ?? 0) > 0 ||
+        (config.defaults.max_consecutive_plan_failures ?? 0) > 0;
+      // The ledger is provably absent (ENOENT; a malformed or unreadable one threw above). Fail closed whenever the caller explicitly
+      // named a plan, the plan tracks a budget/breaker, operator default caps are active, or the parent's governance is unknown or
+      // governed. Only a bare continuation of a parent recorded as explicitly ungoverned (`plan_governed === false`) whose ledger aged
+      // out keeps legacy continuation compatibility.
+      if (request.plan_id !== undefined || tracks(plan) || parentUngoverned !== true || operatorCapsActive) {
+        throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
+      }
+      return {};
+    }
+    if (!tracks(persisted) && !tracks(plan)) return {};
+    // A crash between a finished job's meta.json and its ledger settlement is closed before any budget or breaker is judged.
+    await this.settleUnsettledTerminals(planId);
+    const isContinuation = request.continue_from_job_id !== undefined;
+    const subtaskId = request.subtask_id;
+    const node = subtaskId !== undefined && persisted && Object.hasOwn(persisted.nodes, subtaskId) ? persisted.nodes[subtaskId] : undefined;
+    const isNewNode = !isContinuation && (node?.state.attempts ?? 0) === 0;
+    // Budgeted and breaker-only plans alike remember the request ID durably, with the payload fingerprint that makes a changed
+    // payload under a reused ID a conflict instead of a silent replay.
+    const hasRequestId = request.client_request_id !== undefined && request.client_request_id !== "";
+    const reserve = await this.planLedger.reservePlanAdmission(planId, {
+      jobId, isContinuation, isNewNode, respectWindDown,
+      ...(hasRequestId ? { clientRequestId: request.client_request_id } : {}),
+      ...(hasRequestId && fingerprint !== undefined ? { requestFingerprint: fingerprint } : {}),
+    });
+    if (!reserve.allowed && reserve.reason === "idempotency_conflict") {
+      throw failure("IDEMPOTENCY_CONFLICT", "The client request ID already exists with a different payload.", false);
+    }
+    if (reserve.allowed) {
+      // A retry that carries an already admitted client_request_id answers with that admission's job; this one counted nothing.
+      if (reserve.already_counted && reserve.existing_job_id !== undefined) return { replayJobId: reserve.existing_job_id, governed: true };
+      if (reserve.entered_wind_down) {
+        await this.emitPlanEvent(planId, { kind: "budget_wind_down", ratio: reserve.budget?.wind_down_ratio, detail: windDownDetail(reserve.budget) });
+      }
+      // Between this ledger reservation and the job's own record another admission must not read the gap as a lost job.
+      this.reservedJobIds.add(jobId);
+      return { reserved: { planId, jobId }, governed: true };
+    }
+    // A plan that carries limits but can no longer be read fails closed: nothing is admitted against limits that cannot be checked.
+    if (reserve.reason === "plan_missing") throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
+    await this.emitPlanEvent(planId, {
+      kind: "admission_denied", reason: reserve.reason, ...(subtaskId !== undefined ? { subtask_id: subtaskId } : {}),
+      // The code matches the error the caller receives: a plan halted by an exhausted budget still answers BUDGET_EXHAUSTED.
+      ...(reserve.reason === "budget_exhausted" || reserve.halt_state?.reason === "budget_exhausted" ? { error_code: "BUDGET_EXHAUSTED" }
+        : reserve.reason === "plan_halted" ? { error_code: "PLAN_HALTED" } : {}),
+    });
+    if (reserve.reason === "budget_wind_down") throw new BudgetWindDownSkip();
+    return this.refuseHaltedPlan(planId, reserve);
+  }
+
+  /**
+   * Startup recovery that failed (a ledger settlement that threw) must not read as "nothing to recover": plan-bound admission re-runs
+   * it, and while it still fails nothing is admitted against budgets or breakers that may be missing a dead process's usage.
+   */
+  private async assertRecoveryComplete(): Promise<void> {
+    if (this.recoveryFailure === undefined) return;
+    await this.reconcileOrphanedJobs(true);
+    if (this.recoveryFailure !== undefined) {
+      throw failure("INTERNAL_ERROR", "Recovery of jobs interrupted by an earlier process failed; no plan work is admitted until it succeeds.", false);
+    }
+  }
+
+  /** Journals and throws the typed refusal of a halted plan or an exhausted budget; never returns. */
+  private async refuseHaltedPlan(
+    planId: string, refusal: Extract<PlanAdmissionResult, { allowed: false }>, _options: { readOnlyProbe?: boolean } = {},
+  ): Promise<never> {
+    // Nothing is latched in process memory here: a refusal's halt is rollbackable (another runner may roll the admission back and lift
+    // it), so auto_advance reads the halt and its pause from the durable ledger each time (`isAdvancePaused`), never from a cache.
+    const halt = refusal.halt_state;
+    if (refusal.reason === "budget_exhausted") {
+      await this.emitPlanEvent(planId, { kind: "plan_halted", reason: "budget_exhausted", detail: halt?.message });
+      throw failure("BUDGET_EXHAUSTED", halt?.message ?? "The plan budget is exhausted; no new work is started.", false, {
+        details: { plan_id: planId, triggering_metric: refusal.budget?.triggering_metric ?? halt?.triggering_metric, budget: refusal.budget, next_step: "ask_user" },
+      });
+    }
+    if (halt?.reason === "budget_exhausted") {
+      throw failure("BUDGET_EXHAUSTED", halt.message, false, {
+        details: { plan_id: planId, triggering_metric: halt.triggering_metric, budget: refusal.budget, halt_state: halt, next_step: "ask_user" },
+      });
+    }
+    throw failure("PLAN_HALTED", halt?.message ?? "The plan was halted; no new work is started until the user decides.", false, {
+      details: { plan_id: planId, halt_state: halt, next_step: "ask_user" },
+    });
+  }
+
   private async admitRun(input: RunJobRequest, internal: RunInternalOptions, hold: RunHold): Promise<JobRecord> {
     const config = this.options.configManager.reloadIfChanged();
     if (config.cold_start_fallback) throw configInvalidError(this.options.configManager.userPath, config.config_warnings);
@@ -4415,20 +5329,40 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (replayedWithoutPlan) {
       // Found an already admitted job: the next duplicate need not queue behind this one's wait for that job to finish.
       hold.openRequestGate?.();
-      await replayedWithoutPlan.admission;
-      if (input.async !== true) await this.waitForCompletion(replayedWithoutPlan, input.wait_ms, input.signal);
+      if (input.async === true) await replayedWithoutPlan.admission;
+      else await this.waitForAdmittedCompletion(replayedWithoutPlan, remainingWaitMs(input.wait_ms, hold), input.signal);
       return structuredClone(replayedWithoutPlan.record);
     }
     // A plan evicted from memory, or saved by an earlier server process, is read back from the plan ledger.
     const storedPlan = cachedPlan ?? (normalizedInput.plan_id && await this.getPersistedPlan(normalizedInput.plan_id) ? this.getPlan(normalizedInput.plan_id) : undefined);
     const storedItem = storedPlan?.items?.find(({ id }) => id === normalizedInput.subtask_id);
-    if (storedItem && !normalizedInput.prompt?.trim() && normalizedInput.continue_from_job_id === undefined) {
+    // A reservation a dead runner left on the node (it died before the job's own record existed) is rolled back first, so neither
+    // the reroute nor the refusal checks below mistake it for an attempt that is still being admitted.
+    const namedSubtaskId = normalizedInput.subtask_id ?? (storedPlan?.items?.length === 1 ? storedPlan.items[0].id : undefined);
+    if (normalizedInput.plan_id !== undefined && namedSubtaskId !== undefined) {
+      await this.recoverDeadNodeReservations(normalizedInput.plan_id, namedSubtaskId);
+    }
+    // A node-level reroute is judged first: it answers a retried client_request_id with the job it already started, and otherwise
+    // names the new route, restores the failed attempt's request and carries its partial checkpoint before the ordinary admission.
+    let callerReroute: CallerReroute | undefined;
+    if (normalizedInput.reroute === true) {
+      const prepared = await this.prepareCallerReroute(normalizedInput, config);
+      if ("replayJobId" in prepared) return this.answerWithAdmittedJob(prepared.replayJobId, normalizedInput, hold);
+      ({ input: normalizedInput, reroute: callerReroute } = prepared);
+    } else if (normalizedInput.plan_id !== undefined && normalizedInput.subtask_id !== undefined) {
+      await this.assertNodeNotSkipped(normalizedInput.plan_id, normalizedInput.subtask_id);
+    }
+    const rerouting = internal.reroute === true || callerReroute !== undefined;
+    const rerouteSource: RerouteSource | undefined = callerReroute ?? (internal.reroute === true ? internal.reroutedFrom : undefined);
+    // A caller reroute that carries the failed attempt's checkpoint is still a run of the saved subtask: it keeps the stored prompt.
+    if (storedItem && !normalizedInput.prompt?.trim() && (normalizedInput.continue_from_job_id === undefined || callerReroute !== undefined)) {
       // A planned subtask may carry its own prompt; a blind judge's real context is assembled from the candidates.
       const storedPrompt = storedItem.prompt?.trim() ? storedItem.prompt
         : storedItem.is_judge && storedItem.judge_candidates?.length ? DEFAULT_JUDGE_PROMPT : undefined;
       if (storedPrompt) normalizedInput = { ...normalizedInput, prompt: storedPrompt };
     }
-    const autoParent = await this.findTimedOutParent(normalizedInput, storedPlan);
+    // A caller reroute already chose what it continues (a timed-out attempt is never rerouted), so nothing is auto-continued for it.
+    const autoParent = callerReroute ? undefined : await this.findTimedOutParent(normalizedInput, storedPlan);
     if (autoParent) normalizedInput = { ...normalizedInput, continue_from_job_id: autoParent.record.job_id };
     const parentState = this.lookupJob(normalizedInput.continue_from_job_id);
     // For a bare continuation (no plan_id on the call), look up the parent's saved subtask ONLY for `requires` enforcement
@@ -4441,20 +5375,38 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const refusedAttempt = await this.findRefusedAttempt(normalizedInput, storedPlan, parentState);
     const refusalReroute = refusedAttempt !== undefined && (normalizedInput.model !== undefined || normalizedInput.harness !== undefined);
     const request = this.hydrateRequest(
-      resolveRunRequest(normalizedInput, storedPlan, config, parentState?.record, internal.reroute === true || refusalReroute, savedRequiresSource, env),
+      resolveRunRequest(normalizedInput, storedPlan, config, parentState?.record, rerouting || refusalReroute, savedRequiresSource, env),
       storedPlan, parentState?.record, config.defaults.require_plan_id,
     );
     await assertPlanCwdMatches(storedPlan, request);
+    // The plan this job counts against: the call's own, or (a bare continuation) its parent's, resolved before any admission.
+    const effectivePlanId = request.plan_id ?? parentState?.record.plan_id;
     const fingerprint = request.client_request_id ? await requestFingerprint(request) : undefined;
     const existing = this.getReplay(request.client_request_id, fingerprint);
     if (existing) {
       // Found an already admitted job: the next duplicate need not queue behind this one's wait for that job to finish.
       hold.openRequestGate?.();
-      await existing.admission;
-      if (request.async !== true) await this.waitForCompletion(existing, request.wait_ms, request.signal);
+      if (request.async === true) await existing.admission;
+      else await this.waitForAdmittedCompletion(existing, remainingWaitMs(request.wait_ms, hold), request.signal);
       return structuredClone(existing.record);
     }
     const plannedItem = storedItem ?? (config.defaults.require_plan_id && storedPlan?.items?.length === 1 ? storedPlan.items[0] : undefined);
+    // The plan node this run is an attempt of, as one indivisible (plan_id, subtask_id) pair: named by the call, the only node of
+    // a strict single-subtask plan, or (a continuation inside its parent's plan) the node its parent ran. It is resolved before
+    // the skip check, the ledger reservation and the job record, so none of them ever sees half a pair.
+    const nodeTarget = nodeTargetOf({ request, plannedItem, parent: parentState?.record, planId: effectivePlanId });
+    if (nodeTarget && (normalizedInput.plan_id !== nodeTarget.planId || normalizedInput.subtask_id !== nodeTarget.subtaskId)) {
+      // The call did not name this pair itself, so the checks the named pair got on entry are made for the resolved one here.
+      this.markSubtaskAdmission(nodeTarget.planId, nodeTarget.subtaskId, hold);
+      await this.recoverDeadNodeReservations(nodeTarget.planId, nodeTarget.subtaskId);
+      await this.assertNodeNotSkipped(nodeTarget.planId, nodeTarget.subtaskId);
+    }
+    if (plannedItem?.is_judge === true && request.continue_from_job_id !== undefined) {
+      const judgeParent = this.lookupJob(request.continue_from_job_id)?.record;
+      if (judgeParent?.role !== "judge" && judgeParent?.contract_kind !== "judge") {
+        throw invalidInputError("A blind judge can only continue its own earlier attempt; continue_from_job_id names a non-judge job, which could leak a candidate's identity.");
+      }
+    }
     if (config.defaults.require_plan_id && !request.plan_id) throw failure("PLAN_REQUIRED", "A plan ID is required.");
     if (config.defaults.require_plan_id && storedPlan?.config_revision !== undefined && storedPlan.config_revision !== config.revision) {
       throw failure("PLAN_NOT_FOUND", "The plan has no current config revision; generate a fresh plan before running.");
@@ -4486,6 +5438,42 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (mode === "write" && output === "verdict") {
       throw invalidInputError('output "verdict" is a readonly review contract; run the review with mode "readonly".');
     }
+    // A bare continuation (no harness, no model) keeps the parent's route, so it also keeps why that route was chosen: a parent
+    // that ran a fallback route is not turned into an "override" just because the plan item names another route.
+    const parentRecord = parentState?.record;
+    const inheritedSource = normalizedInput.harness === undefined && normalizedInput.model === undefined &&
+      parentRecord?.harness === harnessId && parentRecord.model === modelId ? parentRecord.selection_source : undefined;
+    const plannedRoute = plannedItem ?? savedRequiresSource?.item;
+    // A caller reroute is recorded as what it is: the node's saved route and its job both say "reroute".
+    const selectionSource: SelectionSource | undefined = callerReroute ? "reroute" : inheritedSource ?? actualSelectionSource({
+      planned: plannedRoute, harnessId, modelId, reroute: internal.reroute === true, refused: refusedAttempt,
+    });
+    // The route is admitted here, before any queue claim, review round, worktree or process exists: the operator's routing
+    // policy judges every run, the role floor every role-bound one. Only an unchanged intentional preset pick (the planned route
+    // and effort, or the parent's own route and effort) is the operator's choice and stays exempt from the floor; a direct run, an
+    // override, a catalog match, a reroute or a switched model or effort is judged on the route that runs.
+    const unchangedPreset = selectionSource === "preset" &&
+      (inheritedSource !== undefined ? parentRecord?.effort === effort : plannedRoute?.effort === effort);
+    // A continuation keeps the role of the work it continues: the saved plan node's, else its parent's. The call may repeat that
+    // role but never name another one, which would swap the role floor the route is judged against (and drop it from the record).
+    // The node is the resolved (plan_id, subtask_id) pair, not only an item the call named: a continuation that passes plan_id
+    // without subtask_id is still an attempt of its parent's node, and that node's saved role binds it before the parent's record
+    // (which may name no role) is consulted.
+    const targetNodeItem = nodeTarget !== undefined && storedPlan?.plan_id === nodeTarget.planId
+      ? storedPlan.items?.find(({ id }) => id === nodeTarget.subtaskId) : undefined;
+    const savedNodeRole = plannedRoute?.role ?? plannedRoute?.task_type ?? targetNodeItem?.role ?? targetNodeItem?.task_type;
+    const inheritedRole = request.continue_from_job_id !== undefined ? savedNodeRole ?? parentRecord?.role : undefined;
+    if (inheritedRole !== undefined && normalizedInput.role !== undefined && !sameRole(normalizedInput.role, inheritedRole)) {
+      throw invalidInputError(`role ${JSON.stringify(normalizedInput.role)} does not match the role ${JSON.stringify(inheritedRole)} of the ` +
+        "work this run continues; omit role to keep it, or start a new job without continue_from_job_id for another role.", ["role"]);
+    }
+    const runRole = inheritedRole ?? request.role;
+    assertRouteAdmission({
+      config, role: runRole, harnessId, harness, modelId, model,
+      // The shared gate judges the effort the CLI really runs at (a model name may pin its own), not the catalog effort.
+      effort,
+      selectionSource: admissionSourceOf({ selectionSource, unchangedPreset, reroute: rerouting }),
+    });
     const isolation = request.isolation ?? "shared";
     // Strict single-item plans also support legacy callers that omit subtask_id.
     if (config.defaults.require_plan_id && storedPlan?.items && request.subtask_id === undefined) {
@@ -4592,6 +5580,38 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     // All caps follow the newest config read, so an older request that finishes its setup later cannot undo a newer cap.
     const sessionCap = this.adoptSessionCap(sessionKey, Math.floor(config.defaults.max_concurrency), configRead);
     const harnessCap = Math.min(concurrency.effective_cap, this.rememberHarnessConcurrency(sessionKey, harnessId, concurrency, configRead).effective_cap);
+    // The plan budget and circuit breaker: an idempotent replay already returned above, so a replay never counts twice. A
+    // refusal throws here, before any queue claim, review round or worktree exists.
+    // A bare continuation names no plan: the plan it belongs to is its parent's, and that plan's budget and halt state bind it too.
+    const admission = await this.reservePlanAdmission({
+      plan: storedPlan, request, jobId, respectWindDown: internal.respectWindDown === true, planId: effectivePlanId,
+      config, parentUngoverned: parentState?.record.plan_governed === false,
+      ...(request.client_request_id ? {
+        fingerprint: await durableRequestFingerprint(request, plannedItem?.cwd_from, {
+          ...(normalizedInput.role !== undefined ? { callerRole: normalizedInput.role } : {}),
+          ...(!plannedItem && requires !== undefined ? { callerRequires: requires } : {}),
+        }),
+      } : {}),
+    });
+    hold.planAdmission = admission.reserved;
+    if (admission.reserved) hold.reservedJobId = admission.reserved.jobId;
+    if (admission.replayJobId !== undefined) {
+      // The client_request_id was already admitted (possibly by another server process): that job answers, nothing is started twice.
+      return this.answerWithAdmittedJob(admission.replayJobId, request, hold);
+    }
+    // The durable checkout quarantine (another runner's, or this one's from before a restart) refuses EVERY shared write here,
+    // fresh or continued, before a queue slot, review round or reroute is reserved. The in-memory half is re-checked synchronously below.
+    if (mode === "write" && isolation === "shared") {
+      await this.assertCheckoutNotQuarantined(cwd.gitTopLevel ?? cwd.realCwd, { git: cwd.gitTopLevel !== undefined },
+        request.continue_from_job_id === undefined ? "shared write" : "continuation of a shared write");
+    }
+    // A continuation that would move back into its parent's worktree is judged against the durable quarantine of that worktree
+    // too (the in-memory half is judged synchronously in `resolveContinuation`): a quarantined worktree, or one whose quarantine
+    // cannot be read, is never reused.
+    const parentWorktree = request.continue_from_job_id !== undefined && mode === "write" && isolation === "worktree" &&
+      parentState?.worktreeRemoved !== true ? parentState?.record.worktree : undefined;
+    const parentWorktreeQuarantined = parentWorktree !== undefined &&
+      await this.assertWorktreeNotQuarantined(parentWorktree.path, "continuation in a worktree").then(() => false, () => true);
 
     // Ledger reservations are made before the synchronous admission section (they are async, under the plan's cross-process
     // lock) and given back by `runInternal` when any admission check below refuses the run, so a rejection never spends them.
@@ -4626,7 +5646,13 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         baseRefBound = true;
       }
     }
-    const reservesLedger = refusalGate !== undefined || hold.pendingRounds !== undefined || (hold.lineageTargets?.length ?? 0) > 0;
+    // A reroute of a plan node spends the node's shared reroute counter in the ledger, whoever asked for it.
+    const nodeReroute = rerouteSource !== undefined && nodeTarget !== undefined ? { ...nodeTarget, source: rerouteSource } : undefined;
+    // Every other attempt of a plan node is admitted in the ledger as well: checked not to be skipped and marked queued in one
+    // write under the plan lock `skipNode` writes under, so a skip and an admission can never both win.
+    const nodeAdmission = nodeReroute === undefined ? nodeTarget : undefined;
+    const reservesLedger = refusalGate !== undefined || hold.pendingRounds !== undefined || (hold.lineageTargets?.length ?? 0) > 0 ||
+      nodeReroute !== undefined || nodeAdmission !== undefined;
     const earlySaturation = reservesLedger ? capacitySaturation() : undefined;
     if (earlySaturation) throw this.queueFullError(earlySaturation, candidate, hostCap, maxQueued);
     if (reservesLedger) {
@@ -4647,6 +5673,55 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       });
     }
     if (hold.pendingRounds) await this.reserveReviewRounds(hold, jobId, config.defaults.max_review_rounds);
+    // The plan's tightest MCP restriction is re-read and merged whenever it is needed: an async sibling may narrow the plan
+    // during any await of this admission, and an auto_advance wave or reroute must never miss that.
+    const resolveMcp = (): { mcpRequest: ResolvedRunRequest; latestPlanMcp: LaunchReadyMcpOptions | undefined; carried: LaunchReadyMcpOptions | undefined } => {
+      // A caller reroute carries what its failed attempt ran under, so a readonly attempt (whose own request is left as the
+      // caller sent it) is still recorded under that tightening and a later write reroute of the node cannot widen it.
+      const inherited = mergeMcpTightening(internal.planMcp, callerReroute?.inheritedMcp);
+      const latestPlanMcp = request.plan_id !== undefined && internal.followPlanMcp
+        ? mergeMcpTightening(inherited, this.planMcpTightening.get(request.plan_id))
+        : inherited;
+      // A reroute lands on another harness: an allowlist the plan narrowed meanwhile is cut to what that harness may load.
+      const destination = rerouting ? routeMcpPolicy(harness, adapter, config.defaults) : undefined;
+      const mcpRequest: ResolvedRunRequest = latestPlanMcp && mode === "write"
+        ? { ...request, ...rerouteMcpRequest(mode, request, latestPlanMcp, destination) }
+        : request;
+      return { mcpRequest, latestPlanMcp, carried: mergeMcpTightening(latestPlanMcp, mcpTighteningOf(mcpRequest)) };
+    };
+    // The MCP tightening this attempt runs under is written durably BEFORE any process is spawned (with the node reservation, or
+    // for a plan job outside the plan's nodes on the plan alone), so a reroute after a server restart can never widen it. An
+    // empty node record says the attempt ran unrestricted; the plan's own tightening only ever narrows and is never taken back.
+    const reservedMcp = resolveMcp().carried;
+    const foldIntoPlan = request.plan_id !== undefined && reservedMcp !== undefined
+      ? (current: PersistedMcpTightening | undefined) => mergeMcpTightening(current, reservedMcp) : undefined;
+    const mcpRecord: NodeMcpRecord = { node: reservedMcp ?? {}, ...(foldIntoPlan ? { foldIntoPlan } : {}) };
+    // What the plan's integration gates say about this node, read under the plan lock by the reservation below.
+    let integrationGated = nodeTarget !== undefined && parentState?.record.plan_id === nodeTarget.planId &&
+      parentState.record.subtask_id === nodeTarget.subtaskId ? parentState.record.integration_gated : undefined;
+    if (nodeTarget === undefined && request.plan_id !== undefined && foldIntoPlan) {
+      const planId = request.plan_id;
+      await this.writeLedger(planId, async () => {
+        this.notePlanMcpTightening(planId, await this.planLedger.tightenPlanMcp(planId, foldIntoPlan));
+      });
+    }
+    // Last of the ledger reservations: it marks the node queued on this job, and nothing below awaits before the job exists. For
+    // a reroute the cap (`defaults.max_node_reroutes`) is checked and spent in the same write; a later refusal gives it all back.
+    if (nodeReroute) {
+      // The route is saved with the reservation for every reroute, an auto_advance one included: the plan then says where the
+      // node really runs, which is what a sibling candidate's reroute is compared against.
+      hold.nodeReroute = await this.reserveNodeReroute({
+        ...nodeReroute, jobId, maxReroutes: maxNodeReroutesOf(config), mcp: mcpRecord,
+        route: { harness: harnessId, model: modelId, effort },
+        ...(callerReroute ? { clientRequestId: request.client_request_id, requestFingerprint: callerReroute.fingerprint } : {}),
+      });
+      integrationGated = hold.nodeReroute.integrationGated;
+    } else if (nodeAdmission) {
+      hold.nodeAdmission = await this.reserveNodeAdmission({
+        ...nodeAdmission, jobId, mcp: mcpRecord, ...(request.fresh === true ? { supersedeRunning: true } : {}),
+      });
+      integrationGated = hold.nodeAdmission?.integrationGated ?? integrationGated;
+    }
     // W1/P2: an unpinned pure delta re-review (every held lineage on round >= 2, one with prior open blockers) runs high/xhigh at
     // "medium" on the same model. A lineage still on round 1, or an effort the plan pinned (`override.effort`), keeps its effort;
     // a model- or harness-only override does not pin it.
@@ -4654,17 +5729,23 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const unpinnedEffort = normalizedInput.effort === undefined && plannedItem?.effort_pinned !== true;
     // F10a: a `delta_review` item the planner right-sized keeps its routed effort while any held lineage is still on round 1;
     // GLM F4: and when no lineage resolved at all (nothing to diff against, so it is a full review).
+    // The admitted effort is never raised past the operator's effort ceiling: a round-one effort above `defaults.max_effort` stays right-sized.
     const baseEffort = plannedItem?.base_effort;
     const restoredEffort = !deltaHold && unpinnedEffort && baseEffort !== undefined &&
-      baseEffort !== effort && model.efforts.includes(baseEffort) ? baseEffort : undefined;
+      baseEffort !== effort && model.efforts.includes(baseEffort) && policyCappedEffort(config, model, baseEffort) === baseEffort
+      ? baseEffort : undefined;
     const runEffort = deltaHold && unpinnedEffort ? rightSizedDeltaEffort(effort, model.efforts) : restoredEffort ?? effort;
+    // The effort the CLI really runs at (an Antigravity `<model>-high` name pins it), as the admission gate judged it; recorded
+    // only when it differs from the routed one, like the preview row's `native_effort`.
+    const pinnedNativeEffort = nativeRouteEffort(harness, model, runEffort);
+    const nativeEffortField = pinnedNativeEffort === runEffort ? {} : { native_effort: pinnedNativeEffort };
 
     // Admission and reservations are synchronous after path validation.
     const concurrentReplay = this.getReplay(request.client_request_id, fingerprint);
     if (concurrentReplay) {
       hold.openRequestGate?.();
-      await concurrentReplay.admission;
-      if (request.async !== true) await this.waitForCompletion(concurrentReplay, request.wait_ms, request.signal);
+      if (request.async === true) await concurrentReplay.admission;
+      else await this.waitForAdmittedCompletion(concurrentReplay, remainingWaitMs(request.wait_ms, hold), request.signal);
       return structuredClone(concurrentReplay.record);
     }
     this.assertAccepting();
@@ -4672,12 +5753,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (request.plan_id && internal.planCancelGen !== undefined) this.assertPlanAdmission(request.plan_id, internal.planCancelGen);
     // Re-read and merge the plan's tightest MCP restriction synchronously at admission so an async sibling that tightened
     // the plan during dependency/cwd validation is never missed by an auto_advance wave or reroute.
-    const latestPlanMcp = request.plan_id !== undefined && internal.followPlanMcp
-      ? mergeMcpTightening(internal.planMcp, this.planMcpTightening.get(request.plan_id))
-      : internal.planMcp;
-    const mcpRequest: ResolvedRunRequest = latestPlanMcp && mode === "write"
-      ? { ...request, ...rerouteMcpRequest(mode, request, latestPlanMcp) }
-      : request;
+    const { mcpRequest, latestPlanMcp } = resolveMcp();
     // R3-F4: pin base_ref to the immutable commit hash resolved at admission so a moving branch/HEAD never shifts what the
     // queued worktree checks out away from the artifact_digest bound to the lineage round.
     const effectiveRequest: ResolvedRunRequest = pinnedBaseCommit !== undefined
@@ -4696,43 +5772,44 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         "A continuation of this timed-out job is already queued or running; wait for it instead of starting a second one.", true);
     }
     const continuation = request.continue_from_job_id === undefined
-      ? undefined : this.resolveContinuation(request, cwd, mode, isolation);
+      ? undefined : this.resolveContinuation(request, cwd, mode, isolation, parentWorktreeQuarantined);
+    // A continuation carries the work of the jobs it continues (it may run in their worktree), whatever plan or node it runs
+    // under itself: the nodes those jobs ran are written on its record now, while the parent is still known, so integrating it
+    // later is gated by them too and never depends on a parent record that may be gone by then.
+    const originGateTargets = continuation === undefined ? undefined
+      : inheritedOriginGateTargets(continuation.parent.record, { planId: effectivePlanId, subtaskId: nodeTarget?.subtaskId });
+    if (originGateTargets !== undefined && originGateTargets.length > MAX_ORIGIN_GATE_TARGETS) {
+      throw invalidInputError(`continue_from_job_id names a chain that already crosses ${MAX_ORIGIN_GATE_TARGETS} plan nodes, whose ` +
+        "integration gates a further continuation could no longer carry; start a new job instead.", ["continue_from_job_id"]);
+    }
     const sharedWrite = mode === "write" && isolation === "shared";
     const sharedWriteKey = cwd.gitTopLevel ?? cwd.realCwd;
     const sharedWriteLock = { git: cwd.gitTopLevel !== undefined };
-    const poisonedWarnings: string[] = [];
     if (sharedWrite && conflictsWithLocks(this.sharedWrites, sharedWriteKey, sharedWriteLock)) {
       throw failure("CONCURRENCY_LIMIT", "A shared write job is already queued or running in this checkout.", true);
     }
     if (sharedWrite && this.isInsideActiveWorktree(cwd.realCwd)) {
       throw failure("CONCURRENCY_LIMIT", "A worktree containing this directory is in use by an active continuation job.", true);
     }
-    if (sharedWrite && conflictsWithLocks(this.poisonedSharedWrites, sharedWriteKey, sharedWriteLock)) {
-      if (continuation) throw failure("CONCURRENCY_LIMIT", POISONED_CONTINUATION_MESSAGE, false);
-      poisonedWarnings.push(POISONED_CHECKOUT_WARNING);
+    // A checkout poisoned during the awaits above (after the durable check) is refused here too, for a fresh write as for a continuation.
+    if (sharedWrite) {
+      this.assertCheckoutNotPoisoned(sharedWriteKey, sharedWriteLock, continuation ? "continuation of a shared write" : "shared write");
     }
     // Re-checked synchronously: a writer or a cleanup may have claimed the upstream worktree during the awaits above.
     if (readerWorktree) this.assertReaderLeaseAvailable(readerWorktree);
     const saturation = capacitySaturation();
     if (saturation) throw this.queueFullError(saturation, candidate, hostCap, maxQueued);
 
-    // A bare continuation (no harness, no model) keeps the parent's route, so it also keeps why that route was chosen: a parent
-    // that ran a fallback route is not turned into an "override" just because the plan item names another route.
-    const parentRecord = parentState?.record;
-    const inheritedSource = normalizedInput.harness === undefined && normalizedInput.model === undefined &&
-      parentRecord?.harness === harnessId && parentRecord.model === modelId ? parentRecord.selection_source : undefined;
-    const plannedRoute = plannedItem ?? savedRequiresSource?.item;
-    const selectionSource = inheritedSource ?? actualSelectionSource({
-      planned: plannedRoute, harnessId, modelId, reroute: internal.reroute === true, refused: refusedAttempt,
-    });
     // Judged on the actual route against the planned (or inherited) one, never on the plan's own selection source.
     const overrideReason = overrideReasonOf({
       planned: plannedRoute, parent: parentRecord, inherited: normalizedInput.harness === undefined && normalizedInput.model === undefined,
-      reroute: internal.reroute === true, selectionSource, harnessId, modelId,
+      reroute: rerouting, selectionSource, harnessId, modelId,
       callerNamedRoute: normalizedInput.harness !== undefined || normalizedInput.model !== undefined,
     });
     // The record keeps the canonical role id (aliases resolved), and the caller's spelling only when it differs.
-    const canonicalRole = request.role === undefined ? undefined : resolveRoleId(request.role);
+    // A continuation records the role it inherited, so the next hop of the chain is judged against the same role floor.
+    const canonicalRole = runRole === undefined ? undefined : resolveRoleId(runRole);
+    const callerRole = inheritedRole !== undefined ? normalizedInput.role ?? inheritedRole : request.role;
     const borrowedWorktree = readerWorktree ?? continuation?.reusedWorktree;
     const launchedVendor = vendorOfRoute(config, harnessId, modelId);
     const record: LaunchedJobRecord = {
@@ -4744,20 +5821,28 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       model: modelId,
       cli_model: model.cli_model,
       effort: runEffort,
+      ...nativeEffortField,
       mode,
       isolation,
       security_guarantee: securityGuarantee,
-      role: canonicalRole === "" ? request.role : canonicalRole,
-      ...(request.role !== undefined && canonicalRole !== "" && canonicalRole !== request.role ? { role_requested: request.role } : {}),
+      role: canonicalRole === "" ? runRole : canonicalRole,
+      ...(callerRole !== undefined && canonicalRole !== undefined && canonicalRole !== "" && canonicalRole !== callerRole
+        ? { role_requested: callerRole } : {}),
       ...(overrideReason ? { override_reason: overrideReason } : {}),
       // Lets a later process tell a job orphaned by a dead orchestrator from one another live process still runs.
       owner: { pid: process.pid, host_id: currentHostId() },
       // meta.json and every status reply carry the label, so a secret a caller put in it never reaches them.
       label: request.label === undefined ? undefined : redactSecrets(request.label, getSecrets(env)),
-      plan_id: request.plan_id,
-      subtask_id: request.subtask_id,
+      plan_id: effectivePlanId,
+      // Explicit for every plan-bound job: only `false` (proven ungoverned) lets a later bare continuation outlive an absent ledger.
+      ...(effectivePlanId !== undefined ? { plan_governed: admission.governed === true || parentState?.record.plan_governed === true } : {}),
+      // Read from the ledger under the plan lock when the node was reserved; a job the ledger could not be asked about keeps what
+      // its parent (of the same plan) recorded, and otherwise stays unknown, which integration treats as gated.
+      ...(integrationGated !== undefined ? { integration_gated: integrationGated } : {}),
+      subtask_id: nodeTarget?.subtaskId,
       context_id: request.context_id,
       continued_from: continuation?.parent.record.job_id,
+      ...(originGateTargets !== undefined ? { origin_gate_targets: originGateTargets } : {}),
       ...(hold.lineage?.length
         ? { lineage_id: hold.lineage[0].lineageId, lineage_ids: [...new Set(hold.lineage.map((reservation) => reservation.lineageId))] }
         : {}),
@@ -4782,7 +5867,6 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         ...(autoParent && continuation ? [`Auto-continued from timed-out job ${autoParent.record.job_id} (same plan_id and subtask_id) to ` +
           "preserve its progress; pass fresh: true to start over instead."] : []),
         ...(continuation?.warnings ?? []),
-        ...poisonedWarnings,
         ...nativeOffOverrideWarnings(adapter, harness, mode, nativeOverride),
         ...(deltaHold && runEffort !== effort ? [`Delta re-review (round ${deltaHold.round} of lineage ${deltaHold.lineageId}): effort ` +
           `right-sized from ${effort} to ${runEffort} on the same model; pass effort explicitly to keep ${effort}.`] : []),
@@ -4824,12 +5908,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const state: JobState = {
       record, execution: {
         request: effectiveRequest, cwd, defaults: config.defaults, harness, model, adapter, env, nativeSubagents, mcp: effectiveMcp, harnessCap,
-        sessionKey, plan: { item: plannedItem, output, scope, acceptance },
+        sessionKey, plan: { item: plannedItem, output, scope, acceptance }, roles: config.roles,
       },
       gitCommonDir: cwd.gitCommonDir, sharedWrite, sharedWriteKey, ready: false, admission: Promise.resolve(), done, resolveDone,
       abort: new AbortController(),
       changeSeq: ++this.seq, outputBytes: 0, livePhase: "queued", reservedWorktree: continuation?.reusedWorktree,
-      readerWorktree, reviewedUpstream: upstream, transitiveReviewedUpstream: transitiveUpstream, rerouted: internal.reroute === true,
+      readerWorktree, reviewedUpstream: upstream, transitiveReviewedUpstream: transitiveUpstream, rerouted: rerouting,
       ...(hold.lineage?.length ? { lineageReservations: hold.lineage.splice(0) } : {}),
       // Plan round holds travel with the lineage holds: a run that never produces a verdict gives BOTH back.
       ...(hold.rounds.length ? { planRoundHolds: hold.rounds.splice(0) } : {}),
@@ -4840,11 +5924,31 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     };
     this.jobs.set(jobId, state);
     hold.committed = true;
+    // The job is visible to `skipNode` from here on, so the admission marker is no longer needed (a sync run waits far longer).
+    this.leaveSubtaskAdmission(hold);
     this.releaseClaim(hold);
+    if (record.plan_id !== undefined) {
+      const admitted: PlanEventInput = {
+        kind: "job_admitted", job_id: jobId, harness: harnessId, model: modelId, effort: runEffort, ...nativeEffortField, mode,
+        ...(record.subtask_id !== undefined ? { subtask_id: record.subtask_id } : {}),
+        ...(rerouting ? { reason: "reroute" } : continuation ? { reason: "continuation" } : {}),
+      };
+      void this.trackLedger(record.plan_id, () => this.emitPlanEvent(record.plan_id, admitted));
+      if (hold.nodeReroute && rerouteSource) {
+        const rerouted: PlanEventInput = {
+          kind: "node_rerouted", job_id: jobId, subtask_id: hold.nodeReroute.subtaskId, harness: harnessId, model: modelId, effort: runEffort,
+          ...nativeEffortField, from_route: routeLabel(rerouteSource.failedRoute), to_route: routeLabel({ harness: harnessId, model: modelId }),
+          reroutes_used: hold.nodeReroute.reroutesUsed, source: callerReroute ? "caller" : "auto_advance",
+        };
+        void this.trackLedger(record.plan_id, () => this.emitPlanEvent(record.plan_id, rerouted));
+      }
+    }
     if (request.plan_id !== undefined && carriedPlanMcp) this.notePlanMcpTightening(request.plan_id, carriedPlanMcp);
     if (continuation?.reusedWorktree) this.activeWorktrees.add(continuation.reusedWorktree.path);
     if (readerWorktree) this.addReader(readerWorktree.path, jobId);
-    if (record.plan_id !== undefined && record.subtask_id !== undefined) this.recordNodeQueued(record.plan_id, record.subtask_id, jobId, state.rerouted === true);
+    if (record.plan_id !== undefined && record.subtask_id !== undefined) {
+      this.recordNodeQueued(record.plan_id, record.subtask_id, jobId, carriedPlanMcp ?? {});
+    }
     this.rememberPrompt(jobId, request.prompt, env);
     this.extendPlanLifetime(request.plan_id ?? savedSubtaskRef?.planId);
     this.queue.push(state);
@@ -4869,14 +5973,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       await state.admission;
       if (request.wait_ms !== undefined) {
         await this.waitForStatus({
-          jobIds: [jobId], sinceVersion: state.record.version, waitMs: request.wait_ms, signal: request.signal,
+          jobIds: [jobId], sinceVersion: state.record.version, waitMs: remainingWaitMs(request.wait_ms, hold), signal: request.signal,
         });
       }
     } else {
       try {
-        await Promise.all([state.admission, this.waitForCompletion(state, request.wait_ms, request.signal)]);
+        await this.waitForAdmittedCompletion(state, remainingWaitMs(request.wait_ms, hold), request.signal);
       } catch (error) {
-        if (request.signal?.aborted) await this.cancelJobNow(jobId);
+        if (request.signal?.aborted && request.detachOnAbort !== true) await this.cancelJobNow(jobId);
         throw error;
       }
     }
@@ -4997,6 +6101,40 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   /** `defaults.max_review_rounds` of the current config (default 3). */
   private maxReviewRounds(): number {
     return this.options.configManager.reloadIfChanged().defaults.max_review_rounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
+  }
+
+  /** Whether the job's directory exists in the run store (false for an ID that never got one, or that cannot name one). */
+  private async jobDirectoryExists(jobId: string): Promise<boolean> {
+    try {
+      await lstat(this.store.getJobDir(jobId));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Readonly and testing jobs are the ones `record_verification` accepts as a delegated source (`source_job_id`). */
+  private canVouchForCheckout(state: JobState): boolean {
+    return state.record.mode === "readonly" || state.record.role === "testing";
+  }
+
+  /** HEAD and working-state tree of the checkout containing `cwd`, or undefined when either cannot be established. */
+  private async observeCheckout(cwd: string, jobId: string): Promise<{ head: string; tree: string } | undefined> {
+    const [head, tree] = await Promise.all([gitHeadOf(cwd, jobId), this.sharedCheckoutTree(cwd)]);
+    return head !== undefined && tree !== undefined ? { head, tree } : undefined;
+  }
+
+  /**
+   * The checkout a readonly or testing job really observed: set only when it held the SAME HEAD and working-state tree when the job
+   * started and when it ended. A checkout that changed during the run (or that cannot be frozen) vouches for nothing.
+   */
+  private async verifiedCheckoutOf(state: JobState, effectiveCwd: string): Promise<JobRecord["verified_checkout"]> {
+    const before = state.checkoutBefore;
+    if (!before || state.stop) return undefined;
+    const after = await this.observeCheckout(effectiveCwd, state.record.job_id);
+    if (after === undefined || after.head !== before.head || after.tree !== before.tree) return undefined;
+    const real = await realpath(effectiveCwd).catch(() => undefined);
+    return real === undefined ? undefined : { cwd: real, head: after.head, tree: after.tree };
   }
 
   /** Tree of the shared checkout's working state, or undefined when it cannot be frozen (not a repository, a rebase, ...). */
@@ -6496,6 +7634,25 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   /**
+   * The route-independent half of the Option B gate: the refusal must have been cleared for a reroute and its single reroute must
+   * still be unspent. Shared by the gate itself and by a caller reroute, which judges it before it picks a route.
+   */
+  private async assertRefusalRerouteOpen(refused: RefusedAttempt): Promise<void> {
+    const { job: latest, planId, subtaskId } = refused;
+    const hint = latest.error?.details?.hint;
+    const details = (extra: Record<string, unknown>) => ({ ...extra, ...(hint !== undefined ? { hint } : {}) });
+    if (latest.error?.safe_to_reroute !== true || latest.error.remediation !== "reroute_independent_once") {
+      throw refusalStop("The refusal was not cleared for a reroute (the checkout may have been touched, or no independent vendor was available). " +
+        "Stop and report the refusal to the user.", details({ refused_model: latest.model }));
+    }
+    const used = await this.refusalReroutesSpent(planId, subtaskId, latest.job_id);
+    if (used >= MAX_REFUSAL_REROUTES) {
+      throw refusalStop("This subtask was already rerouted once after a content refusal. Stop: do not reroute again, shard it, or rephrase it; " +
+        "report the refusal to the user.", details({ ...(subtaskId !== undefined ? { rerouted_subtask: subtaskId } : {}) }));
+    }
+  }
+
+  /**
    * Option B gate. A new run of a subtask whose latest attempt ended in CONTENT_REFUSAL is the single allowed reroute, and only
    * when that refusal itself was cleared for it (`safe_to_reroute` and `remediation: "reroute_independent_once"`): it must use
    * another route of a known vendor that is neither the refuser's nor any producer's (the same rule the suggestions use), and a
@@ -6507,17 +7664,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const { job: latest, planId, subtaskId } = refused;
     const hint = latest.error?.details?.hint;
     const details = (extra: Record<string, unknown>) => ({ ...extra, ...(hint !== undefined ? { hint } : {}) });
-    if (latest.error?.safe_to_reroute !== true || latest.error.remediation !== "reroute_independent_once") {
-      throw refusalStop("The refusal was not cleared for a reroute (the checkout may have been touched, or no independent vendor was available). " +
-        "Stop and report the refusal to the user.", details({ refused_model: latest.model }));
-    }
+    await this.assertRefusalRerouteOpen(refused);
     const standalone = planId === undefined || subtaskId === undefined;
     const key = standalone ? refusalKey("", latest.job_id) : refusalKey(planId, subtaskId);
-    const used = await this.refusalReroutesSpent(planId, subtaskId, latest.job_id);
-    if (used >= MAX_REFUSAL_REROUTES) {
-      throw refusalStop("This subtask was already rerouted once after a content refusal. Stop: do not reroute again, shard it, or rephrase it; " +
-        "report the refusal to the user.", details({ ...(subtaskId !== undefined ? { rerouted_subtask: subtaskId } : {}) }));
-    }
     if (latest.harness === harnessId && latest.model === modelId) {
       throw refusalStop("The same model refused this content; an identical retry is refused again. Reroute once to an independent vendor, or stop.",
         details({ refused_model: modelId }));
@@ -6571,6 +7720,503 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     else this.refusalReroutesUsed.delete(key);
   }
 
+  // --- node-level reroute and skip --------------------------------------------------------------------------------------
+
+  /** A skipped node is terminal for every launch path: a direct run, a batch launch and an auto_advance wave all stop here. */
+  private async assertNodeNotSkipped(planId: string, subtaskId: string): Promise<void> {
+    const ledger = await this.getPersistedPlan(planId);
+    const node = ledger && Object.hasOwn(ledger.nodes, subtaskId) ? ledger.nodes[subtaskId] : undefined;
+    if (node?.state.status === "skipped") throw nodeSkippedError(planId, subtaskId, node.state);
+  }
+
+  /** Answers a call whose `client_request_id` was already admitted as `jobId` (possibly by another server process) with that job. */
+  private async answerWithAdmittedJob(jobId: string, request: Pick<RunJobRequest, "async" | "wait_ms" | "signal">, hold: RunHold): Promise<JobRecord> {
+    const replayed = this.lookupJob(jobId);
+    const record = replayed?.record ?? await this.storedJob(jobId);
+    if (!record) {
+      // Admitted but not readable yet (still initializing in another process): never fall through and spawn a second job.
+      throw failure("CONCURRENCY_LIMIT", "A job for this client_request_id is still initializing; retry shortly.", true);
+    }
+    // Found an already admitted job: the next duplicate need not queue behind this one's wait for that job to finish.
+    hold.openRequestGate?.();
+    if (replayed) {
+      if (request.async === true) await replayed.admission;
+      else await this.waitForAdmittedCompletion(replayed, remainingWaitMs(request.wait_ms, hold), request.signal);
+    }
+    return structuredClone(replayed?.record ?? record);
+  }
+
+  /** Keeps the exact request of a failed, reroutable plan job for a later caller reroute; the oldest entry is dropped first. */
+  private rememberForCallerReroute(jobId: string, remembered: RememberedRequest): void {
+    this.rerouteRequests.delete(jobId);
+    this.rerouteRequests.set(jobId, remembered);
+    while (this.rerouteRequests.size > MAX_REMEMBERED_REROUTE_REQUESTS) this.rerouteRequests.delete(this.rerouteRequests.keys().next().value!);
+  }
+
+  /** Whether `jobId` can still hand its context to a continuation (known, finished and recent). */
+  private isUsableParent(jobId: string): boolean {
+    try {
+      this.assertParentUsable(jobId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Why the saved route of a node that never started an attempt cannot run right now, judged without a live probe: the model or
+   * harness is gone or disabled, a failure cooldown covers it, or the cached probe says the CLI is missing or logged out.
+   */
+  private savedRouteUnavailable(config: ConfigSnapshot, node: Pick<PersistedPlanNode, "harness" | "model">): { reason: string; scope: FailureScope } | undefined {
+    const harness = Object.hasOwn(config.harnesses, node.harness) ? config.harnesses[node.harness] : undefined;
+    if (!harness?.enabled) return { reason: "harness_disabled", scope: "harness" };
+    const model = Object.hasOwn(config.models, node.model) ? config.models[node.model] : undefined;
+    if (!model?.enabled || model.harness !== node.harness) return { reason: "model_disabled", scope: "model" };
+    const degradation = activeDegradation(node.model, node.harness, this.getRuntimeDegradations());
+    if (degradation) return { reason: `cooldown_${degradation.code.toLowerCase()}`, scope: degradation.scope };
+    const probe = this.options.adapterRegistry.getCachedHealth?.(node.harness, harness);
+    if (probe && !probe.installed) return { reason: "cli_not_found", scope: "harness" };
+    if (probe?.auth_status === "unauthenticated") return { reason: "auth_required", scope: "harness" };
+    return undefined;
+  }
+
+  /**
+   * The vendors a rerouted reviewer or judge must stay independent of (every author it reviews: the planned route and the route
+   * that really produced the artifact), and whether the node's saved route was independent of them. A reroute never makes that
+   * worse: a strict node only moves to another known, independent vendor.
+   */
+  private async rerouteIndependence(
+    config: ConfigSnapshot, plan: PersistedPlanRecord, node: PersistedPlanNode,
+  ): Promise<{ avoid: Set<string>; strict: boolean }> {
+    const avoid = new Set<string>();
+    const authors = isJudgeNode(node) ? judgedCandidatesOf(plan.nodes, node)
+      : isReviewNode(node) ? reviewedWriteProducers(plan.nodes, node.id) : [];
+    for (const authorId of authors) {
+      const author = Object.hasOwn(plan.nodes, authorId) ? plan.nodes[authorId] : undefined;
+      if (author) avoid.add(vendorOfRoute(config, author.harness, author.model) ?? UNKNOWN_VENDOR);
+      const actual = await this.latestProducerOf(plan.plan_id, authorId);
+      if (actual.job) avoid.add(vendorOfRoute(config, actual.job.harness, actual.job.model) ?? UNKNOWN_VENDOR);
+    }
+    return { avoid, strict: authors.length > 0 && isIndependentRefusalRoute(config, node.harness, node.model, avoid) };
+  }
+
+  /**
+   * Why `harnessId`/`modelId` may not replace the saved route of `node`: it already failed on this node, it would cost a reviewer
+   * or judge its vendor independence, or it would give two candidates of one tournament the same model. `undefined` when it may.
+   */
+  private rerouteRouteIssue(input: {
+    config: ConfigSnapshot; plan: PersistedPlanRecord; node: PersistedPlanNode; failed: readonly FailedRoute[];
+    independence: { avoid: ReadonlySet<string>; strict: boolean }; harnessId: string; modelId: string;
+  }): "same_failed_route" | "reviewer_independence" | "tournament_diversity" | undefined {
+    const { config, plan, node, failed, independence, harnessId, modelId } = input;
+    if (failedRouteCovering(failed, harnessId, modelId)) return "same_failed_route";
+    if (independence.strict && !isIndependentRefusalRoute(config, harnessId, modelId, independence.avoid)) return "reviewer_independence";
+    // An early answer on the siblings' saved routes; `reserveNodeReroute` judges the same rule again under the plan lock.
+    if (tournamentModelClash(plan.nodes, node, modelId)) return "tournament_diversity";
+    return undefined;
+  }
+
+  /**
+   * The route a caller reroute runs on. A named model is checked as given (it must belong to the named harness and must not be a
+   * route that already failed on this node); without one the next eligible route comes from the model pool, with the failed
+   * routes, the plan's exclusions and the live cooldowns left out and the node's `requires` and mode kept.
+   */
+  private pickRerouteRoute(input: {
+    request: RunJobRequest; config: ConfigSnapshot; plan: PersistedPlanRecord; node: PersistedPlanNode; failed: readonly FailedRoute[];
+    independence: { avoid: ReadonlySet<string>; strict: boolean };
+    /** The failed attempt ended in CONTENT_REFUSAL: the refusal gate of the ordinary admission judges a named route itself. */
+    refusal: boolean;
+  }): { harness: string; model: string; effort: string } {
+    const { request, config, plan, node, failed, independence, refusal } = input;
+    const details = { plan_id: plan.plan_id, subtask_id: node.id };
+    if (request.model !== undefined) {
+      const modelId = canonicalModel(request.model, config);
+      const model = Object.hasOwn(config.models, modelId) ? config.models[modelId] : undefined;
+      if (!model?.enabled) throw failure("MODEL_UNSUPPORTED", `Model ${JSON.stringify(modelId)} is unavailable.`);
+      const harnessId = request.harness ?? model.harness;
+      if (model.harness !== harnessId) {
+        throw failure("MODEL_UNSUPPORTED", `Model ${JSON.stringify(modelId)} is not configured for harness ${JSON.stringify(harnessId)}.`);
+      }
+      const issue = this.rerouteRouteIssue({ config, plan, node, failed, independence, harnessId, modelId });
+      // A refused attempt's own route and vendor are the refusal gate's to judge (it answers CONTENT_REFUSAL with the provider's hint).
+      if (issue === "same_failed_route" && !refusal) {
+        throw rerouteNotAllowed(`Route ${harnessId}/${modelId} already failed on subtask ${JSON.stringify(node.id)}; a reroute must name ` +
+          "another route, or omit model to take the next eligible one.", { ...details, reason: issue, failed_route: routeLabel({ harness: harnessId, model: modelId }) });
+      }
+      if (issue !== undefined && issue !== "same_failed_route" && !refusal) {
+        throw rerouteCapabilityMismatch(issue === "reviewer_independence"
+          ? `Route ${harnessId}/${modelId} would cost subtask ${JSON.stringify(node.id)} its independence from the authors it reviews; ` +
+            "reroute it to a known vendor other than theirs."
+          : `Route ${harnessId}/${modelId} would run two candidates of tournament ${JSON.stringify(node.tournament_group)} on the same model.`,
+        { ...details, reason: issue });
+      }
+      return { harness: harnessId, model: modelId, effort: request.effort ?? resolvePoolEffort(node.task_type, model, undefined, config.defaults.max_effort) ?? model.default_effort };
+    }
+    const cached = this.cachedHealth(config);
+    const health = Object.keys(cached).length > 0 ? cached : undefined;
+    const excludeHarnesses = [...(plan.exclude_harnesses ?? []), ...failed.filter((route) => route.scope === "harness").map((route) => route.harness)];
+    const excludeModels = new Set([...(plan.exclude_models ?? []), ...failed.filter((route) => route.scope !== "harness").map((route) => route.model)]);
+    const runtimeDegradations = this.getRuntimeDegradations();
+    // Each round takes the pool's best pick and drops it when a node-level rule refuses it, so the loop ends within the catalog.
+    for (let round = Object.keys(config.models).length; round >= 0; round -= 1) {
+      const pick = selectFromPool({
+        config, roleId: node.task_type, mode: node.mode, filters: { excludeHarnesses, excludeModels: [...excludeModels], runtimeDegradations },
+        ...(health ? { health } : {}), ...(node.requires ? { requires: node.requires } : {}),
+        ...(independence.avoid.size > 0 ? { avoidVendors: independence.avoid } : {}),
+        ...(request.harness !== undefined ? { harnessOnly: request.harness } : {}),
+      });
+      if (!pick) break;
+      const harnessId = pick.model.harness;
+      const effort = request.effort ?? pick.effort;
+      // A CLI the cached probe saw missing or logged out is never the reroute's target; an unprobed one may still be.
+      const knownUnavailable = pick.readiness === "unavailable" && health !== undefined && Object.hasOwn(health, harnessId);
+      const admitted = pick.model.efforts.includes(effort) && admitRoute({
+        config, role: node.task_type, candidate: { modelId: pick.modelId, model: pick.model, harness: pick.harness }, effort, selectionSource: "reroute",
+      }).ok;
+      if (!knownUnavailable && admitted &&
+          this.rerouteRouteIssue({ config, plan, node, failed, independence, harnessId, modelId: pick.modelId }) === undefined) {
+        return { harness: harnessId, model: pick.modelId, effort };
+      }
+      excludeModels.add(pick.modelId);
+    }
+    throw rerouteCapabilityMismatch(`No other eligible route can serve subtask ${JSON.stringify(node.id)}: every enabled model is excluded, ` +
+      "cooling down, already failed on this subtask, or refused by the routing policy, the role floor or the subtask's requires.",
+    { ...details, reason: "no_eligible_route", failed_routes: failed.map(routeLabel), ...(request.harness !== undefined ? { harness: request.harness } : {}) });
+  }
+
+  /**
+   * Judges a caller reroute (`reroute: true`) before the ordinary admission runs on the new route. A retried `client_request_id`
+   * is answered with the job it already started. Otherwise the node must be idle with a failure that allows a reroute (a terminal
+   * attempt that is `safe_to_reroute`, or for a node that never started one a recorded pre-spawn failure or a saved route that is
+   * unavailable right now); the call may change nothing but the route; and the returned request names the new route, the failed
+   * attempt's exact prompt (when the call gave none), its MCP tightening and its partial checkpoint. Nothing is written here:
+   * the shared reroute counter is spent by `reserveNodeReroute` once the admission has passed every other check.
+   */
+  private async prepareCallerReroute(
+    input: RunJobRequest, config: ConfigSnapshot,
+  ): Promise<{ replayJobId: string } | { input: RunJobRequest; reroute: CallerReroute }> {
+    const { plan_id: planId, subtask_id: subtaskId, client_request_id: clientRequestId } = input;
+    if (planId === undefined || subtaskId === undefined || clientRequestId === undefined || clientRequestId === "") {
+      throw invalidInputError("reroute: true reroutes one saved plan subtask and needs plan_id, subtask_id and client_request_id.",
+        [...(planId === undefined ? ["plan_id"] : []), ...(subtaskId === undefined ? ["subtask_id"] : []),
+          ...(clientRequestId === undefined || clientRequestId === "" ? ["client_request_id"] : [])]);
+    }
+    if (input.continue_from_job_id !== undefined) {
+      throw invalidInputError("reroute: true continues the failed attempt's own checkpoint when it has one; omit continue_from_job_id.",
+        ["continue_from_job_id"]);
+    }
+    const plan = await this.loadPersistedPlanStrict(planId);
+    if (!plan) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
+    const node = Object.hasOwn(plan.nodes, subtaskId) ? plan.nodes[subtaskId] : undefined;
+    if (!node) {
+      throw invalidInputError(`Subtask ${JSON.stringify(subtaskId)} was not found in plan ${JSON.stringify(planId)}.`, ["subtask_id"]);
+    }
+    assertRerouteKeepsContract(input, node);
+    const details = { plan_id: planId, subtask_id: subtaskId };
+    const fingerprint = await rerouteFingerprint(input, config);
+    const replay = nodeRerouteReplay(node.state, clientRequestId, fingerprint);
+    if (replay?.kind === "idempotency_conflict") {
+      throw failure("IDEMPOTENCY_CONFLICT", "The client request ID already exists with a different payload.");
+    }
+    if (replay) return { replayJobId: replay.job_id };
+    if (node.state.status === "skipped") throw nodeSkippedError(planId, subtaskId, node.state);
+    if (node.state.status === "completed") {
+      throw rerouteNotAllowed(`Subtask ${JSON.stringify(subtaskId)} already completed; a completed subtask is not rerouted.`, { ...details, reason: "completed" });
+    }
+    const latest = await this.latestAttemptOf(planId, subtaskId);
+    const status = latest && "status" in latest ? latest.status : undefined;
+    if (status === "queued" || status === "running") {
+      throw failure("CONCURRENCY_LIMIT", `An attempt of subtask ${JSON.stringify(subtaskId)} is still ${status}; wait for it, or cancel it first.`,
+        true, { details: { ...details, job_id: latest!.job_id } });
+    }
+    if (status === "completed") {
+      throw rerouteNotAllowed(`Subtask ${JSON.stringify(subtaskId)} already completed; a completed subtask is not rerouted.`, { ...details, reason: "completed" });
+    }
+    const error = latest && "error" in latest ? latest.error : undefined;
+    let failedRoute: FailedRoute;
+    if (latest) {
+      if (status === "timed_out" || error?.code === "TIMEOUT") {
+        throw rerouteNotAllowed(`The latest attempt of subtask ${JSON.stringify(subtaskId)} timed out. A timeout is continued on the same ` +
+          "model (run the subtask again without reroute), never rerouted.", { ...details, reason: "timeout_same_model", job_id: latest.job_id });
+      }
+      if (!error || error.safe_to_reroute !== true) {
+        // A refusal that was not cleared for a reroute keeps its own answer (CONTENT_REFUSAL with the provider's hint).
+        if (this.isRefusal(latest)) await this.assertRefusalRerouteOpen({ job: latest, planId, subtaskId });
+        throw rerouteNotAllowed(`The latest attempt of subtask ${JSON.stringify(subtaskId)} is not safe to reroute` +
+          `${error ? ` (${error.code})` : ""}: its checkout may have been touched, or it did not fail. Inspect the job before running it again.`,
+        { ...details, reason: "not_safe_to_reroute", job_id: latest.job_id, ...(error ? { error_code: error.code } : {}) });
+      }
+      failedRoute = { harness: latest.harness, model: latest.model, scope: error.failure_scope ?? defaultFailureScope(error.code) };
+    } else {
+      const recorded = node.state.last_admission_error;
+      const unavailable = recorded ? undefined : this.savedRouteUnavailable(config, node);
+      if (!recorded && !unavailable) {
+        throw rerouteNotAllowed(`Subtask ${JSON.stringify(subtaskId)} never started and nothing says its saved route ` +
+          `${routeLabel(node)} is unavailable. Run it first; a reroute follows a failure.`, { ...details, reason: "no_failure" });
+      }
+      failedRoute = {
+        harness: node.harness, model: node.model,
+        scope: recorded ? recorded.failure_scope ?? defaultFailureScope(recorded.code) : unavailable!.scope,
+      };
+    }
+    const refusal = this.isRefusal(latest);
+    // The single refusal reroute is judged by its own gate first: a spent or uncleared one stops here with CONTENT_REFUSAL.
+    if (refusal) await this.assertRefusalRerouteOpen({ job: latest, planId, subtaskId });
+    if (node.peer_group !== undefined) {
+      throw rerouteCapabilityMismatch(`Subtask ${JSON.stringify(subtaskId)} shares stage ${JSON.stringify(node.peer_group)} with its peer ` +
+        "deliverables, which were planned on one route; rerouting it alone would skew the peers. Create a new plan instead.",
+      { ...details, reason: "peer_route_skew", peer_group: node.peer_group });
+    }
+    const used = node.state.reroutes ?? 0;
+    const maxReroutes = maxNodeReroutesOf(config);
+    // An early answer only: the reservation checks the same cap again, atomically, under the plan lock.
+    if (used >= maxReroutes) throw rerouteLimitExceeded(planId, subtaskId, used, maxReroutes);
+
+    const failedJobId = latest?.job_id;
+    const remembered = failedJobId !== undefined ? this.rerouteRequests.get(failedJobId) : undefined;
+    // The policy the new route may not widen: what this process remembers of the failed attempt and of the plan, narrowed by what
+    // the ledger recorded for both before that attempt was spawned (the only source left after a server restart).
+    const planMcp = mergeMcpTightening(
+      mergeMcpTightening(this.planMcpTightening.get(planId), plan.mcp_tightening), this.priorAttemptMcp(node, remembered));
+    assertRerouteKeepsMcp(input, mergeMcpTightening(remembered, planMcp), subtaskId);
+
+    const storedPlan = this.getPlan(planId);
+    const independence = refusal
+      ? { avoid: await this.refusalAvoidVendorSet(config, latest!, storedPlan, subtaskId), strict: true }
+      : await this.rerouteIndependence(config, plan, node);
+    const route = this.pickRerouteRoute({
+      request: input, config, plan, node, failed: [...(node.state.failed_routes ?? []), failedRoute], independence, refusal,
+    });
+
+    const { inherit_mcp: _inherit, mcp_allowlist: _allowlist, ...withoutMcp } = input;
+    const ownMcp: LaunchReadyMcpOptions = input.inherit_mcp !== undefined || input.mcp_allowlist !== undefined ? input : remembered ?? {};
+    let next: RunJobRequest = {
+      ...withoutMcp, ...route,
+      ...rerouteMcpRequest(node.mode, ownMcp, mergeMcpTightening(remembered, planMcp), this.destinationMcpPolicy(config, route.harness)),
+    };
+    if (!input.prompt?.trim() && remembered) {
+      if (remembered.truncated || remembered.redacted) {
+        // A clipped or redacted copy is not the caller's task: another model must never silently get a cut-down prompt.
+        throw invalidInputError(`The exact prompt of the failed attempt of subtask ${JSON.stringify(subtaskId)} could not be kept ` +
+          `(it ${remembered.truncated ? `was cut to ${MAX_REROUTE_REQUEST_BYTES} bytes` : "had secret values redacted"}); pass prompt ` +
+          "(and system_context) with the reroute.", ["prompt"]);
+      }
+      next = {
+        ...next, prompt: remembered.prompt,
+        ...(input.system_context === undefined && remembered.system_context !== undefined ? { system_context: remembered.system_context } : {}),
+      };
+    }
+    // A failed attempt that left a partial checkpoint is continued on the new route, as an auto_advance reroute does.
+    if (failedJobId !== undefined && typeof error?.details?.partial_checkpoint_job_id === "string" && this.isUsableParent(failedJobId)) {
+      next = { ...next, continue_from_job_id: failedJobId };
+    }
+    const inheritedMcp = mergeMcpTightening(remembered, planMcp);
+    return {
+      input: next,
+      reroute: { ...(failedJobId !== undefined ? { failedJobId } : {}), failedRoute, fingerprint, ...(inheritedMcp ? { inheritedMcp } : {}) },
+    };
+  }
+
+  /**
+   * Spends one reroute of a plan node in the ledger: the cap (`defaults.max_node_reroutes`, shared by caller and auto_advance
+   * reroutes) is checked and the counter incremented in one write under the plan's cross-process lock, which also marks the node
+   * queued on `jobId` and saves the new route (for a caller reroute and an auto_advance one alike). Throws when the reservation is
+   * refused; nothing was written then.
+   */
+  private async reserveNodeReroute(input: {
+    planId: string; subtaskId: string; source: RerouteSource; jobId: string; maxReroutes: number;
+    route: { harness: string; model: string; effort: string }; clientRequestId?: string; requestFingerprint?: string;
+    /** The MCP tightening the rerouted attempt runs under, written with the reservation. */
+    mcp: NodeMcpRecord;
+  }): Promise<NonNullable<RunHold["nodeReroute"]>> {
+    const { planId, subtaskId, source, jobId, route, maxReroutes } = input;
+    const result: { value: NodeRerouteReservation } = { value: { ok: false, reason: "plan_missing" } };
+    await this.writeLedger(planId, async () => {
+      result.value = await this.planLedger.reserveNodeReroute(planId, subtaskId, {
+        jobId, maxReroutes, failedRoute: source.failedRoute, mcp: input.mcp, route,
+        ...(source.failedJobId !== undefined ? { expectedLatestJobId: source.failedJobId } : {}),
+        ...(input.clientRequestId !== undefined ? { clientRequestId: input.clientRequestId } : {}),
+        ...(input.requestFingerprint !== undefined ? { requestFingerprint: input.requestFingerprint } : {}),
+      });
+    });
+    const reserved = result.value;
+    if (reserved.ok) {
+      this.syncCachedRoute(planId, subtaskId, { ...route, selection_source: "reroute" });
+      this.notePlanMcpTightening(planId, reserved.plan_mcp_tightening);
+      return {
+        planId, subtaskId, jobId, snapshot: reserved.snapshot, reroutesUsed: reserved.reroutes_used, integrationGated: reserved.integration_gated,
+      };
+    }
+    const details = { plan_id: planId, subtask_id: subtaskId };
+    switch (reserved.reason) {
+      case "limit": throw rerouteLimitExceeded(planId, subtaskId, reserved.reroutes_used, maxReroutes);
+      case "skipped": throw nodeSkippedError(planId, subtaskId, (await this.getPersistedPlan(planId))?.nodes[subtaskId]?.state ?? {});
+      case "completed":
+        throw rerouteNotAllowed(`Subtask ${JSON.stringify(subtaskId)} already completed; a completed subtask is not rerouted.`, { ...details, reason: "completed" });
+      case "idempotency_conflict": throw failure("IDEMPOTENCY_CONFLICT", "The client request ID already exists with a different payload.");
+      case "replay":
+        throw failure("CONCURRENCY_LIMIT", "A job for this client_request_id is still initializing; retry shortly.", true, { details: { ...details, job_id: reserved.job_id } });
+      case "plan_missing": throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
+      case "unknown_node":
+        throw invalidInputError(`Subtask ${JSON.stringify(subtaskId)} was not found in plan ${JSON.stringify(planId)}.`, ["subtask_id"]);
+      case "tournament_diversity":
+        // A sibling candidate took this model after the route was picked (another reroute, admitted in between).
+        throw rerouteCapabilityMismatch(`Route ${route.harness}/${route.model} would run two candidates of the tournament of subtask ` +
+          `${JSON.stringify(subtaskId)} on the same model; reroute it to another model.`, { ...details, reason: "tournament_diversity" });
+      default:
+        // `active` or `state_changed`: another attempt replaced the failed one while this reroute was being admitted.
+        throw failure("CONCURRENCY_LIMIT", `Another attempt of subtask ${JSON.stringify(subtaskId)} was queued while this reroute was being ` +
+          "admitted; wait for it instead of rerouting a second time.", true, { details });
+    }
+  }
+
+  /**
+   * Admits an ordinary (not rerouted) attempt of a plan node in the ledger: in one write under the plan's cross-process lock the
+   * node is checked not to be skipped and marked queued on `jobId`, with the MCP tightening the attempt runs under. A skipped node
+   * refuses the run (NODE_SKIPPED); a plan or node the ledger does not track reserves nothing. A ledger that cannot be written
+   * refuses the run as well: an attempt is never started on a node whose skip could not be ruled out.
+   */
+  private async reserveNodeAdmission(input: {
+    planId: string; subtaskId: string; jobId: string; mcp: NodeMcpRecord; supersedeRunning?: boolean;
+  }): Promise<RunHold["nodeAdmission"]> {
+    const { planId, subtaskId, jobId } = input;
+    const result: { value: NodeAdmissionReservation } = { value: { ok: false, reason: "plan_missing" } };
+    await this.writeLedger(planId, async () => {
+      result.value = await this.planLedger.reserveNodeAdmission(planId, subtaskId, {
+        jobId, mcp: input.mcp, supersedeRunning: input.supersedeRunning, refusalReroutes: this.refusalReroutesUsed.get(refusalKey(planId, subtaskId)) ?? 0,
+      });
+    });
+    const reserved = result.value;
+    if (reserved.ok) {
+      this.notePlanMcpTightening(planId, reserved.plan_mcp_tightening);
+      return { planId, subtaskId, jobId, snapshot: reserved.snapshot, integrationGated: reserved.integration_gated };
+    }
+    if (reserved.reason === "skipped") throw nodeSkippedError(planId, subtaskId, reserved.state);
+    if (reserved.reason === "active") {
+      throw failure("CONCURRENCY_LIMIT", `Another attempt of subtask ${JSON.stringify(subtaskId)} is being admitted or is queued; ` +
+        "wait for it to start or end before running the subtask again.", true,
+      { details: { plan_id: planId, subtask_id: subtaskId, job_id: reserved.job_id } });
+    }
+    return undefined;
+  }
+
+  /**
+   * Rolls back the reservations a dead runner left on a plan's nodes (on `subtaskId` only, when given). A reservation marks its
+   * node queued before the job's own record exists; a runner that dies in between would strand the node (every later run of it
+   * answered CONCURRENCY_LIMIT, with a reroute slot and a `client_request_id` spent on nothing). Only a reservation whose owner is
+   * proven gone (same host, dead PID) and whose job never wrote a `meta.json` is rolled back, under the plan lock; a live owner's,
+   * another host's, and one whose job exists (startup recovery settles that job) are left alone.
+   */
+  private async recoverDeadNodeReservations(planId: string, subtaskId?: string): Promise<void> {
+    await this.ledgerWrites.get(planId);
+    const dead = await this.planLedger.deadNodeReservations(planId, subtaskId).catch(() => []);
+    for (const reservation of dead) {
+      const { subtask_id: nodeId, job_id: jobId } = reservation;
+      if (this.jobs.has(jobId) || this.reservedJobIds.has(jobId) || !(await this.jobMetaNeverWritten(jobId))) continue;
+      const outcome: { rollback?: DeadReservationRollbackResult } = {};
+      await this.trackLedger(planId, async () => {
+        outcome.rollback = await this.planLedger.rollbackDeadNodeReservation(planId, nodeId, jobId);
+      });
+      if (outcome.rollback?.rolled_back !== true) continue;
+      // The dead job's budget admission went back in the same write; a halt-induced pause it lifted is followed by the cached plan.
+      if (outcome.rollback.restored_auto_advance) {
+        const cached = this.plans.get(planId);
+        if (cached) cached.auto_advance_paused = false;
+      }
+      // The cached plan follows a saved route the rollback restored.
+      const restored = (await this.getPersistedPlan(planId))?.nodes[nodeId];
+      if (restored && reservation.kind === "reroute") this.syncCachedRoute(planId, nodeId, restored);
+      logger.warn("Rolled back a plan node reservation whose owner died before its job was queued.", { planId, subtaskId: nodeId, jobId });
+      await this.emitPlanEvent(planId, { kind: "admission_denied", subtask_id: nodeId, job_id: jobId, reason: "reservation_owner_dead" });
+    }
+  }
+
+  /** Whether the job never got a `meta.json` (its directory may not exist either); an unreadable one is not "never written". */
+  private async jobMetaNeverWritten(jobId: string): Promise<boolean> {
+    try {
+      await lstat(join(this.store.getJobDir(jobId), "meta.json"));
+      return false;
+    } catch (cause) {
+      return (cause as NodeJS.ErrnoException).code === "ENOENT";
+    }
+  }
+
+  /** Gives a node reroute back when the admission was refused before its job was queued: the counter, the node and its saved route. */
+  private async releaseNodeReroute(reroute: NonNullable<RunHold["nodeReroute"]>): Promise<void> {
+    const { planId, subtaskId, jobId, snapshot } = reroute;
+    this.syncCachedRoute(planId, subtaskId, snapshot.route);
+    await this.trackLedger(planId, () => this.planLedger.releaseNodeReroute(planId, subtaskId, jobId, snapshot));
+  }
+
+  /** The cached plan follows the ledger when a caller reroute rewrites (or gives back) a node's saved route. */
+  private syncCachedRoute(
+    planId: string, subtaskId: string, route: Pick<PersistedPlanNode, "harness" | "model" | "effort" | "selection_source">,
+  ): void {
+    const item = this.plans.get(planId)?.items?.find(({ id }) => id === subtaskId);
+    if (!item) return;
+    item.harness = route.harness;
+    item.model = route.model;
+    item.effort = route.effort;
+    if (route.selection_source !== undefined) item.selection_source = route.selection_source;
+    else delete item.selection_source;
+  }
+
+  /**
+   * Durably skips an idle optional readonly leaf of a plan (`orch_cancel` with `skip: true`). The node becomes terminal
+   * (`status: "skipped"`): no launch path starts it again, and it never counts as completed, approved or a quorum member. Its
+   * siblings keep running and auto_advance is not paused. Skipping an already skipped node answers with the first skip.
+   */
+  async skipNode(planId: string, subtaskId: string, reason: string): Promise<SkipNodeResult> {
+    // A nested orchestrator (ORCH_DEPTH at the limit) may not rewrite the plan ledger of its parent.
+    this.assertBelowRecursionLimit();
+    if (typeof planId !== "string" || planId === "" || typeof subtaskId !== "string" || subtaskId === "") {
+      throw invalidInputError("skip: true needs plan_id and subtask_id.", ["plan_id", "subtask_id"]);
+    }
+    const trimmed = typeof reason === "string" ? reason.trim() : "";
+    if (trimmed === "" || Buffer.byteLength(trimmed, "utf8") > MAX_SKIP_REASON_BYTES) {
+      throw invalidInputError(`skip: true needs a reason of 1 to ${MAX_SKIP_REASON_BYTES} UTF-8 bytes.`, ["reason"]);
+    }
+    const skipReason = redactSecrets(trimmed, this.envSecrets());
+    const details = { plan_id: planId, subtask_id: subtaskId };
+    // A reservation a dead runner left behind is not an attempt: it is rolled back, so it never blocks the skip as "active".
+    await this.recoverDeadNodeReservations(planId, subtaskId);
+    // Checked and queued in one synchronous step: an admission of this node that starts later reads the ledger after this write.
+    const active = this.latestSubtaskState(planId, subtaskId);
+    if (this.admittingSubtasks.has(refusalKey(planId, subtaskId)) || (active && !isTerminal(active.record))) {
+      throw failure("CONCURRENCY_LIMIT", `Subtask ${JSON.stringify(subtaskId)} has a queued or running job (or one being admitted); ` +
+        "cancel it and wait for it to end before skipping the subtask.", true,
+      { details: { ...details, ...(active && !isTerminal(active.record) ? { job_id: active.record.job_id } : {}) } });
+    }
+    const result: { value: NodeSkipResult } = { value: { ok: false, reason: "plan_missing" } };
+    await this.writeLedger(planId, async () => {
+      result.value = await this.planLedger.skipNode(planId, subtaskId, skipReason);
+    });
+    const outcome = result.value;
+    if (!outcome.ok) {
+      switch (outcome.reason) {
+        case "plan_missing": throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
+        case "unknown_node":
+          throw invalidInputError(`Subtask ${JSON.stringify(subtaskId)} was not found in plan ${JSON.stringify(planId)}.`, ["subtask_id"]);
+        case "active":
+          throw failure("CONCURRENCY_LIMIT", `Subtask ${JSON.stringify(subtaskId)} has a queued or running job; cancel it and wait for it ` +
+            "to end before skipping the subtask.", true, { details: { ...details, ...(outcome.job_id !== undefined ? { job_id: outcome.job_id } : {}) } });
+        default:
+          throw {
+            code: "SKIP_NOT_ALLOWED", retryable: false, failure_scope: "job", safe_to_reroute: false,
+            message: outcome.reason === "completed"
+              ? `Subtask ${JSON.stringify(subtaskId)} already completed; a completed subtask is not skipped.`
+              : `Subtask ${JSON.stringify(subtaskId)} cannot be skipped (${outcome.reason}): only an idle optional readonly leaf that ` +
+                "nothing reads from and no integration gate requires may be skipped.",
+            details: { ...details, reason: outcome.reason },
+          } satisfies StructuredError;
+      }
+    }
+    if (!outcome.already_skipped) {
+      await this.emitPlanEvent(planId, { kind: "node_skipped", subtask_id: subtaskId, status: "skipped", reason: outcome.skip_reason });
+    }
+    return { plan_id: planId, subtask_id: subtaskId, status: "skipped", skip_reason: outcome.skip_reason, skipped_at: outcome.skipped_at };
+  }
+
   /**
    * Option B outcome of a refused job: never retry the same model, and recommend one reroute to a strictly independent
    * vendor only when the checkout is untouched (safe_to_reroute), no refusal reroute was spent yet and such a route exists.
@@ -6591,6 +8237,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         avoidVendors: avoid, runtimeDegradations: this.getRuntimeDegradations(),
         excludeHarnesses: plan?.exclude_harnesses ?? job.exclude_harnesses, excludeModels: plan?.exclude_models ?? job.exclude_models,
         errorDetails: error.details, ...(job.requires ? { requires: job.requires } : {}),
+        dropBelowRoleFloor: config.defaults.enforce_role_floors === true,
       }).filter((alternative) => isIndependentRefusalRoute(config, alternative.harness, alternative.model, avoid));
     }
     const reroute = alternatives.length > 0;
@@ -6615,6 +8262,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       throw failure("WORKTREE_ERROR", `Upstream subtask ${JSON.stringify(source)} left no worktree to inspect.`);
     }
     this.assertReaderLeaseAvailable(worktree);
+    // The durable half: a worktree quarantined before a restart, or by another runner, is as unsafe as one poisoned here.
+    await this.assertWorktreeNotQuarantined(worktree.path, "readonly inspection of a worktree");
     return worktree;
   }
 
@@ -6648,9 +8297,15 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     return (this.activeWorktreeReaders.get(path)?.size ?? 0) > 0;
   }
 
-  /** A new attempt of a node keeps its history and counters but starts with its own outcome. */
-  private recordNodeQueued(planId: string, subtaskId: string, jobId: string, rerouted: boolean): void {
+  /**
+   * A new attempt of a node keeps its history and counters but starts with its own outcome. The admission normally reserved the
+   * node on this job already (`reserveNodeAdmission` / `reserveNodeReroute`); this write then only confirms it, keeping the
+   * reservation's owner marker while the node stays queued and recording the MCP tightening the job was finally admitted under
+   * (`mcpTightening`, which a sibling may have narrowed since the reservation).
+   */
+  private recordNodeQueued(planId: string, subtaskId: string, jobId: string, mcpTightening: PersistedMcpTightening): void {
     void this.trackNode(planId, subtaskId, (state) => {
+      const reservation = state.latest_job_id === jobId ? state.reservation : undefined;
       const history = [...new Set([...(state.job_ids ?? []), ...(state.latest_job_id ? [state.latest_job_id] : []), jobId])];
       // The refusal budget belongs to the logical subtask: the ledger reservation already counted it, so it survives every
       // new attempt (and a restart) here without being incremented again.
@@ -6658,21 +8313,132 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       return {
         latest_job_id: jobId, job_ids: history, status: "queued",
         ...(state.attempts !== undefined ? { attempts: state.attempts } : {}),
-        ...(rerouted || state.reroutes !== undefined ? { reroutes: (state.reroutes ?? 0) + (rerouted ? 1 : 0) } : {}),
+        // The reroute budget belongs to the logical subtask too: `reserveNodeReroute` spent it under the plan lock, so the count,
+        // the routes that failed and the admitted reroute requests are carried over here and never changed.
+        ...(state.reroutes !== undefined ? { reroutes: state.reroutes } : {}),
+        ...(state.failed_routes !== undefined ? { failed_routes: state.failed_routes } : {}),
+        ...(state.reroute_requests !== undefined ? { reroute_requests: state.reroute_requests } : {}),
         ...(refusals > 0 ? { refusal_reroutes: refusals } : {}),
+        mcp_tightening: structuredClone(mcpTightening),
+        ...(reservation !== undefined ? { reservation } : {}),
       };
     });
+  }
+
+  /**
+   * Settles a finished plan job against the plan's budget and circuit breaker (once per job, best effort: a failure here never
+   * touches the job's own record) and journals the outcome, a wind-down it caused, and a halt it caused. The node's finished state
+   * and the usage commit in ONE ledger transaction (`withNode`), so no other process can see the node finished with a stale budget
+   * or failure count; startup reconciliation settles usage alone (`withNode: false`), which is idempotent per job ID.
+   */
+  private recordPlanTerminal(record: JobRecord, withNode = true): Promise<void> {
+    const planId = record.plan_id;
+    if (planId === undefined) return Promise.resolve();
+    return this.trackLedger(planId, async () => {
+      let usage: PlanTerminalUsageResult | undefined;
+      try {
+        usage = await this.settleTerminalUsage(record, withNode);
+      } catch (cause) {
+        logger.warn("Could not record the plan budget usage of a finished job.", { planId, jobId: record.job_id, error: asStructuredError(cause, []) });
+      }
+      await this.emitPlanEvent(planId, {
+        kind: "job_finished", job_id: record.job_id, harness: record.harness, model: record.model, effort: record.effort, mode: record.mode,
+        status: record.status,
+        ...(record.subtask_id !== undefined ? { subtask_id: record.subtask_id } : {}),
+        ...(record.error?.code !== undefined ? { error_code: record.error.code, detail: record.error.message } : {}),
+        ...(record.result !== undefined ? { exit_code: record.result.exit_code, duration_ms: record.result.duration_ms } : {}),
+        ...(record.result?.usage?.cost_usd !== undefined ? { cost_usd: record.result.usage.cost_usd } : {}),
+        ...(record.result?.usage?.output_tokens !== undefined ? { output_tokens: record.result.usage.output_tokens } : {}),
+      });
+      if (usage?.entered_wind_down) {
+        await this.emitPlanEvent(planId, { kind: "budget_wind_down", ratio: usage.budget?.wind_down_ratio, detail: windDownDetail(usage.budget) });
+      }
+      if (usage?.newly_halted) {
+        const cached = this.plans.get(planId);
+        if (cached) cached.auto_advance_paused = true;
+        await this.emitPlanEvent(planId, { kind: "plan_halted", reason: usage.halt_state?.reason, detail: usage.halt_state?.message });
+      }
+    });
+  }
+
+  /**
+   * Commits one terminal job's usage (and, with `withNode`, its node state) to the plan ledger in ONE atomic write
+   * (`settlePlanNodeTerminal`), once per job ID. Throws on a failed write; resolves undefined for an absent plan.
+   */
+  private async settleTerminalUsage(
+    record: JobRecord, withNode: boolean, options: { interrupted?: boolean } = {},
+  ): Promise<PlanTerminalUsageResult | undefined> {
+    const planId = record.plan_id;
+    if (planId === undefined) return undefined;
+    const nodeUpdate = withNode ? this.nodeFinishedUpdate(record) : undefined;
+    const terminalUsage = {
+      jobId: record.job_id, status: record.status, errorCode: record.error?.code,
+      outputTokens: record.result?.usage?.output_tokens, costUsd: record.result?.usage?.cost_usd,
+    };
+    // `interrupted`: an orphaned job's review holds are given back inside the same transaction as its node state and usage.
+    return nodeUpdate !== undefined && record.subtask_id !== undefined
+      ? (await this.planLedger.settlePlanNodeTerminal(
+        planId, record.subtask_id, nodeUpdate, terminalUsage, this.envSecrets(), options.interrupted === true ? { record } : undefined,
+      ))?.usage
+      : await this.planLedger.recordPlanTerminalUsage(planId, terminalUsage);
+  }
+
+  /**
+   * Closes the crash window between a job's terminal meta.json and its ledger settlement: every job this plan admitted that is
+   * terminal on disk (or live) but absent from the plan's `counted_job_ids` is settled atomically (node state and budget/breaker
+   * usage together) BEFORE an admission judges the budget or the halt. Idempotent per job ID; a failed write throws, so a plan whose
+   * usage cannot be reconciled admits nothing. EVERY admitted job missing from the counted ones is judged (the diff is bounded by the
+   * plan's admission list, itself bounded by `MAX_BUDGET_JOB_IDS`), and an unsettled job that is neither live here nor reserved by a
+   * running admission nor owned by an active node, yet has a job directory without a readable `meta.json`, fails the admission
+   * closed: its usage cannot be known, so no budget or breaker may be judged without it.
+   */
+  private async settleUnsettledTerminals(planId: string): Promise<void> {
+    const plan = await this.planLedger.loadPlanStrict(planId);
+    const usage = plan?.budget_usage;
+    if (!plan || !usage) return;
+    const counted = new Set(usage.counted_job_ids);
+    const pending = usage.admitted_job_ids.filter((jobId) => !counted.has(jobId));
+    for (const jobId of pending) {
+      const live = this.lookupJob(jobId);
+      if (live && !isTerminal(live.record)) continue;
+      const record = live?.record ?? await this.storedJob(jobId);
+      if (!record) {
+        // No job directory at all: the admission was reserved but its job never started here (another process still initializing it),
+        // so there is no usage to lose. A directory whose meta.json cannot be read fails closed even if the ledger still shows a stale active status.
+        if (this.reservedJobIds.has(jobId) || !(await this.jobDirectoryExists(jobId))) continue;
+        throw failure("INTERNAL_ERROR", `The terminal metadata of admitted job ${jobId} is missing or unreadable; ` +
+          "the plan budget cannot be judged until it is repaired.", false);
+      }
+      if (record.plan_id !== planId || !isTerminal(record)) continue;
+      const outcome: { usage?: PlanTerminalUsageResult } = {};
+      await this.writeLedger(planId, async () => {
+        outcome.usage = await this.settleTerminalUsage(record, true);
+      });
+      if (outcome.usage?.newly_halted) {
+        const cached = this.plans.get(planId);
+        if (cached) cached.auto_advance_paused = true;
+        await this.emitPlanEvent(planId, { kind: "plan_halted", reason: outcome.usage.halt_state?.reason, detail: outcome.usage.halt_state?.message });
+      }
+    }
   }
 
   private recordNodeStarted(record: JobRecord): void {
     if (record.plan_id === undefined || record.subtask_id === undefined) return;
     const jobId = record.job_id;
-    void this.trackNode(record.plan_id, record.subtask_id, (state) =>
-      state.latest_job_id === jobId ? { ...state, status: "running", attempts: (state.attempts ?? 0) + 1 } : undefined);
+    void this.trackNode(record.plan_id, record.subtask_id, (state) => {
+      if (state.latest_job_id !== jobId) return undefined;
+      // A new attempt starts unverified: an older attempt's recorded status never describes it.
+      const { verification_status: _previousAttempt, verification_recorded_at: _previousAttemptAt, ...rest } = state;
+      return { ...rest, status: "running", attempts: (state.attempts ?? 0) + 1 };
+    });
   }
 
-  private recordNodeFinished(record: JobRecord): Promise<void> {
-    if (record.plan_id === undefined || record.subtask_id === undefined) return Promise.resolve();
+  /**
+   * The state transition a finished job makes on its plan node (undefined: a newer attempt owns the node). It is applied by
+   * `settleTerminalInLedger` in the same locked write that records the job's budget usage.
+   */
+  private nodeFinishedUpdate(record: JobRecord): ((state: PlanNodeState) => PlanNodeState | undefined) | undefined {
+    if (record.plan_id === undefined || record.subtask_id === undefined) return undefined;
     const jobId = record.job_id;
     const verdict = verdictOf(record);
     const worktree = record.worktree;
@@ -6683,12 +8449,13 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     // M33: direct upstreams win over a transitive entry of the same id; both stale the review once their producer reruns.
     const reviewed = live?.reviewedUpstream || live?.transitiveReviewedUpstream
       ? { ...live.transitiveReviewedUpstream, ...live.reviewedUpstream } : undefined;
-    return this.trackNode(record.plan_id, record.subtask_id, (state) => {
+    return (state) => {
       if (state.latest_job_id !== jobId) return undefined;
-      // Touched paths, the shared diff and the approval evidence describe one attempt; the lineage outlives attempts.
+      // Touched paths, the shared diff and the approval evidence describe one attempt; the lineage outlives attempts. A recorded
+      // verification status is one attempt's too: an older attempt's "passed" never hides this unverified one.
       const {
         blocked_reason: _stall, refusal: _earlierRefusal, touched_paths: _touched, shared_diff_excerpt: _diff,
-        approval_evidence: _evidence, ...rest
+        approval_evidence: _evidence, verification_status: _olderVerification, verification_recorded_at: _olderVerificationAt, ...rest
       } = state;
       const hint = record.error?.details?.hint;
       const touched = record.result?.touched_paths ?? (worktree?.changed_files?.length ? worktree.changed_files : undefined);
@@ -6709,14 +8476,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         } : {}),
         ...(record.result?.contract ? { contract: record.result.contract } : {}),
         ...(verdict ? { verdict_decision: verdict } : {}),
-        ...(record.verification ? { verification_status: record.verification.status } : {}),
+        ...(record.verification ? { verification_status: record.verification.status, verification_recorded_at: record.verification.recorded_at } : {}),
         ...(worktree?.result_commit ? { captured_commit: worktree.result_commit } : {}),
         ...(worktree?.artifact_digest ? { artifact_digest: worktree.artifact_digest } : {}),
         ...(verdict ? { open_blocking: openBlockingCount(record.result?.structured) } : {}),
         has_changes: Boolean(worktree?.dirty || worktree?.result_commit),
         ...(reviewed ? { reviewed_upstream: reviewed } : {}),
       };
-    });
+    };
   }
 
   /** Host-only label map for decoding a blind judge's winner. */
@@ -6767,17 +8534,28 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private async launchReadyNow(
     planId: string, generation: number, opts: LaunchReadyOptions, internal: LaunchReadyInternal = {},
   ): Promise<LaunchReadyResult> {
+    // No launch judges a plan's budget or halt before startup recovery settled what a dead process left unaccounted.
+    await this.recoveryReady;
     const plan = await this.getPersistedPlan(planId);
     if (!plan) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
-    const { progress } = await this.planProgressOf(plan);
     const launched: JobRecord[] = [];
     const skipped: LaunchReadyResult["skipped"] = [];
+    // A halted plan or an exhausted budget launches nothing: a batch launch says why, an auto_advance wave just ends.
+    if (await this.planRefusesLaunch(planId, plan, internal.autoAdvance === true)) return { plan_id: planId, launched, skipped };
+    const { progress } = await this.planProgressOf(plan);
+    const windDown = evaluatePlanBudget(plan)?.state === "wind_down";
     const runnable = progress.ready.flatMap((id) => {
       const node = plan.nodes[id];
       const judge = node.is_judge === true && (node.judge_candidates?.length ?? 0) > 0;
       const prompt = node.prompt?.trim() ? node.prompt : judge ? DEFAULT_JUDGE_PROMPT : undefined;
       if (!prompt) {
         skipped.push({ subtask_id: id, reason: "The subtask has no stored prompt; start it with orch_run and a prompt." });
+        return [];
+      }
+      // Wind-down lets in-flight work and repairs of started nodes finish, but starts nothing brand new.
+      if (windDown && (node.state.attempts ?? 0) === 0) {
+        skipped.push({ subtask_id: id, reason: BUDGET_WIND_DOWN_REASON });
+        void this.trackLedger(planId, () => this.emitPlanEvent(planId, { kind: "admission_denied", subtask_id: id, reason: BUDGET_WIND_DOWN_REASON }));
         return [];
       }
       return [{ id, node, prompt }];
@@ -6802,13 +8580,49 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           // A readonly node never loads MCP, which is already tighter than any batch tightening; passing the options would
           // only make it refuse an explicit MCP request, so a plan with readonly reviewers could never be narrowed.
           ...(node.mode === "readonly" ? {} : mcp),
-        }, { planCancelGen: generation, ...(planMcp ? { planMcp } : {}), ...(internal.followPlanMcp ? { followPlanMcp: true } : {}) }));
+        }, {
+          planCancelGen: generation, respectWindDown: true, ...(planMcp ? { planMcp } : {}),
+          ...(internal.followPlanMcp ? { followPlanMcp: true } : {}),
+        }));
       } catch (cause) {
+        if (cause instanceof BudgetWindDownSkip) {
+          skipped.push({ subtask_id: id, reason: BUDGET_WIND_DOWN_REASON });
+          continue;
+        }
+        const code = typeof cause === "object" && cause !== null && "code" in cause ? (cause as { code?: unknown }).code : undefined;
+        if (code === "BUDGET_EXHAUSTED" || code === "PLAN_HALTED") {
+          // The plan stopped mid-batch: nothing launched means the caller hears the typed refusal; otherwise the rest is skipped.
+          if (launched.length === 0 && internal.autoAdvance !== true) throw cause;
+          skipped.push({ subtask_id: id, reason: redactSecrets(failureMessage(cause), this.envSecrets()) });
+          continue;
+        }
         skipped.push({ subtask_id: id, reason: redactSecrets(failureMessage(cause), this.envSecrets()) });
       }
     }
     if (launched.length > 0) this.notePlanMcpTightening(planId, mcpTighteningOf(requested));
     return { plan_id: planId, launched, skipped };
+  }
+
+  /**
+   * Whether a halted plan or an exhausted budget refuses to start work. A batch launch throws the typed refusal; an auto_advance
+   * wave (`quiet`) just ends. An exhausted budget that was not yet recorded as a halt is halted (and auto_advance paused) here.
+   */
+  private async planRefusesLaunch(planId: string, plan: PersistedPlanRecord, quiet: boolean): Promise<boolean> {
+    if (!plan.halt_state && evaluatePlanBudget(plan)?.state !== "exhausted") return false;
+    // Read-only: the probe never counts a job or consumes a slot. The halt of an exhausted budget is recorded by the first real admission.
+    const probe = await this.planLedger.checkPlanAdmissionState(planId);
+    if (probe.allowed) return false;
+    if (probe.reason === "plan_missing") throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
+    await this.emitPlanEvent(planId, {
+      kind: "admission_denied", reason: probe.reason,
+      error_code: probe.reason === "budget_exhausted" || probe.halt_state?.reason === "budget_exhausted" ? "BUDGET_EXHAUSTED" : "PLAN_HALTED",
+    });
+    try {
+      await this.refuseHaltedPlan(planId, probe, { readOnlyProbe: true });
+    } catch (cause) {
+      if (!quiet) throw cause;
+    }
+    return true;
   }
 
   /**
@@ -6849,6 +8663,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (cached) cached.auto_advance_paused = true;
     const persist = this.writeLedger(planId, () => this.planLedger.updatePlan(planId, (plan) => {
       plan.auto_advance_paused = true;
+      // The pause is the user's now: lifting a halt later (a rolled-back admission) must never undo it.
+      delete plan.paused_by_halt;
     }, this.envSecrets()));
     const active = [...this.jobs.values()]
       .filter((state) => state.record.plan_id === planId && !isTerminal(state.record))
@@ -6929,8 +8745,15 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     return active;
   }
 
-  private isAdvancePaused(planId: string): boolean {
-    return this.pausedPlans.has(planId) || this.plans.get(planId)?.auto_advance_paused === true;
+  /**
+   * Whether auto_advance must not launch anything: a manual pause of this process (`cancelPlan`, kept in `pausedPlans`), or the
+   * durable ledger's pause or halt. A halt a refusal observed is rollbackable, so it is never latched in process memory: a runner
+   * that once saw it is released as soon as another runner rolls it back and the ledger no longer records it.
+   */
+  private async isAdvancePaused(planId: string): Promise<boolean> {
+    if (this.pausedPlans.has(planId)) return true;
+    const persisted = await this.getPersistedPlan(planId);
+    return persisted?.auto_advance_paused === true || persisted?.halt_state !== undefined;
   }
 
   /** Opt-in: after a plan job ends, the runner may launch newly unblocked nodes or reroute a failed one. Never integrates. */
@@ -6942,11 +8765,15 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     // Converging branches: the tightening of every earlier launch or finished job of this plan applies too. Recorded even
     // while auto_advance is paused or off, so resuming it later cannot drop a narrowing either.
     this.notePlanMcpTightening(planId, carriedMcp);
-    if (!this.accepting || job.subtask_id === undefined || this.isAdvancePaused(planId)) return;
+    if (!this.accepting || job.subtask_id === undefined || this.pausedPlans.has(planId)) return;
     const cached = this.plans.get(planId);
     if (cached && cached.auto_advance !== true) return;
     const generation = this.planCancelGen.get(planId) ?? 0;
-    const step = written.then(() => this.autoAdvance(job, generation, remembered, carriedMcp))
+    // The durable pause or halt is read after the job's ledger settlement (`written`), where `autoAdvance` checks it again.
+    const step = written.then(async () => {
+      if (await this.isAdvancePaused(planId)) return;
+      await this.autoAdvance(job, generation, remembered, carriedMcp);
+    })
       .catch((cause: unknown) => logger.warn("auto_advance step failed.", { planId, error: asStructuredError(cause, []) }));
     this.trackPlanAdmission(planId, step);
   }
@@ -6962,8 +8789,11 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   ): Promise<void> {
     const planId = job.plan_id!;
     const plan = await this.getPersistedPlan(planId);
-    if (!plan || plan.auto_advance !== true || plan.auto_advance_paused || this.isAdvancePaused(planId) || !this.accepting) return;
+    if (!plan || plan.auto_advance !== true || plan.auto_advance_paused || plan.halt_state !== undefined || this.pausedPlans.has(planId) ||
+        !this.accepting) return;
     if (plan.node_order.length > MAX_AUTO_ADVANCE_NODES) return;
+    // A halted plan or an exhausted budget starts nothing, neither the next wave nor a reroute; the halt pauses auto_advance.
+    if (await this.planRefusesLaunch(planId, plan, true)) return;
     const node = Object.hasOwn(plan.nodes, job.subtask_id!) ? plan.nodes[job.subtask_id!] : undefined;
     if (!node || node.state.latest_job_id !== job.job_id) return; // A newer attempt of this node owns the next step.
     if (job.status === "completed") {
@@ -6977,29 +8807,74 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       if (!gate.satisfied) return;
       // The wave's MCP tightening carries over, so the nodes it unblocks never get a wider MCP policy than it had; the
       // plan's merged tightening is re-read right before each of them is admitted.
-      await this.enqueueReady(planId, generation, carriedMcp ?? {}, { followPlanMcp: true });
+      await this.enqueueReady(planId, generation, carriedMcp ?? {}, { followPlanMcp: true, autoAdvance: true });
       return;
     }
     const error = job.error;
+    // The node's reroute budget is shared with caller reroutes; this is the early answer, the reservation decides under the plan lock.
+    const maxReroutes = maxNodeReroutesOf(this.options.configManager.reloadIfChanged());
     if (job.status !== "failed" || !error || error.safe_to_reroute !== true || error.failure_scope === "job" ||
-        error.code === "TIMEOUT" || (node.state.reroutes ?? 0) >= MAX_AUTO_REROUTES) return;
+        error.code === "TIMEOUT" || node.state.status === "skipped" || (node.state.reroutes ?? 0) >= maxReroutes) return;
     if (!remembered || remembered.truncated || remembered.redacted) {
       // A clipped or redacted copy is not the caller's task: another model must never silently get a cut-down prompt.
       await this.noteSkippedReroute(job, !remembered ? "is unavailable" : remembered.truncated
         ? `was cut to ${MAX_REROUTE_REQUEST_BYTES} bytes` : "had secret values redacted");
       return;
     }
-    const alternative = this.rerouteAlternative(job, plan);
+    const alternative = await this.rerouteAlternative(job, plan, node);
     if (!alternative) return;
     const partial = typeof error.details?.partial_checkpoint_job_id === "string";
-    // Read right before admission: the reroute never gets a wider MCP policy than the plan's merged tightening.
-    const planMcp = mergeMcpTightening(carriedMcp, this.planMcpTightening.get(planId));
+    await this.emitPlanEvent(planId, {
+      kind: "reroute_triggered", subtask_id: job.subtask_id, job_id: job.job_id, error_code: error.code,
+      harness: alternative.harness, model: alternative.model, effort: alternative.effort,
+    });
+    // Read right before admission: the reroute never gets a wider MCP policy than the plan's merged tightening, in this process
+    // or as the ledger recorded it for the plan and for the failed attempt itself.
+    const planMcp = mergeMcpTightening(
+      mergeMcpTightening(carriedMcp, this.planMcpTightening.get(planId)),
+      mergeMcpTightening(plan.mcp_tightening, this.priorAttemptMcp(node, remembered)));
     await this.runInternal({
       plan_id: planId, subtask_id: job.subtask_id, prompt: remembered.prompt, system_context: remembered.system_context, async: true,
       harness: alternative.harness, model: alternative.model, effort: alternative.effort,
-      ...rerouteMcpRequest(node.mode, remembered, planMcp),
+      ...rerouteMcpRequest(node.mode, remembered, planMcp,
+        this.destinationMcpPolicy(this.options.configManager.reloadIfChanged(), alternative.harness)),
       ...(partial ? { continue_from_job_id: job.job_id } : {}),
-    }, { reroute: true, planCancelGen: generation, followPlanMcp: true, ...(planMcp ? { planMcp } : {}) });
+    }, {
+      reroute: true, planCancelGen: generation, followPlanMcp: true, ...(planMcp ? { planMcp } : {}),
+      reroutedFrom: {
+        failedJobId: job.job_id,
+        failedRoute: { harness: job.harness, model: job.model, scope: error.failure_scope ?? defaultFailureScope(error.code) },
+      },
+    });
+  }
+
+  /**
+   * What the harness a reroute lands on may load. A harness that is not configured, or has no registered adapter, is treated as
+   * unable to enforce an allowlist: admission refuses that route anyway, and until then nothing is assumed in its favour.
+   */
+  private destinationMcpPolicy(config: ConfigSnapshot, harnessId: string): RouteMcpPolicy {
+    const harness = Object.hasOwn(config.harnesses, harnessId) ? config.harnesses[harnessId] : undefined;
+    if (!harness) return { mcpEnabled: false, selectiveAllowlist: false };
+    let adapter: CliAdapter | undefined;
+    try {
+      adapter = this.options.adapterRegistry.get(harness.driver);
+    } catch {
+      adapter = undefined;
+    }
+    return routeMcpPolicy(harness, adapter, config.defaults);
+  }
+
+  /**
+   * The MCP tightening the node's earlier attempt ran under, as the ledger recorded it before that attempt was spawned. When an
+   * attempt existed but neither the ledger nor this process knows what it ran under (a ledger written before the tightening was
+   * recorded, or a lost write), nothing proves it ran unrestricted: a reroute of it then runs with MCP off. A readonly node never
+   * loads MCP servers, so nothing is assumed for it.
+   */
+  private priorAttemptMcp(node: PersistedPlanNode, remembered: LaunchReadyMcpOptions | undefined): LaunchReadyMcpOptions | undefined {
+    const recorded = node.state.mcp_tightening;
+    if (recorded !== undefined) return mcpTighteningOf(recorded);
+    const attempted = latestJobIdOf(node.state) !== undefined;
+    return attempted && remembered === undefined && node.mode === "write" ? { inherit_mcp: false } : undefined;
   }
 
   /** Records on the failed job (and in the log) why auto_advance left it for the caller to rerun. */
@@ -7177,10 +9052,18 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     return health;
   }
 
-  private rerouteAlternative(job: JobRecord, plan: PersistedPlanRecord): { harness: string; model: string; effort?: string } | undefined {
+  /**
+   * The route an auto_advance reroute of `node` moves to, or undefined when there is none. It obeys the node rules a caller
+   * reroute obeys (`rerouteRouteIssue`), judged before the node's shared reroute slot is spent: a peer deliverable never moves
+   * alone, a route that already failed on this node is not tried again, a reviewer or judge keeps its independence from the
+   * authors it reviews, and two candidates of one tournament never end up on the same model.
+   */
+  private async rerouteAlternative(
+    job: JobRecord, plan: PersistedPlanRecord, node: PersistedPlanNode,
+  ): Promise<{ harness: string; model: string; effort?: string } | undefined> {
     const config = this.options.configManager.reloadIfChanged();
     const error = job.error;
-    if (config.cold_start_fallback || !error) return undefined;
+    if (config.cold_start_fallback || !error || node.peer_group !== undefined) return undefined;
     const healthByHarness = this.cachedHealth(config);
     const runtimeDegradations = this.getRuntimeDegradations();
     const exclusions = {
@@ -7193,11 +9076,17 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       modes: [job.mode],
     });
     if (availability.state === "exhausted") return undefined;
+    const failureScope = error.failure_scope ?? defaultFailureScope(error.code);
+    const failed: FailedRoute[] = [...(node.state.failed_routes ?? []), { harness: job.harness, model: job.model, scope: failureScope }];
+    const independence = await this.rerouteIndependence(config, plan, node);
     return suggestRuntimeAlternatives({
       config, healthByHarness, failedHarness: job.harness, failedModel: job.model, role: job.role, mode: job.mode,
-      failureScope: error.failure_scope ?? defaultFailureScope(error.code), errorCode: error.code, runtimeDegradations,
+      failureScope, errorCode: error.code, runtimeDegradations,
       ...exclusions, errorDetails: error.details, ...(job.requires ? { requires: job.requires } : {}),
-    })[0];
+      dropBelowRoleFloor: config.defaults.enforce_role_floors === true,
+    }).find((alternative) => this.rerouteRouteIssue({
+      config, plan, node, failed, independence, harnessId: alternative.harness, modelId: alternative.model,
+    }) === undefined);
   }
 
   // --- integration ----------------------------------------------------------------------------------------------------
@@ -7220,7 +9109,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const cancellable = request.action === "check" || request.action === "stage";
     const signal = cancellable ? request.signal ? AbortSignal.any([request.signal, this.integrationAbort.signal])
       : this.integrationAbort.signal : request.signal;
-    const integration = this.integrateNow({ ...request, signal });
+    // Apply and discard of one stage serialize with record_verification of that stage across server processes, on the stage's
+    // own lock; the stage is re-read from disk inside it (`integrateNow` bypasses the cache), so a verification another process
+    // just revoked is always observed.
+    const integration = mutating
+      ? this.withStageLock(id, () => this.integrateNow({ ...request, signal }))
+      : this.integrateNow({ ...request, signal });
     this.inFlightIntegrations.add(integration);
     try {
       return await integration;
@@ -7236,11 +9130,15 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     this.assertAccepting();
     const { action, plan_id: requestedPlan, integration_id: stageId } = request;
     const extraSecrets = this.envSecrets();
+    // Recording evidence changes no tree and takes no lineage claim: it only attaches a result to a candidate or a staged tree.
+    if (action === "record_verification") return this.recordVerification(request, extraSecrets);
     const warnings: string[] = [];
     let planId = requestedPlan;
     let ledger = planId === undefined ? undefined : await this.getPersistedPlan(planId);
     if (planId !== undefined && !ledger && !this.plans.has(planId)) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
-    let staged = stageId === undefined ? undefined : await this.findStagedIntegration(stageId, ledger);
+    // Apply and discard run under the stage lock: they read the stage from disk, never from a cache another process outdated.
+    const freshStage = { bypassCache: action === "apply" || action === "discard" };
+    let staged = stageId === undefined ? undefined : await this.findStagedIntegration(stageId, ledger, freshStage);
     if (stageId !== undefined && !staged) {
       throw invalidInputError("The staged integration could not be found; stage the candidates again.");
     }
@@ -7261,7 +9159,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const ownMutatingStage = action === "apply" || action === "discard" ? stageId : undefined;
     await this.reconcilePendingClosures(warnings, ownMutatingStage);
     // F7: reconcile may have promoted this very stage to applied (a crash after its apply landed): its current state decides.
-    if (stageId !== undefined) staged = await this.findStagedIntegration(stageId, ledger) ?? staged;
+    if (stageId !== undefined) staged = await this.findStagedIntegration(stageId, ledger, freshStage) ?? staged;
     if (action === "apply" && staged?.status === "applied") {
       await this.saveStaged(stageId!, staged);
       await this.recordIntegrationOutcome(stageId!, staged, ledger);
@@ -7339,11 +9237,430 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       }
       return await this.integrateClaimed({
         request: { ...request, plan_id: planId }, action, ledger, planId, staged, stageId, candidates, orderedIds, response, warnings,
-        storage, extraSecrets, config, candidateLineages, ownerToken: owner.token,
+        storage, extraSecrets, config, candidateLineages, ownerToken: owner.token, expectedPlanId: requestedPlan ?? staged?.plan_id,
       });
     } finally {
       await this.releaseIntegrationClaims(claimed, owner);
       retireLineageOwner(owner);
+    }
+  }
+
+  /**
+   * `orch_integrate(action: "record_verification")`: attaches the outcome of a check to a staged integration (`integration_id`) or
+   * to captured candidate jobs (`job_ids`). The evidence is bound to the exact commit and artifact digest it covers, so a
+   * different or restaged candidate never inherits it. Its source is derived here, never claimed: `host` when the caller ran the
+   * check itself, `delegated_sandbox` only when `source_job_id` names a finished testing/readonly job that ran in that very
+   * checkout. A self-reported source is refused.
+   */
+  private async recordVerification(request: IntegrateRequest, extraSecrets: string[]): Promise<IntegrateResponse> {
+    const { integration_id: stageId, plan_id: requestedPlan } = request;
+    const jobIds = request.job_ids === undefined ? undefined : [...new Set(request.job_ids)];
+    if ("source" in request || "verification_source" in request) {
+      throw invalidInputError("The verification source is derived by the server (host, or delegated_sandbox through source_job_id); " +
+        "a self-reported source is never accepted.", ["source"]);
+    }
+    if ((stageId === undefined) === (jobIds === undefined || jobIds.length === 0)) {
+      throw invalidInputError("record_verification needs exactly one target: an integration_id, or job_ids (a plan_id alone is not enough).",
+        ["integration_id or job_ids"]);
+    }
+    if (request.status === undefined || !VERIFICATION_STATUSES.has(request.status)) {
+      throw invalidInputError("record_verification needs status: passed, failed, blocked or unverified.", ["status"]);
+    }
+    const redact = (text: string): string => redactSecrets(text, extraSecrets);
+    const checkId = request.check_id === undefined ? "" : redact(request.check_id.trim()).slice(0, MAX_VERIFICATION_CHECK_ID_CHARS);
+    if (checkId === "") throw invalidInputError("record_verification needs a non-empty check_id.", ["check_id"]);
+    if (request.exit_code !== undefined && (!Number.isInteger(request.exit_code) || request.exit_code < 0)) {
+      throw invalidInputError("exit_code must be a non-negative integer.", ["exit_code"]);
+    }
+    if (request.status === "passed" && request.exit_code !== undefined && request.exit_code !== 0) {
+      throw invalidInputError(`status "passed" contradicts exit_code ${request.exit_code}; record "failed" for a check that exited non-zero.`,
+        ["status", "exit_code"]);
+    }
+    if (request.candidate_sha !== undefined && !COMMIT_ID.test(request.candidate_sha)) {
+      throw invalidInputError("candidate_sha must be a full Git commit ID (40 or 64 hexadecimal characters).", ["candidate_sha"]);
+    }
+    const summary = request.summary === undefined ? undefined
+      : truncateUtf8(redact(request.summary), MAX_VERIFICATION_SUMMARY_BYTES).text;
+    const common = {
+      status: request.status, check_id: checkId, recorded_at: new Date().toISOString(),
+      ...(request.exit_code !== undefined ? { exit_code: request.exit_code } : {}),
+      ...(summary !== undefined && summary !== "" ? { summary } : {}),
+    };
+    return stageId !== undefined
+      ? this.recordStagedVerification(request, stageId, common)
+      : this.recordJobVerification(request, jobIds!, common);
+  }
+
+  private async recordStagedVerification(
+    request: IntegrateRequest, stageId: string,
+    common: Pick<VerificationEvidence, "status" | "check_id" | "recorded_at" | "exit_code" | "summary">,
+  ): Promise<IntegrateResponse> {
+    if (this.mutatingStages.has(stageId)) {
+      throw failure("CONCURRENCY_LIMIT", "This staged integration already has an apply or discard in progress.", true);
+    }
+    // Serialized with apply/discard (and other verifications) of this stage across processes; the stage is re-read from disk inside.
+    return this.withStageLock(stageId, async () => {
+      if (this.mutatingStages.has(stageId)) {
+        throw failure("CONCURRENCY_LIMIT", "This staged integration already has an apply or discard in progress.", true);
+      }
+      const ledger = request.plan_id === undefined ? undefined : await this.getPersistedPlan(request.plan_id);
+      if (request.plan_id !== undefined && !ledger && !this.plans.has(request.plan_id)) throw failure("PLAN_NOT_FOUND", "The plan could not be found.");
+      const staged = await this.findStagedIntegration(stageId, ledger, { bypassCache: true });
+      if (!staged) throw invalidInputError("The staged integration could not be found; stage the candidates again.");
+      if (request.plan_id !== undefined && staged.plan_id !== undefined && staged.plan_id !== request.plan_id) {
+        throw invalidInputError("The staged integration belongs to a different plan.");
+      }
+      if (staged.status !== "staged") throw invalidInputError(`The staged integration was ${staged.status}; stage it again and verify the new tree.`);
+      if (request.candidate_sha !== undefined && request.candidate_sha !== staged.candidate_sha) {
+        throw invalidInputError("candidate_sha does not match staged integration: the evidence would be stale. Verify the current staged tree.",
+          ["candidate_sha"]);
+      }
+      const owners = await Promise.all(staged.job_ids.map(async (jobId) => this.lookupJob(jobId)?.record ?? await this.storedJob(jobId)));
+      await this.assertVerificationRepositories(request, {
+        directories: [staged.target_repo_path, ledger?.cwd ?? (staged.plan_id === undefined ? undefined : this.plans.get(staged.plan_id)?.cwd ?? undefined),
+          ...owners.map((owner) => owner?.cwd)],
+        ...(staged.commonDir !== undefined ? { commonDir: staged.commonDir } : {}),
+        ...(staged.target_repo_path !== undefined ? { targetRepoPath: staged.target_repo_path } : {}),
+      });
+      // A legacy stage (indexed by its plan only) may lack the immutable digest: it is recovered from the staged commit's tree.
+      const artifactDigest = staged.worktree.artifact_digest ?? await this.recoverStageDigest(staged);
+      if (artifactDigest === undefined) {
+        throw invalidInputError("Cannot verify a legacy staged integration without an immutable artifact digest; restage it first.", ["integration_id"]);
+      }
+      const bound: StagedIntegration = { ...staged, worktree: { ...staged.worktree, artifact_digest: artifactDigest } };
+      const source = await this.resolveVerificationSource(request, { worktrees: [bound.worktree], stage: bound }, staged.created_at);
+      const evidence: VerificationEvidence = { ...common, ...source, candidate_sha: staged.candidate_sha, artifact_digest: artifactDigest };
+      await this.saveStaged(stageId, { ...bound, verification: evidence });
+      const planId = staged.plan_id ?? request.plan_id;
+      if (planId !== undefined) {
+        await this.writeLedger(planId, () => this.planLedger.recordIntegrationVerification(planId, stageId, evidence));
+        // A failed, blocked or unverified result revokes an earlier staged pass on the nodes it covers, exactly as a pass records one.
+        await this.markStagedNodesVerified(planId, staged, evidence.status, evidence.recorded_at);
+        await this.emitPlanEvent(planId, verificationEvent(evidence, { integration_id: stageId }));
+      }
+      return {
+        action: "record_verification", ...(planId !== undefined ? { plan_id: planId } : {}), integration_id: stageId,
+        job_ids: [...staged.job_ids], verification: evidence, warnings: [],
+      };
+    });
+  }
+
+  /** The tree of a legacy stage's commit (its immutable artifact digest), or undefined when Git cannot say. */
+  private async recoverStageDigest(staged: StagedIntegration): Promise<string | undefined> {
+    return await treeOfCommit(staged.worktree.path, staged.candidate_sha) ??
+      (staged.commonDir !== undefined ? await treeOfCommit(staged.commonDir, staged.candidate_sha) : undefined);
+  }
+
+  /**
+   * record_verification touches repositories: with `ORCH_ALLOWED_ROOTS` set, EVERY repository the evidence concerns (the plan's,
+   * each candidate's) must lie inside the roots before anything is persisted; a caller's `target_cwd` must be inside them too, and
+   * must be that very repository (never another checkout the evidence does not describe).
+   */
+  private async assertVerificationRepositories(
+    request: IntegrateRequest,
+    input: { directories: ReadonlyArray<string | undefined>; commonDir?: string; targetRepoPath?: string },
+  ): Promise<void> {
+    const roots = this.options.allowedCwdRoots ?? allowedRootsFromEnv(this.options.env ?? process.env);
+    const validate = async (directory: string): Promise<ValidatedCwd> => {
+      const validated = await validateCwd(directory, roots);
+      await revalidateCwd(validated.realCwd, roots);
+      // The repository's git top-level is authorized too, never just the directory named: a cwd inside the roots may belong to a
+      // checkout whose root lies outside them.
+      if (validated.gitTopLevel !== undefined && validated.gitTopLevel !== validated.realCwd) {
+        const top = await validateCwd(validated.gitTopLevel, roots);
+        await revalidateCwd(top.realCwd, roots);
+      }
+      return validated;
+    };
+    let directories = [...new Set(input.directories.filter((directory): directory is string => directory !== undefined))];
+    const unestablished = () => failure("INVALID_CWD",
+      "The repository this verification concerns could not be established, so it cannot be authorized against ORCH_ALLOWED_ROOTS.");
+    // A staged verification always establishes the staged TARGET repository itself, whatever owner or plan directories exist: its
+    // recorded path, else the parent of its Git common dir. Owner and plan directories never stand in for it, and a stage for which
+    // neither names a Git repository authorizes nothing.
+    const enforcing = roots.length > 0 || request.target_cwd !== undefined;
+    const stagedRepo = input.commonDir === undefined ? undefined
+      : input.targetRepoPath ?? (basename(input.commonDir) === ".git" ? dirname(input.commonDir) : undefined);
+    if (input.commonDir !== undefined && enforcing) {
+      if (stagedRepo === undefined) throw unestablished();
+      directories = [stagedRepo, ...directories.filter((directory) => directory !== stagedRepo)];
+    }
+    if (roots.length > 0 && directories.length === 0) throw unestablished();
+    const commonDirs = new Set<string>(input.commonDir === undefined ? [] : [input.commonDir]);
+    const topLevels = new Set<string>();
+    let targetRepoTopLevel: string | undefined;
+    if (enforcing) {
+      for (const directory of directories) {
+        const validated = await validate(directory);
+        if (directory === stagedRepo && input.commonDir !== undefined) {
+          // The authorized top-level must be a real Git checkout bound to THIS stage's common dir (never a plain directory).
+          if (validated.gitTopLevel === undefined || validated.gitCommonDir === undefined ||
+              await realpath(validated.gitCommonDir).catch(() => validated.gitCommonDir) !== await realpath(input.commonDir).catch(() => input.commonDir)) {
+            throw unestablished();
+          }
+          targetRepoTopLevel = validated.gitTopLevel;
+          // The stage's own spelling of its common dir is replaced by the validated one (the same directory, as just proven).
+          commonDirs.delete(input.commonDir);
+        }
+        if (validated.gitCommonDir !== undefined) commonDirs.add(validated.gitCommonDir);
+        if (validated.gitTopLevel !== undefined) topLevels.add(validated.gitTopLevel);
+      }
+    }
+    if (request.target_cwd === undefined) return;
+    const target = await validate(request.target_cwd);
+    // The staged target repository, when known, is THE repository; otherwise a single resolved top-level is.
+    const expectedTopLevel = targetRepoTopLevel ?? (topLevels.size === 1 ? [...topLevels][0] : undefined);
+    if (target.gitCommonDir === undefined || commonDirs.size !== 1 || !commonDirs.has(target.gitCommonDir) ||
+        (expectedTopLevel !== undefined && target.gitTopLevel !== expectedTopLevel)) {
+      throw invalidInputError("target_cwd is not the repository this verification concerns; the evidence would describe another checkout.",
+        ["target_cwd"]);
+    }
+  }
+
+  /**
+   * The plan's write nodes whose captured result went into the staged tree take the recorded status: a pass stops them counting as
+   * unverified, and any other status (a later failed check) revokes an earlier pass. Each write is guarded by the exact attempt.
+   */
+  private async markStagedNodesVerified(
+    planId: string, staged: StagedIntegration, status: VerificationEvidence["status"], recordedAt?: string,
+  ): Promise<void> {
+    const plan = await this.getPersistedPlan(planId);
+    if (!plan) return;
+    for (const jobId of staged.job_ids) {
+      const record = this.lookupJob(jobId)?.record ?? await this.storedJob(jobId);
+      const node = record?.plan_id === planId && record.subtask_id !== undefined && Object.hasOwn(plan.nodes, record.subtask_id)
+        ? plan.nodes[record.subtask_id] : undefined;
+      // Only the node's latest attempt, at the commit that went into the stage: a rerun owns its own verification.
+      if (!record || !node || node.mode !== "write" || node.state.latest_job_id !== jobId) continue;
+      if (node.state.captured_commit !== undefined && node.state.captured_commit !== record.worktree?.result_commit) continue;
+      await this.writeLedger(planId, () => this.planLedger.recordNodeVerification(planId, record.subtask_id!, status, {
+        expectedJobId: jobId, ...(record.worktree?.result_commit !== undefined ? { expectedCommit: record.worktree.result_commit } : {}),
+        recordedAt,
+      }));
+    }
+  }
+
+  private async recordJobVerification(
+    request: IntegrateRequest, jobIds: string[],
+    common: Pick<VerificationEvidence, "status" | "check_id" | "recorded_at" | "exit_code" | "summary">,
+  ): Promise<IntegrateResponse> {
+    const targets: Array<{ live: JobState | undefined; record: JobRecord; worktree: WorktreeInfo }> = [];
+    for (const jobId of jobIds) {
+      if (typeof jobId !== "string" || !SAFE_JOB_ID.test(jobId)) throw invalidInputError("job_ids contains an invalid job ID.");
+      const live = this.lookupJob(jobId);
+      const record = live?.record ?? await this.storedJob(jobId);
+      if (!record) throw invalidInputError(`Job ${jobId} was not found.`);
+      if (request.plan_id !== undefined && record.plan_id !== request.plan_id) throw invalidInputError(`Job ${jobId} does not belong to plan ${request.plan_id}.`);
+      const worktree = record.worktree;
+      if (record.status !== "completed" || record.mode !== "write" || !worktree?.result_commit) {
+        throw invalidInputError(`Job ${jobId} has no completed, captured worktree result to verify.`);
+      }
+      // A batch is judged as a whole below (heterogeneous commits first); a single job is judged here.
+      if (jobIds.length === 1 && request.candidate_sha !== undefined && request.candidate_sha !== worktree.result_commit) {
+        throw invalidInputError(`candidate_sha does not match job's captured commit (${jobId}): the evidence would be stale.`, ["candidate_sha"]);
+      }
+      targets.push({ live, record, worktree });
+    }
+    if (request.source_job_id !== undefined && targets.length !== 1) {
+      throw invalidInputError("source_job_id verifies one candidate's worktree: pass exactly one job_id with it.", ["source_job_id"]);
+    }
+    // One explicit commit cannot stand for candidates that captured different commits: the evidence would be wrong for all but one.
+    if (request.candidate_sha !== undefined && targets.length > 1 &&
+      new Set(targets.map(({ worktree }) => worktree.result_commit)).size > 1) {
+      throw invalidInputError("candidate_sha cannot cover job_ids whose captured commits differ; verify each job on its own.", ["candidate_sha"]);
+    }
+    const mismatched = targets.find(({ worktree }) => request.candidate_sha !== undefined && request.candidate_sha !== worktree.result_commit);
+    if (mismatched) {
+      throw invalidInputError(`candidate_sha does not match job's captured commit (${mismatched.record.job_id}): the evidence would be stale.`, ["candidate_sha"]);
+    }
+    await this.assertVerificationRepositories(request, { directories: targets.map(({ record }) => record.cwd) });
+    // The check must have started after the newest candidate finished, or an older job could attest a newer artifact.
+    const newestTarget = targets.map(({ record }) => record.finished_at ?? record.created_at)
+      .reduce((latest, at) => Date.parse(at) > Date.parse(latest) ? at : latest);
+    const source = await this.resolveVerificationSource(request, {
+      worktrees: targets.map(({ worktree }) => worktree), ...(targets.length === 1 ? { candidate: targets[0].record } : {}),
+    }, newestTarget);
+    const verified: string[] = [];
+    let first: VerificationEvidence | undefined;
+    for (const { live, record, worktree } of targets) {
+      const evidence: VerificationEvidence = {
+        ...common, ...source, candidate_sha: worktree.result_commit,
+        ...(worktree.artifact_digest !== undefined ? { artifact_digest: worktree.artifact_digest } : {}),
+      };
+      first ??= evidence;
+      const applied = await this.attachJobVerification(record, worktree, evidence);
+      if (applied && live) this.update(live, { verification: evidence });
+      verified.push(record.job_id);
+      if (applied && record.plan_id !== undefined) {
+        const planId = record.plan_id;
+        if (record.subtask_id !== undefined) {
+          const subtaskId = record.subtask_id;
+          // Guarded by the exact attempt and commit: a historical attempt never overwrites a newer attempt's node status.
+          await this.writeLedger(planId, () => this.planLedger.recordNodeVerification(planId, subtaskId, evidence.status, {
+            expectedJobId: record.job_id, expectedCommit: worktree.result_commit, recordedAt: evidence.recorded_at,
+          }));
+        }
+        await this.emitPlanEvent(planId, verificationEvent(evidence, {
+          job_id: record.job_id, ...(record.subtask_id !== undefined ? { subtask_id: record.subtask_id } : {}),
+        }));
+      }
+    }
+    const planId = targets[0].record.plan_id ?? request.plan_id;
+    return {
+      action: "record_verification", ...(planId !== undefined ? { plan_id: planId } : {}), job_ids: verified,
+      verified_job_ids: verified, verification: first, warnings: [],
+    };
+  }
+
+  /**
+   * Who ran the check: the host (no `source_job_id`), or a delegated sandbox job proven mechanically. The job must be finished
+   * (completed or failed), be a testing or readonly job, have passed when the evidence says "passed", and have run in exactly the
+   * checkout being verified, so an unrelated job can never be passed off as the sandbox that checked a candidate.
+   */
+  private async resolveVerificationSource(
+    request: IntegrateRequest,
+    subject: { worktrees: readonly WorktreeInfo[]; candidate?: JobRecord; stage?: StagedIntegration },
+    targetCreatedAt: string,
+  ): Promise<Pick<VerificationEvidence, "source" | "source_job_id">> {
+    const { worktrees } = subject;
+    const sourceJobId = request.source_job_id;
+    if (sourceJobId === undefined) return { source: "host" };
+    if (!SAFE_JOB_ID.test(sourceJobId)) throw invalidInputError("source_job_id is not a valid job ID.", ["source_job_id"]);
+    const job = this.lookupJob(sourceJobId)?.record ?? await this.storedJob(sourceJobId);
+    if (!job) throw invalidInputError(`source_job_id ${sourceJobId} was not found.`, ["source_job_id"]);
+    if (job.status !== "completed" && job.status !== "failed") {
+      throw invalidInputError(`source_job_id ${sourceJobId} has not finished (status ${job.status}).`, ["source_job_id"]);
+    }
+    if (job.role !== "testing" && job.mode !== "readonly") {
+      throw invalidInputError(`source_job_id ${sourceJobId} is not a testing or readonly job, so it cannot stand for a sandboxed verification.`, ["source_job_id"]);
+    }
+    // "Delegated sandbox" is a claim about isolation: a job that ran unsandboxed proves nothing about it.
+    if (job.security_guarantee === "unsandboxed") {
+      throw invalidInputError(`source_job_id ${sourceJobId} ran unsandboxed, so it cannot stand for a sandboxed verification.`, ["source_job_id"]);
+    }
+    if (request.status === "passed" && (job.status !== "completed" || job.result?.exit_code !== 0)) {
+      throw invalidInputError(`source_job_id ${sourceJobId} did not finish cleanly (status ${job.status}, exit code ${job.result?.exit_code ?? "none"}), ` +
+        'so it cannot back status "passed".', ["source_job_id"]);
+    }
+    // The job's own repository must lie inside ORCH_ALLOWED_ROOTS (its effective cwd is a worktree outside them by design).
+    await this.assertVerificationRepositories({ action: "record_verification" }, { directories: [job.cwd] });
+    // Fail closed: a path that cannot be resolved is never compared lexically (a vanished or swapped checkout proves nothing).
+    const canonical = async (path: string, what: string): Promise<string> => {
+      try {
+        return await realpath(path);
+      } catch {
+        throw invalidInputError(`Could not resolve ${what} of source_job_id ${sourceJobId}; it cannot vouch for the checkout being verified.`, ["source_job_id"]);
+      }
+    };
+    const ranIn = await canonical(job.effective_cwd ?? job.cwd, "the directory it ran in");
+    const checkouts = await Promise.all(worktrees.map(async (worktree) => ({
+      worktree, paths: await Promise.all([canonical(worktree.path, "the checkout being verified"), canonical(worktreeCwd(worktree), "the checkout being verified")]),
+    })));
+    const checked = checkouts.find(({ paths }) => paths.includes(ranIn));
+    if (!checked) {
+      throw invalidInputError(`source_job_id ${sourceJobId} did not run in the checkout being verified, so it cannot vouch for it.`, ["source_job_id"]);
+    }
+    // The check must have been started after the verified artifact existed: an older job on a reused directory attests nothing newer.
+    const startedAt = Date.parse(job.created_at);
+    const targetAt = Date.parse(targetCreatedAt);
+    if (!Number.isFinite(startedAt) || !Number.isFinite(targetAt) || startedAt < targetAt) {
+      throw invalidInputError(`source_job_id ${sourceJobId} started before the verified artifact was produced, so it cannot vouch for it.`, ["source_job_id"]);
+    }
+    // The job must have OBSERVED this exact checkout while it ran: the directory, the commit and the working-tree content, all
+    // unchanged from its start to its end. A checkout that was dirty, or changed and was reverted, never matches the artifact.
+    const observed = job.verified_checkout;
+    const targetCommit = subject.stage?.candidate_sha ?? checked.worktree.result_commit;
+    const targetDigest = checked.worktree.artifact_digest ?? (targetCommit === undefined ? undefined : await treeOfCommit(checked.worktree.path, targetCommit));
+    const observedIn = observed === undefined ? undefined : await realpath(observed.cwd).catch(() => undefined);
+    if (observed === undefined || observedIn === undefined || !checked.paths.includes(observedIn) ||
+        targetCommit === undefined || observed.head !== targetCommit || targetDigest === undefined || observed.tree !== targetDigest) {
+      throw invalidInputError(`source_job_id ${sourceJobId} did not record having run in a clean checkout of exactly this artifact ` +
+        "(commit and tree), so it cannot vouch for it.", ["source_job_id"]);
+    }
+    await this.assertSourceCheckedArtifact(sourceJobId, job, subject, startedAt);
+    return { source: "delegated_sandbox", source_job_id: sourceJobId };
+  }
+
+  /**
+   * Binds a delegated source to the artifact it actually checked. A checkout that is reused (a continuation of the candidate, the same
+   * directory) holds only its CURRENT artifact, so the source may attest a candidate only while that candidate is still what the
+   * checkout holds: its live HEAD and tree are the captured commit and digest, and no other write job of the same checkout started
+   * after the candidate and before the source did. A stage is unique to its own directory; its checkout must still be at the staged commit.
+   */
+  private async assertSourceCheckedArtifact(
+    sourceJobId: string, job: JobRecord,
+    subject: { worktrees: readonly WorktreeInfo[]; candidate?: JobRecord; stage?: StagedIntegration }, sourceStartedAt: number,
+  ): Promise<void> {
+    const moved = (what: string) => invalidInputError(
+      `source_job_id ${sourceJobId} cannot vouch for this artifact: ${what}, so the check may have covered another version.`, ["source_job_id"]);
+    const { stage, candidate } = subject;
+    if (stage !== undefined) {
+      const head = await gitHeadOf(stage.worktree.path);
+      if (head === undefined || head !== stage.candidate_sha) throw moved("the staged checkout is no longer at the staged commit");
+      return;
+    }
+    if (candidate === undefined) return;
+    const worktree = subject.worktrees[0];
+    const head = await gitHeadOf(worktree.path);
+    if (head === undefined || head !== worktree.result_commit) throw moved("the candidate's worktree moved on after the candidate was captured");
+    if (worktree.artifact_digest !== undefined && await treeOfCommit(worktree.path, head) !== worktree.artifact_digest) {
+      throw moved("the candidate's worktree no longer holds the captured artifact");
+    }
+    const candidateAt = Date.parse(candidate.finished_at ?? candidate.created_at);
+    for (const { record } of this.jobs.values()) {
+      if (record.job_id === candidate.job_id || record.job_id === job.job_id || record.worktree?.path !== worktree.path) continue;
+      const startedLater = Date.parse(record.created_at);
+      if (record.mode === "write" && Number.isFinite(startedLater) && startedLater > candidateAt && startedLater <= sourceStartedAt) {
+        throw moved(`a later job (${record.job_id}) worked in the same worktree before the source job started`);
+      }
+    }
+  }
+
+  /**
+   * Attaches `evidence` to a candidate job's meta.json under a per-job lock: the latest record is reloaded inside it, must still hold
+   * the very commit and artifact digest being attested, and is the base of the write, so a concurrent `worktree.integrated`, a
+   * cleanup or a rerun is never overwritten with a stale copy and never receives evidence for another artifact.
+   */
+  private async attachJobVerification(record: JobRecord, worktree: WorktreeInfo, evidence: VerificationEvidence): Promise<boolean> {
+    return this.withJobMetaLock(record.job_id, async () => {
+      const onDisk = await this.store.readStoredJobMeta(record.job_id).catch(() => undefined);
+      if (onDisk?.job_id !== record.job_id) {
+        throw invalidInputError(`Job ${record.job_id} could not be reloaded; its evidence was not recorded.`);
+      }
+      if (onDisk.worktree?.result_commit !== worktree.result_commit || onDisk.worktree?.artifact_digest !== worktree.artifact_digest) {
+        throw invalidInputError(`Job ${record.job_id}'s captured artifact changed or disappeared; the evidence would be stale. Verify the current artifact.`);
+      }
+      const existing = onDisk.verification;
+      if (existing?.recorded_at !== undefined) {
+        const existingMs = Date.parse(existing.recorded_at);
+        const incomingMs = Date.parse(evidence.recorded_at);
+        if (Number.isFinite(existingMs) && Number.isFinite(incomingMs)) {
+          // Never let older evidence overwrite newer evidence on disk; on equal-ms tie, keep non-passing over passing (fail-safe).
+          if (existingMs > incomingMs || (existingMs === incomingMs && existing.status !== "passed" && evidence.status === "passed")) {
+            return false;
+          }
+        }
+      }
+      const base = { ...record, ...onDisk } as JobRecord;
+      await this.store.persistJobMeta({ ...base, verification: evidence, version: Math.max(record.version, base.version ?? 0) + 1 });
+      return true;
+    });
+  }
+
+  private async withJobMetaLock<T>(jobId: string, action: () => Promise<T>): Promise<T> {
+    if (!validPrivateId(jobId)) throw invalidInputError("Invalid job ID.", ["job_ids"]);
+    const locksDir = await this.privateLocksDirectory();
+    let entered = false;
+    try {
+      return await withLedgerFileLock(join(locksDir, `job-meta-${jobId}.lock`), STAGE_LOCK_WAIT_MS, `job record lock of ${jobId}`, async () => {
+        entered = true;
+        return action();
+      });
+    } catch (cause) {
+      if (!entered && cause instanceof Error && cause.message.startsWith("Timed out waiting for")) {
+        throw failure("CONCURRENCY_LIMIT", "Another process is updating this job's record; retry shortly.", true);
+      }
+      throw cause;
     }
   }
 
@@ -7432,6 +9749,12 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       } else {
         await this.recordIntegrationJobs(cleaned, new Set(cleaned), false);
       }
+      if (removed.size > 0) {
+        await this.emitPlanEvent(response.plan_id ?? staged?.plan_id, {
+          kind: "integration_discarded", ...(stageId !== undefined ? { integration_id: stageId } : {}),
+          ...(staged ? { candidate_sha: staged.candidate_sha } : {}), detail: `removed: ${[...removed].join(", ")}`,
+        });
+      }
     } finally {
       release();
     }
@@ -7446,12 +9769,28 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     config: ConfigSnapshot; candidateLineages: Array<{ repoKey: string; lineages: LineageEntry[] }>;
     /** F8: token of the integration claim this call holds on the candidate lineages. */
     ownerToken: string;
+    /** The plan the caller or the staged integration names (never one inferred from the candidates): its ledger is expected to exist. */
+    expectedPlanId: string | undefined;
   }): Promise<IntegrateResponse> {
     const {
       request, action, ledger, planId, staged, stageId, candidates, orderedIds, response, warnings, storage, extraSecrets, config, candidateLineages,
-      ownerToken,
+      ownerToken, expectedPlanId,
     } = input;
-    const target = await this.integrationTarget(request, ledger, candidates);
+    // An apply is bound to the checkout its stage was built for, never just to the same repository.
+    const stagedTargetPath = action === "apply" ? staged?.target_repo_path : undefined;
+    if (action === "apply" && staged !== undefined && stagedTargetPath === undefined && config.defaults.require_verified_apply === true) {
+      // A stage saved before the target was recorded cannot prove which checkout its verification described.
+      await this.emitPlanEvent(planId ?? staged.plan_id, {
+        kind: "integration_denied", integration_id: stageId, candidate_sha: staged.candidate_sha, error_code: "VERIFICATION_REQUIRED",
+        reason: "target_unidentified",
+      });
+      throw failure("VERIFICATION_REQUIRED",
+        "defaults.require_verified_apply is enabled, but this staged integration does not record the checkout it was staged for " +
+        "(it was saved by an older version), so its verification cannot be bound to a target. Stage the integration again.", false, {
+          details: { integration_id: stageId, candidate_sha: staged.candidate_sha, reason: "target_unidentified" },
+        });
+    }
+    const target = await this.integrationTarget(request, ledger, candidates, stagedTargetPath);
     const targetOptions = {
       ...storage, gitCommonDir: target.gitCommonDir, targetCwd: target.realCwd, gitTopLevel: target.gitTopLevel,
       extraSecrets, signal: request.signal,
@@ -7462,7 +9801,25 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       }
     }
     const list = candidates.map((entry) => entry.candidate);
-    await this.assertIntegrationPrerequisites(candidates, ledger);
+    // Check, stage AND apply: an apply is judged on the plan and judge evidence as they are now, never on what its stage saw.
+    try {
+      await this.assertIntegrationPrerequisites(candidates, ledger, expectedPlanId);
+    } catch (cause) {
+      // A stage or an apply the gates refuse before Git is touched is a decision of the plan and is journaled as one; a check
+      // only asks (and may be polled), so it leaves no event. The refusal itself is thrown unchanged.
+      if (action !== "check") {
+        const refusal = asStructuredError(cause, extraSecrets);
+        const { reason, job_id: refusedJob, subtask_id: refusedSubtask } = refusal.details ?? {};
+        await this.emitPlanEvent(planId ?? staged?.plan_id, {
+          kind: "integration_denied", error_code: refusal.code, reason: typeof reason === "string" ? reason : "gate_refused",
+          ...(stageId !== undefined ? { integration_id: stageId } : {}),
+          ...(staged !== undefined ? { candidate_sha: staged.candidate_sha } : {}),
+          ...(typeof refusedJob === "string" ? { job_id: refusedJob } : {}),
+          ...(typeof refusedSubtask === "string" ? { subtask_id: refusedSubtask } : {}),
+        });
+      }
+      throw cause;
+    }
     request.signal?.throwIfAborted();
 
     if (action === "check") {
@@ -7479,7 +9836,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       if (stage.ok) {
         await this.saveStaged(integrationId, {
           plan_id: planId, worktree: stage.worktree, job_ids: orderedIds, candidate_sha: stage.candidate_sha, status: "staged",
-          commonDir: target.gitCommonDir, created_at: createdAt,
+          commonDir: target.gitCommonDir, target_repo_path: target.gitTopLevel, created_at: createdAt,
           ...(stage.base_snapshot_tree !== undefined ? { base_snapshot_tree: stage.base_snapshot_tree } : {}),
           ...(stage.base_snapshot_commit !== undefined ? { base_snapshot_commit: stage.base_snapshot_commit } : {}),
         });
@@ -7490,6 +9847,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           ...(stage.ok ? { path: stage.path, candidate_sha: stage.candidate_sha } : {}),
         }));
       }
+      await this.emitPlanEvent(planId, stage.ok
+        ? { kind: "integration_staged", integration_id: integrationId, candidate_sha: stage.candidate_sha, detail: `jobs: ${orderedIds.join(", ")}` }
+        : { kind: "integration_denied", integration_id: integrationId, error_code: stage.error_code, reason: "stage_conflict" });
       return response;
     }
 
@@ -7500,10 +9860,35 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       response.already_integrated = true;
       warnings.push("Every candidate of this integration was already applied; nothing was applied again.");
       // M27: a crash between the apply and its lineage closure left the marker; this retry settles it at its generations.
-      await this.settlePendingClosure(stageId!, warnings, { ownerToken });
+      await this.settlePendingClosure(stageId!, warnings, { ownerToken, stageLockHeld: true });
       return response;
     }
     if (stagedEntry.status !== "staged") throw invalidInputError(`The staged integration was ${stagedEntry.status}; stage it again.`);
+    // An apply writes into the target checkout: it is refused while an escaped process tree may still be changing that checkout
+    // (quarantined in this process, by another runner, or before a restart), before the pending closure is written.
+    try {
+      await this.assertCheckoutNotQuarantined(target.gitTopLevel, { git: true }, "integration apply");
+    } catch (cause) {
+      await this.emitPlanEvent(planId ?? stagedEntry.plan_id, {
+        kind: "integration_denied", integration_id: stageId, candidate_sha: stagedEntry.candidate_sha,
+        error_code: asStructuredError(cause, extraSecrets).code, reason: "checkout_quarantined",
+      });
+      throw cause;
+    }
+    // Opt-in gate, before the pending closure is written and before the target is touched: a missing, failed, stale or
+    // mismatched verification refuses the apply with a typed, non-retryable error.
+    if (config.defaults.require_verified_apply === true && !verificationSatisfiesApply(stagedEntry)) {
+      const currentVerification = stagedEntry.verification?.status ?? "none";
+      await this.emitPlanEvent(planId ?? stagedEntry.plan_id, {
+        kind: "integration_denied", integration_id: stageId, candidate_sha: stagedEntry.candidate_sha, error_code: "VERIFICATION_REQUIRED",
+        reason: stagedEntry.verification === undefined ? "missing" : stagedEntry.verification.status !== "passed" ? stagedEntry.verification.status : "stale",
+      });
+      throw failure("VERIFICATION_REQUIRED",
+        "defaults.require_verified_apply is enabled: verify the staged tree and record a matching passing result with " +
+        'orch_integrate({ action: "record_verification", integration_id, status: "passed", check_id }) before apply.', false, {
+          details: { integration_id: stageId, candidate_sha: stagedEntry.candidate_sha, current_verification: currentVerification },
+        });
+    }
     let cleanup = request.cleanup === true;
     const cleanupPaths = [...list.map(({ worktree }) => worktree.path), stagedEntry.worktree.path];
     if (cleanup && cleanupPaths.some((path) => this.hasReaders(path))) {
@@ -7526,7 +9911,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       const apply = await applyIntegration({
         ...targetOptions, stagedWorktree: stagedEntry.worktree, sourceCandidates: list,
         allowApply: config.defaults.allow_integrate_apply, cleanup,
+        // Verified apply: the verification covered the patch on the staged base, so a target HEAD that moved since is refused
+        // under the repository lock (VERIFICATION_REQUIRED).
+        requireVerifiedBase: config.defaults.require_verified_apply === true,
         ...(stagedEntry.base_snapshot_tree !== undefined ? { baseSnapshotTree: stagedEntry.base_snapshot_tree } : {}),
+        // Judged again under the repository lock, right before Git writes, and under the quarantine store lock, which is held
+        // until Git finished: a quarantine recorded while this apply waited for the repository lock (by this runner or another
+        // process) still refuses it, and one published later waits until the write is done.
+        guardTargetWrite: (write) => this.withCheckoutWriteGuard(target.gitTopLevel, { git: true }, "integration apply", write),
       });
       response.apply = apply;
       warnings.push(...apply.cleanup_warnings);
@@ -7547,7 +9939,18 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       // F8: closed under this integration's own claim, which the closure then drops (another live owner's claim never is).
       if (apply.applied) await this.settlePendingClosure(stageId!, warnings, { ownerToken, outcomeRecorded: true });
       else await this.removePendingClosure(stageId!);
+      await this.emitPlanEvent(planId ?? stagedEntry.plan_id, {
+        kind: "integration_applied", integration_id: stageId, candidate_sha: stagedEntry.candidate_sha,
+        status: "applied", detail: `jobs: ${stagedEntry.job_ids.join(", ")}`,
+      });
     } catch (cause) {
+      const denied = asStructuredError(cause, extraSecrets);
+      await this.emitPlanEvent(planId ?? stagedEntry.plan_id, {
+        kind: "integration_denied", integration_id: stageId, candidate_sha: stagedEntry.candidate_sha, error_code: denied.code,
+        ...(denied.code === "VERIFICATION_REQUIRED" ? { reason: "base_moved" } : {}),
+        ...(denied.code === "CHECKOUT_QUARANTINED" ? { reason: "checkout_quarantined" } : {}),
+        ...(landed ? { status: "applied_with_error" } : {}),
+      });
       // The marker goes only when nothing can have landed: never once Git applied (even if a later write failed), never while the
       // landing is in doubt. Reconcile settles or drops a kept marker once its evidence decides.
       if (!landed) await this.dropUnlandedClosure(stageId!, ledger, cause).catch((error: unknown) => {
@@ -7699,11 +10102,11 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
    * the closure; without it only a dead owner's claim is.
    */
   private async settlePendingClosure(
-    stageId: string, warnings: string[], options: { ownerToken?: string; outcomeRecorded?: boolean } = {},
+    stageId: string, warnings: string[], options: { ownerToken?: string; outcomeRecorded?: boolean; stageLockHeld?: boolean } = {},
   ): Promise<void> {
     const marker = await this.readPendingClosure(stageId);
     if (!marker) return;
-    if (options.outcomeRecorded !== true) await this.replayApplySettlement(stageId, marker);
+    if (options.outcomeRecorded !== true) await this.replayApplySettlement(stageId, marker, { stageLockHeld: options.stageLockHeld === true });
     let settled = true;
     for (const { repo_key: repoKey, lineage_id: lineageId, generation } of marker.lineages) {
       try {
@@ -7723,9 +10126,27 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
    * promoted to `applied` (persisted), then its jobs and plan record the integration. Throws on a failed write, so the marker is
    * kept for the next reconcile. A stage that can no longer be read leaves only the lineage closure to do.
    */
-  private async replayApplySettlement(stageId: string, marker: PendingClosureMarker): Promise<void> {
+  private async replayApplySettlement(
+    stageId: string, marker: PendingClosureMarker, options: { stageLockHeld?: boolean } = {},
+  ): Promise<void> {
+    // The descriptor is rewritten here, so the stage's lock serializes this with record_verification, apply and discard (in this and
+    // any other process); a caller that already holds it (the apply itself) re-enters without waiting on itself.
+    if (options.stageLockHeld !== true) {
+      await this.withStageLock(stageId, () => this.replayApplySettlementLocked(stageId, marker));
+      return;
+    }
+    await this.replayApplySettlementLocked(stageId, marker);
+  }
+
+  private async replayApplySettlementLocked(stageId: string, marker: PendingClosureMarker): Promise<void> {
     const settlement = marker.settlement;
-    const stage = await this.findStagedIntegration(stageId, undefined);
+    // Read fresh from disk: a cached descriptor must never overwrite a verification another call or process recorded or revoked since.
+    const stage = await this.findStagedIntegration(stageId, undefined, { bypassCache: true });
+    if (!stage && this.stagedIntegrations.has(stageId)) {
+      // This process knows the stage but its descriptor cannot be read now (a transient I/O failure): that is not "gone". The
+      // marker stays for the next reconcile instead of being dropped, and the stale cached copy is never written back over the disk.
+      throw failure("INTERNAL_ERROR", "The staged integration's descriptor could not be read; its pending closure is kept for the next reconcile.", true);
+    }
     if (!stage || stage.status === "discarded") return;
     const applied: StagedIntegration = stage.status === "applied" ? stage : {
       ...stage, status: "applied",
@@ -7761,13 +10182,15 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         if (!marker) continue;
         if (this.mutatingStages.has(stageId) && stageId !== ownStageId) continue;
         const stage = await this.findStagedIntegration(stageId, undefined);
-        if (marker.applied || stage?.status === "applied") await this.settlePendingClosure(stageId, warnings);
+        // Only the caller's own mutating stage is under its lock already; every other stage's descriptor is taken under its own lock.
+        const stageLockHeld = ownStageId !== undefined && stageId === ownStageId;
+        if (marker.applied || stage?.status === "applied") await this.settlePendingClosure(stageId, warnings, { stageLockHeld });
         else if (stage?.status === "discarded") await this.removePendingClosure(stageId);
         else {
           // In doubt (a crash mid-apply): the Git evidence decides. Landed settles; proven not landed with its stage gone drops;
           // anything ambiguous is retained (a stage still staged is retried by its own apply, which rewrites the marker).
           const landing = await this.closureLanded(marker);
-          if (landing === "landed") await this.settlePendingClosure(stageId, warnings);
+          if (landing === "landed") await this.settlePendingClosure(stageId, warnings, { stageLockHeld });
           else if (landing === "not_landed" && !stage) await this.removePendingClosure(stageId);
         }
       } catch (cause) {
@@ -7790,6 +10213,72 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   private async privatePlanDirectory(name: ".stages" | ".judge-maps" | typeof FINGERPRINT_SURFACES_DIR): Promise<string> {
     const plans = this.store.getPlansDir();
     return join(await realpath(dirname(plans)), basename(plans), name);
+  }
+
+  /** The real path of the plans directory; the stage lock and the fresh (cache-bypassing) stage read resolve it here. */
+  private async resolvePlansRoot(): Promise<string> {
+    const plans = this.store.getPlansDir();
+    return join(await realpath(dirname(plans)), basename(plans));
+  }
+
+  /**
+   * The lock directory (`<plans>/.locks`), created private (0o700) when absent. Both the plans root and the lock directory must be
+   * real directories (never a symbolic link, and on POSIX owned by this user without group or world access) before any lock file is
+   * created or opened inside them, so a planted link can never steer a lock file elsewhere.
+   */
+  private async privateLocksDirectory(): Promise<string> {
+    const configured = this.store.getPlansDir();
+    await mkdir(dirname(configured), { recursive: true, mode: 0o700 });
+    const plans = await this.resolvePlansRoot();
+    await mkdir(plans, { recursive: true, mode: 0o700 });
+    await this.assertRealPrivateDirectory(plans);
+    const locksDir = join(plans, ".locks");
+    await mkdir(locksDir, { recursive: true, mode: 0o700 });
+    await this.assertRealPrivateDirectory(locksDir);
+    return locksDir;
+  }
+
+  private async assertRealPrivateDirectory(path: string): Promise<void> {
+    const info = await lstat(path);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw failure("SANDBOX_POLICY_VIOLATION", "The orchestrator's private lock storage is not a real directory; refusing to use it.");
+    }
+    if (process.platform === "win32") return;
+    const uid = process.getuid?.();
+    if (uid !== undefined && info.uid !== uid) {
+      throw failure("SANDBOX_POLICY_VIOLATION", "The orchestrator's private lock storage is owned by another user; refusing to use it.");
+    }
+    // A directory an older version left group- or world-accessible is tightened, then re-checked: it must end up private.
+    if ((info.mode & 0o077) !== 0) {
+      await chmod(path, 0o700);
+      const tightened = await lstat(path);
+      if (tightened.isSymbolicLink() || !tightened.isDirectory() || (tightened.mode & 0o077) !== 0) {
+        throw failure("SANDBOX_POLICY_VIOLATION", "The orchestrator's private lock storage is not private to this user; refusing to use it.");
+      }
+    }
+  }
+
+  /**
+   * Runs `action` under the interprocess lock of one staged integration (`<plans>/.locks/<stage>.stage.lock`). record_verification,
+   * apply and discard of a stage all take it, so a verification can never be written over (or after) an apply or a discard that
+   * another server process is running. A wait that outlasts the lock budget is a retryable CONCURRENCY_LIMIT.
+   */
+  private async withStageLock<T>(stageId: string, action: () => Promise<T>): Promise<T> {
+    // The caller's ID is judged BEFORE any path is built or any file is touched: a traversal or foreign ID never reaches the lock path.
+    if (!validPrivateId(stageId) || !stageId.startsWith("integration-")) throw invalidInputError("Invalid integration_id.", ["integration_id"]);
+    const locksDir = await this.privateLocksDirectory();
+    let entered = false;
+    try {
+      return await withLedgerFileLock(join(locksDir, `${stageId}.stage.lock`), STAGE_LOCK_WAIT_MS, `staged integration lock of ${stageId}`, async () => {
+        entered = true;
+        return action();
+      });
+    } catch (cause) {
+      if (!entered && cause instanceof Error && cause.message.startsWith("Timed out waiting for")) {
+        throw failure("CONCURRENCY_LIMIT", "Another process is recording a verification for, applying or discarding this staged integration; retry shortly.", true);
+      }
+      throw cause;
+    }
   }
 
   private async saveStaged(id: string, entry: StagedIntegration): Promise<void> {
@@ -7815,11 +10304,16 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   }
 
   /** Resolves a stage by ID even after restart or removal of the staging worktree. */
-  private async findStagedIntegration(id: string, ledger: PersistedPlanRecord | undefined): Promise<StagedIntegration | undefined> {
+  private async findStagedIntegration(
+    id: string, ledger: PersistedPlanRecord | undefined, options: { bypassCache?: boolean } = {},
+  ): Promise<StagedIntegration | undefined> {
     if (!validPrivateId(id) || !id.startsWith("integration-")) return undefined;
-    const live = this.stagedIntegrations.get(id);
+    // `bypassCache`: another server process may have recorded or revoked verification (or applied) since this one cached the stage.
+    const live = options.bypassCache === true ? undefined : this.stagedIntegrations.get(id);
     if (live) return live;
-    const directory = await this.privatePlanDirectory(".stages").catch(() => undefined);
+    const directory = options.bypassCache === true
+      ? await this.resolvePlansRoot().then((root) => join(root, ".stages"), () => undefined)
+      : await this.privatePlanDirectory(".stages").catch(() => undefined);
     const descriptor = directory && asJsonObject(await readPrivateJson(directory, id, MAX_STAGE_DESCRIPTOR_BYTES));
     if (descriptor) {
       const { integration_id, plan_id, candidate_sha, status, commonDir, created_at, job_ids, cleaned_job_ids } = descriptor;
@@ -7834,16 +10328,25 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           (cleaned_job_ids !== undefined && (!Array.isArray(cleaned_job_ids) || !cleaned_job_ids.every((jobId) => jobId === id || job_ids.includes(jobId)))) ||
           !worktree || typeof worktree.path !== "string" || !isAbsolute(worktree.path) || basename(worktree.path) !== id ||
           typeof worktree.branch !== "string" || typeof worktree.base_commit !== "string" || !COMMIT_ID.test(worktree.base_commit) ||
-          worktree.result_commit !== candidate_sha || typeof worktree.artifact_digest !== "string" || !COMMIT_ID.test(worktree.artifact_digest)) return undefined;
+          worktree.result_commit !== candidate_sha) return undefined;
+      // A legacy descriptor may lack the immutable digest: it still loads (digest undefined) so record_verification can recover it from
+      // the staged commit's tree, and `verificationSatisfiesApply` keeps refusing a stage without one. A PRESENT but malformed digest
+      // (or target path) is a damaged descriptor and is never loaded.
+      const storedDigest = worktree.artifact_digest;
+      if (storedDigest !== undefined && (typeof storedDigest !== "string" || !COMMIT_ID.test(storedDigest))) return undefined;
+      const storedTarget = descriptor.target_repo_path;
+      if (storedTarget !== undefined && (typeof storedTarget !== "string" || !isAbsolute(storedTarget))) return undefined;
       if (!await this.matchesStagePath(id, worktree.path, commonDir)) return undefined;
       const staged: StagedIntegration = {
         plan_id, candidate_sha, status, commonDir, created_at, job_ids, cleaned_job_ids,
+        ...(storedTarget !== undefined ? { target_repo_path: storedTarget } : {}),
         worktree: {
           path: worktree.path, branch: worktree.branch, base_commit: worktree.base_commit,
-          result_commit: candidate_sha, artifact_digest: worktree.artifact_digest, artifact_status: "complete",
+          result_commit: candidate_sha, ...(storedDigest !== undefined ? { artifact_digest: storedDigest } : {}), artifact_status: "complete",
           ...(snapshotBase ? { snapshot: snapshotBase.snapshot } : {}),
         },
         ...(snapshotBase ? { base_snapshot_tree: snapshotBase.snapshot.tree, base_snapshot_commit: snapshotBase.snapshot.commit } : {}),
+        ...(parseStoredVerification(descriptor.verification) ? { verification: parseStoredVerification(descriptor.verification) } : {}),
       };
       this.rememberStaged(id, staged);
       return staged;
@@ -7863,6 +10366,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       job_ids: [...entry.job_ids], candidate_sha: entry.candidate_sha,
       status: entry.status === "staged" ? "staged" : entry.status === "applied" ? "applied" : "discarded",
       commonDir: manifest.gitCommonDir, created_at: entry.created_at,
+      ...(entry.verification?.candidate_sha === entry.candidate_sha ? { verification: entry.verification } : {}),
     };
     this.rememberStaged(id, staged);
     return staged;
@@ -7924,14 +10428,21 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       const live = this.lookupJob(jobId);
       const job = live?.record ?? await this.storedJob(jobId);
       if (!job?.worktree) continue;
-      const worktree: RecordedWorktree = {
-        ...job.worktree, ...(integrated ? { integrated: true } : {}), ...(cleaned.has(jobId) ? { cleaned: true } : {}),
-      };
-      if (worktree.integrated !== job.worktree.integrated || worktree.cleaned !== (job.worktree as RecordedWorktree).cleaned) {
-        const patch = { worktree, version: job.version + 1 };
-        await this.store.persistJobMeta({ ...job, ...patch });
-        if (live) this.update(live, patch);
-      }
+      // The same per-job lock `attachJobVerification` takes, with the record reloaded INSIDE it: a verification recorded meanwhile (by
+      // this or another process) is never clobbered by a stale copy, and `integrated`/`cleaned` are never lost to a verification write.
+      await this.withJobMetaLock(jobId, async () => {
+        const onDisk = await this.store.readStoredJobMeta(jobId).catch(() => undefined);
+        const base = (onDisk?.job_id === jobId ? { ...job, ...onDisk } : job) as JobRecord;
+        if (!base.worktree) return;
+        const worktree: RecordedWorktree = {
+          ...base.worktree, ...(integrated ? { integrated: true } : {}), ...(cleaned.has(jobId) ? { cleaned: true } : {}),
+        };
+        if (worktree.integrated !== base.worktree.integrated || worktree.cleaned !== (base.worktree as RecordedWorktree).cleaned) {
+          const patch = { worktree, version: Math.max(job.version, base.version ?? 0) + 1 };
+          await this.store.persistJobMeta({ ...base, ...patch });
+          if (live) this.update(live, { ...patch, ...(base.verification !== undefined ? { verification: base.verification } : {}) });
+        }
+      });
       if (job.plan_id !== undefined) {
         const ids = byPlan.get(job.plan_id) ?? [];
         ids.push(jobId);
@@ -7947,23 +10458,86 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
   }
 
-  private async assertIntegrationPrerequisites(candidates: readonly CandidateEntry[], ledger: PersistedPlanRecord | undefined): Promise<void> {
+  /**
+   * Gates every candidate of a check, stage or apply against the CURRENT plan ledger and judge evidence (an apply never relies on
+   * what its stage saw). The gates come from the plan's server-owned manifest (`effectiveIntegrationGates`), never only from the
+   * nodes that survive in the ledger:
+   * - a plan ledger that cannot be loaded, or a gate (or the writer itself) the manifest lists that is no longer a node, refuses
+   *   with INTEGRATION_GATE_BLOCKED;
+   * - a review that is pending, declined, stale or bound to another attempt refuses with the retryable DEPENDENCY_PENDING;
+   * - a tournament candidate must be the proven, unanimous winner of every judge that decides it (TOURNAMENT_NOT_WINNER).
+   * A candidate that continues other jobs carries their work, so every gate above is enforced for the node the candidate runs
+   * AND for each job it inherited from (`originGateSubjects`), judged under that job's own plan and node exactly as that job
+   * would be: a continuation under another, ungated plan or node never gets around the gates of the work it continues.
+   * `expectedPlanId` is the plan the request or the staged integration names.
+   */
+  private async assertIntegrationPrerequisites(
+    candidates: readonly CandidateEntry[], ledger: PersistedPlanRecord | undefined, expectedPlanId?: string,
+  ): Promise<void> {
+    // Resolved first: a candidate whose provenance cannot be read is refused before any gate is judged.
+    const origins: Array<{ carrier: JobRecord; ancestor: JobRecord & { plan_id: string } }> = [];
+    for (const { record } of candidates) origins.push(...await this.originGateSubjects(record));
+    const groupOf = (planId: string, records: readonly JobRecord[]): PlanGateGroup =>
+      ({ planId, records, namedByCaller: expectedPlanId === planId || ledger?.plan_id === planId });
     const planIds = new Set(candidates.flatMap(({ record }) => record.plan_id ? [record.plan_id] : []));
-    for (const planId of planIds) {
-      const plan = await this.getPersistedPlan(planId) ?? (ledger?.plan_id === planId ? ledger : undefined);
-      if (!plan) continue;
+    await this.assertPlanGates([...planIds].map((planId) =>
+      groupOf(planId, candidates.flatMap(({ record }) => record.plan_id === planId ? [record] : []))));
+    for (const { carrier, ancestor } of origins) {
+      try {
+        await this.assertPlanGates([groupOf(ancestor.plan_id, [ancestor])]);
+      } catch (cause) {
+        throw inheritedGateRefusal(cause, carrier, ancestor);
+      }
+    }
+  }
+
+  /** Every integration gate of each plan for its `records`, each record judged as an attempt of the node it ran (see `assertIntegrationPrerequisites`). */
+  private async assertPlanGates(groups: readonly PlanGateGroup[]): Promise<void> {
+    for (const { planId, records, namedByCaller } of groups) {
+      // Read strictly, after this process's pending writes: a ledger that exists but cannot be read is never replaced by the
+      // snapshot the caller loaded earlier, whose gates and node states may be stale.
+      await this.ledgerWrites.get(planId);
+      let plan: PersistedPlanRecord | undefined;
+      try {
+        plan = await this.planLedger.loadPlanStrict(planId);
+      } catch {
+        throw integrationGateBlocked(
+          `Integration refused: the ledger of plan ${planId} cannot be read, so the review and judge gates of job ` +
+          `${records[0].job_id} cannot be checked. Nothing is integrated on gates that cannot be verified.`,
+          { plan_id: planId, job_id: records[0].job_id, reason: "plan_ledger_unreadable" });
+      }
+      if (!plan) {
+        await this.assertLedgerlessIntegrable(planId, records, namedByCaller);
+        continue;
+      }
       const jobs = this.liveJobsOf(planId);
       const currentFingerprints = await this.currentFingerprints(plan);
       // M33: the same lineage-reconciled decision progress and admission use, with the lineage's full packet.
       const { progress, packets, entries } = await this.planProgressOf(plan, jobs);
       const exhausted = progress.review_exhausted ?? [];
-      const reviews = Object.values(plan.nodes).filter((node) =>
-        node.output === "verdict" || node.output === "judge" || node.is_judge ||
-        (node.mode === "readonly" && getRoleDefinition(node.task_type)?.category === "review"));
-      for (const { record } of candidates) {
-        const subtask = record.plan_id === planId ? record.subtask_id : undefined;
-        if (subtask === undefined || !Object.hasOwn(plan.nodes, subtask)) continue;
+      const manifest = effectiveIntegrationGates(plan);
+      for (const record of records) {
+        const subtask = await this.candidateSubtaskOf(record, plan);
+        if (subtask === undefined) {
+          // A plan-bound job that names no node: which review, judge or tournament gates bind it cannot be told, so none is skipped.
+          throw integrationGateBlocked(
+            `Integration refused: job ${record.job_id} belongs to plan ${planId} but to none of its subtasks, so the review and judge ` +
+            "gates that bind it cannot be identified. Run the work again as a subtask of the plan (or as a continuation of one).",
+            { plan_id: planId, job_id: record.job_id, reason: "subtask_unidentified" });
+        }
+        const listedGates = Object.hasOwn(manifest.by_writer, subtask) ? manifest.by_writer[subtask] : undefined;
+        if (!Object.hasOwn(plan.nodes, subtask)) {
+          // A job of a subtask the plan never listed has no gates; a writer the manifest lists but the ledger lost is refused.
+          if (listedGates === undefined) continue;
+          throw integrationGateBlocked(
+            `Integration refused: subtask ${JSON.stringify(subtask)} of job ${record.job_id} is no longer in plan ${planId}, so its ` +
+            "review gates cannot be checked.", { plan_id: planId, job_id: record.job_id, subtask_id: subtask, reason: "writer_node_missing" });
+        }
         const node = plan.nodes[subtask];
+        // A candidate is always a write job: a node the ledger lists under another mode is gated like a writer all the same.
+        const gates: WriterIntegrationGates = listedGates ??
+          deriveIntegrationGates({ ...plan.nodes, [subtask]: { ...node, mode: "write" } }, plan.node_order).by_writer[subtask] ??
+          { required_reviews: [], required_judges: [] };
         if (node.output && record.result?.contract !== "valid") {
           throw failure("DEPENDENCY_PENDING", `Job ${record.job_id} has no valid ${node.output} contract.`, true);
         }
@@ -7997,9 +10571,21 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         const lineagePeers = confirmed
           ? new Set(lineage!.rounds.flatMap((entry) => entry.reviewers.flatMap((reviewer) => reviewer.subtask_id !== undefined ? [reviewer.subtask_id] : [])))
           : new Set<string>();
-        for (const review of reviews) {
+        /** Judges that decide between this candidate and its rivals: they must name it the winner (checked after the reviews). */
+        const decidingJudges: string[] = [];
+        for (const gateId of new Set([...gates.required_reviews, ...gates.required_judges])) {
+          if (!Object.hasOwn(plan.nodes, gateId)) {
+            throw integrationGateBlocked(
+              `Integration refused: gate ${JSON.stringify(gateId)} required for ${JSON.stringify(subtask)} is no longer in plan ${planId}. ` +
+              "A required review or judge is never skipped; restore the plan or run the work again under a new plan.",
+              { plan_id: planId, job_id: record.job_id, subtask_id: subtask, missing_gate: gateId, reason: "gate_node_missing" });
+          }
+          const review = plan.nodes[gateId];
+          if (isJudgeNode(review) && judgedCandidatesOf(plan.nodes, review).includes(subtask)) {
+            decidingJudges.push(gateId);
+            continue;
+          }
           const downstream = hasUpstream(plan.nodes, review.id, subtask);
-          if (!downstream && !hasUpstream(plan.nodes, subtask, review.id)) continue;
           if (downstream && lineagePeers.has(review.id)) continue;
           const verdict = evaluateNodePrerequisite(review, plan.nodes, jobs, { planId, currentFingerprints });
           if (!verdict.satisfied) throw failure("DEPENDENCY_PENDING", verdict.reason ?? `Review ${review.id} has not approved.`, true);
@@ -8020,17 +10606,227 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
               : `Review ${review.id} approved an earlier state of ${subtask}; it changed after the verdict. Run the review again.`, true);
           }
         }
+        if (decidingJudges.length > 0 || gates.tournament_group !== undefined || node.candidate_index !== undefined) {
+          await this.assertTournamentWinner({
+            plan, jobs, currentFingerprints, record, subtask, judgeIds: decidingJudges,
+            group: gates.tournament_group ?? node.tournament_group,
+          });
+        }
       }
     }
   }
 
-  /** Completed, captured, not yet integrated write results of a plan (tournament candidates need a judge decision first). */
+  /**
+   * The plan node whose gates bind an integration candidate: the subtask its record names; for a record saved before
+   * continuations kept their parent's subtask, the subtask of the nearest job of the same plan it continues; for a plan with a
+   * single node, that node. Undefined when none of them identifies a node.
+   */
+  private async candidateSubtaskOf(record: JobRecord, plan: PersistedPlanRecord): Promise<string | undefined> {
+    if (record.subtask_id !== undefined) return record.subtask_id;
+    const seen = new Set<string>([record.job_id]);
+    let parentId = record.continued_from;
+    for (let hop = 0; parentId !== undefined && hop < MAX_CONTINUATION_DEPTH && !seen.has(parentId); hop += 1) {
+      seen.add(parentId);
+      const parent = this.lookupJob(parentId)?.record ?? await this.storedJob(parentId);
+      if (!parent || parent.plan_id !== record.plan_id) break;
+      if (parent.subtask_id !== undefined) return parent.subtask_id;
+      parentId = parent.continued_from;
+    }
+    return plan.node_order.length === 1 ? plan.node_order[0] : undefined;
+  }
+
+  /**
+   * The jobs whose work an integration candidate carries through continuations, each bound to the plan node it ran: the origin
+   * targets its record was admitted with, or, for a continuation saved before they were recorded, the chain of `continued_from`.
+   * A continuation whose provenance cannot be established (a malformed record, a job of the chain that can no longer be read)
+   * refuses with INTEGRATION_GATE_BLOCKED: missing provenance is never read as "no gate bound the earlier work". A continuation
+   * of its own node is not listed: it is that node's latest attempt, and the node's own gates decide it.
+   */
+  private async originGateSubjects(record: JobRecord): Promise<Array<{ carrier: JobRecord; ancestor: JobRecord & { plan_id: string } }>> {
+    const continuedFrom = record.continued_from;
+    if (continuedFrom === undefined) return [];
+    const unavailable = (detail: string, extra: Record<string, unknown> = {}): StructuredError => integrationGateBlocked(
+      `Integration refused: job ${record.job_id} continues job ${continuedFrom}, and ${detail}, so the integration gates that bound ` +
+      "the work it carries cannot be checked. Nothing is integrated on gates that cannot be verified.", {
+        ...(record.plan_id !== undefined ? { plan_id: record.plan_id } : {}), job_id: record.job_id, continued_job_id: continuedFrom,
+        reason: "origin_provenance_unavailable", ...extra,
+      });
+    const recorded = record.origin_gate_targets === undefined ? undefined : parseOriginGateTargets(record.origin_gate_targets);
+    if (record.origin_gate_targets !== undefined && recorded === undefined) {
+      throw unavailable("its record of the plan nodes it inherited from is malformed");
+    }
+    const targets = recorded ?? await this.walkOriginGateTargets(record, continuedFrom, unavailable);
+    const subjects: Array<{ carrier: JobRecord; ancestor: JobRecord & { plan_id: string } }> = [];
+    for (const target of targets) {
+      const ancestor = await this.storedJob(target.job_id);
+      if (!ancestor) {
+        throw unavailable(`the record of job ${target.job_id}, whose work it carries, can no longer be read`,
+          { origin_job_id: target.job_id, origin_plan_id: target.plan_id });
+      }
+      // The node is the one recorded at admission: the ancestor is judged as the attempt of exactly that node.
+      subjects.push({
+        carrier: record,
+        ancestor: { ...ancestor, plan_id: target.plan_id, ...(target.subtask_id !== undefined ? { subtask_id: target.subtask_id } : {}) },
+      });
+    }
+    return subjects;
+  }
+
+  /**
+   * Origin targets of a continuation saved without them, rebuilt from the records of the jobs it continues. Every job of the
+   * chain must be readable up to its first job, or up to one that recorded its own origin targets; anything else throws.
+   */
+  private async walkOriginGateTargets(
+    record: JobRecord, continuedFrom: string, unavailable: (detail: string, extra?: Record<string, unknown>) => StructuredError,
+  ): Promise<OriginGateTarget[]> {
+    const nearestFirst: OriginGateTarget[] = [];
+    const seen = new Set<string>([record.job_id]);
+    // A record saved before continuations kept their node is an attempt of the nearest job of its own plan it continues.
+    let destinationSubtask = record.subtask_id;
+    let insideOwnPlan = record.plan_id !== undefined;
+    let parentId: string | undefined = continuedFrom;
+    for (let hop = 0; parentId !== undefined; hop += 1) {
+      if (hop >= MAX_ORIGIN_WALK_HOPS || seen.has(parentId)) throw unavailable("the chain of jobs it continues is too long or loops");
+      seen.add(parentId);
+      const ancestor = await this.storedJob(parentId);
+      if (!ancestor) {
+        throw unavailable(`the record of job ${parentId} in the chain it continues can no longer be read`, { origin_job_id: parentId });
+      }
+      insideOwnPlan &&= ancestor.plan_id === record.plan_id;
+      if (insideOwnPlan) destinationSubtask ??= ancestor.subtask_id;
+      const own = ownOriginGateTarget(ancestor);
+      if (own) nearestFirst.push(own);
+      if (ancestor.continued_from !== undefined && ancestor.origin_gate_targets !== undefined) {
+        const inherited = parseOriginGateTargets(ancestor.origin_gate_targets);
+        if (!inherited) throw unavailable(`the record of job ${parentId} lists the plan nodes it inherited from in a malformed way`, { origin_job_id: parentId });
+        nearestFirst.push(...inherited);
+        break;
+      }
+      parentId = ancestor.continued_from;
+    }
+    const targets = distinctOriginGateTargets(nearestFirst, { planId: record.plan_id, subtaskId: destinationSubtask });
+    if (targets.length > MAX_ORIGIN_GATE_TARGETS) throw unavailable("the chain of jobs it continues crosses too many plan nodes");
+    return targets;
+  }
+
+  /**
+   * A plan-bound candidate whose plan ledger provably does not exist: its review and judge gates cannot be checked, so the
+   * integration fails closed. The one exception needs explicit evidence on the job itself: it was recorded at admission as bound
+   * by no integration gate (`integration_gated === false`) and as ungoverned (`plan_governed === false`), under a plan that
+   * neither the request, the staged integration nor this process still knows. `plan_governed === false` alone proves nothing
+   * about gates: a tournament or a review-gated plan without a budget is ungoverned too.
+   */
+  private async assertLedgerlessIntegrable(planId: string, records: readonly JobRecord[], namedByCaller: boolean): Promise<void> {
+    const provablyAbsent = await this.planLedger.loadPlanStrict(planId).then((plan) => plan === undefined, () => false);
+    const expected = namedByCaller || this.plans.has(planId);
+    for (const record of records) {
+      if (provablyAbsent && !expected && record.plan_governed === false && record.integration_gated === false) continue;
+      throw integrationGateBlocked(
+        `Integration refused: the ledger of plan ${planId} ${provablyAbsent ? "is missing" : "cannot be read"}, so the review and judge ` +
+        `gates of job ${record.job_id} cannot be checked. Nothing is integrated on gates that cannot be verified.`,
+        { plan_id: planId, job_id: record.job_id, reason: provablyAbsent ? "plan_ledger_missing" : "plan_ledger_unreadable" });
+    }
+  }
+
+  /**
+   * Tournament winner verification. `record` (the latest attempt of candidate `subtask`) may be integrated only when EVERY judge
+   * that decides it finished with a valid `judge` contract, named a winner other than "none", and that winner label decodes,
+   * through the server-owned label map of that very judge job, to exactly this job, at the commit and artifact digest the judge
+   * was shown. With two judge permutations both must agree. Anything else refuses with TOURNAMENT_NOT_WINNER.
+   */
+  private async assertTournamentWinner(input: {
+    plan: PersistedPlanRecord; jobs: ReadonlyMap<string, JobRecord>; currentFingerprints: Awaited<ReturnType<OrchestratorRunner["currentFingerprints"]>>;
+    record: JobRecord; subtask: string; judgeIds: readonly string[]; group: string | undefined;
+  }): Promise<void> {
+    const { plan, jobs, currentFingerprints, record, subtask, judgeIds, group } = input;
+    function refuse(reason: TournamentRefusalReason, message: string, extra: Record<string, unknown> = {}): never {
+      throw {
+        code: "TOURNAMENT_NOT_WINNER", message: `Integration refused: ${message}`, retryable: false, failure_scope: "job", safe_to_reroute: false,
+        details: {
+          plan_id: plan.plan_id, job_id: record.job_id, subtask_id: subtask, ...(group !== undefined ? { tournament_group: group } : {}),
+          reason, ...extra,
+        },
+      } satisfies StructuredError;
+    }
+    if (judgeIds.length === 0) {
+      refuse("unjudged", `job ${record.job_id} is tournament candidate ${JSON.stringify(subtask)}, but no judge of the plan decides it, ` +
+        "so it cannot be proven the winner.");
+    }
+    const node = plan.nodes[subtask];
+    const latestAttempt = node.state.latest_job_id ?? node.state.job_ids?.at(-1);
+    if (latestAttempt !== undefined && latestAttempt !== record.job_id) {
+      refuse("stale_candidate", `job ${record.job_id} is not the latest attempt of candidate ${JSON.stringify(subtask)}; the judges ` +
+        "decide the latest attempt.", { latest_job_id: latestAttempt });
+    }
+    const decoded: Array<{ judge: string; judge_job_id: string; winner_job_id: string }> = [];
+    for (const judgeId of judgeIds) {
+      const judge = plan.nodes[judgeId];
+      const gate = evaluateNodePrerequisite(judge, plan.nodes, jobs, { planId: plan.plan_id, currentFingerprints });
+      const judgeJobId = judge.state.latest_job_id ?? judge.state.job_ids?.at(-1) ?? this.latestSubtaskState(plan.plan_id, judgeId)?.record.job_id;
+      const judgeJob = judgeJobId === undefined ? undefined : await this.storedJob(judgeJobId);
+      if (!gate.satisfied || !judgeJob || judgeJob.status !== "completed" || judgeJob.result?.contract !== "valid" ||
+          (judgeJob.contract_kind !== "judge" && judgeJob.role !== "judge")) {
+        refuse("judge_unresolved", `judge ${JSON.stringify(judgeId)} has not decided the tournament with a valid judge contract` +
+          `${gate.satisfied ? "" : ` (${gate.reason ?? "it is not finished"})`}.`, { judge: judgeId });
+      }
+      const winner = await this.judgeWinnerLabel(judgeJob);
+      if (winner === undefined) {
+        refuse("judge_unresolved", `the decision of judge ${JSON.stringify(judgeId)} carries no readable winner.`, { judge: judgeId });
+      }
+      if (winner === JUDGE_NO_WINNER) {
+        refuse("no_winner", `judge ${JSON.stringify(judgeId)} chose no winner ("${JUDGE_NO_WINNER}"), so no candidate of the tournament is integrated.`,
+          { judge: judgeId });
+      }
+      const labels = await this.getJudgeLabelMap(judgeJob.job_id);
+      const winnerJobId = labels !== undefined && Object.hasOwn(labels, winner) ? labels[winner] : undefined;
+      if (winnerJobId === undefined) {
+        refuse("label_unmapped", `the winner label of judge ${JSON.stringify(judgeId)} cannot be decoded with the server's label map of ` +
+          "that judge job, so the winner cannot be proven. Run the judge again.", { judge: judgeId });
+      }
+      if (winnerJobId === record.job_id) {
+        // The judge's choice is bound to what it was shown: this job, at this commit and artifact digest.
+        const shown = judge.state.reviewed_upstream && Object.hasOwn(judge.state.reviewed_upstream, subtask)
+          ? judge.state.reviewed_upstream[subtask] : undefined;
+        const digest = record.worktree?.artifact_digest;
+        if (shown?.job_id !== record.job_id || shown.result_commit === undefined || shown.result_commit !== record.worktree?.result_commit ||
+            (shown.artifact_fingerprint !== undefined && shown.artifact_fingerprint !== digest)) {
+          refuse("stale_candidate", `judge ${JSON.stringify(judgeId)} chose candidate ${JSON.stringify(subtask)} at another commit or artifact ` +
+            "digest than the one being integrated. Run the judge again on the current result.", { judge: judgeId });
+        }
+      }
+      decoded.push({ judge: judgeId, judge_job_id: judgeJob.job_id, winner_job_id: winnerJobId });
+    }
+    const agreeing = decoded.filter(({ winner_job_id: winnerJobId }) => winnerJobId === record.job_id);
+    if (agreeing.length === decoded.length) return;
+    const winnerJobIds = [...new Set(decoded.map(({ winner_job_id: winnerJobId }) => winnerJobId))];
+    if (agreeing.length === 0 && winnerJobIds.length === 1) {
+      refuse("not_winner", `job ${record.job_id} lost its tournament: the judge${decoded.length > 1 ? "s" : ""} chose job ${winnerJobIds[0]}. ` +
+        "Integrate the winner instead.", { winner_job_ids: winnerJobIds });
+    }
+    refuse("judges_disagree", `the judges of the tournament disagree on the winner (${winnerJobIds.join(" vs ")}), so no candidate is ` +
+      "proven the winner. Resolve the tournament (run the judges again or decide with the user) before integrating.",
+      { winner_job_ids: winnerJobIds, judges: decoded.map(({ judge, winner_job_id: winnerJobId }) => ({ judge, winner_job_id: winnerJobId })) });
+  }
+
+  /** The `winner` label of a finished judge job: from its inline contract output, or from `structured.json` when that was offloaded. */
+  private async judgeWinnerLabel(judgeJob: JobRecord): Promise<string | undefined> {
+    const inline = asJsonObject(judgeJob.result?.structured);
+    const structured = typeof inline?.winner === "string"
+      ? inline : asJsonObject(await this.store.readStructured(judgeJob.job_id).catch(() => undefined));
+    return typeof structured?.winner === "string" ? structured.winner : undefined;
+  }
+
+  /**
+   * Completed, captured, not yet integrated write results of a plan. Tournament candidates are never proposed by default: the
+   * caller names the winner's job explicitly, and `assertTournamentWinner` then proves it.
+   */
   private defaultIntegrationJobs(ledger: PersistedPlanRecord): string[] {
     const progress = computePlanProgress(ledger, this.liveJobsOf(ledger.plan_id));
+    const gates = effectiveIntegrationGates(ledger).by_writer;
     const ids: string[] = [];
     for (const id of progress.unintegrated) {
       const node = ledger.nodes[id];
-      if (node.candidate_index !== undefined) continue;
+      if (node.candidate_index !== undefined || (Object.hasOwn(gates, id) && gates[id].tournament_group !== undefined)) continue;
       const live = this.latestSubtaskState(ledger.plan_id, id);
       const jobId = node.state.latest_job_id ?? node.state.job_ids?.at(-1) ?? live?.record.job_id;
       if (jobId) ids.push(jobId);
@@ -8061,6 +10857,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         if (action === "discard") continue;
         throw invalidInputError(`Job ${jobId}'s worktree has been removed.`);
       }
+      // The durable half of the poison check above: a worktree quarantined before a restart, or by another runner.
+      await this.assertWorktreeNotQuarantined(worktree.path, "integration of a worktree result");
       if (this.activeWorktrees.has(worktree.path) || this.deletingWorktrees.has(worktree.path) || this.hasSharedWriteInside(worktree.path)) {
         throw failure("CONCURRENCY_LIMIT", `Job ${jobId}'s worktree is in use by an active job; retry when it is free.`, true);
       }
@@ -8097,17 +10895,35 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     }
   }
 
+  /**
+   * The checkout an integration checks, stages into or applies to. Git runs from the checkout's top-level, so that top-level is
+   * authorized against ORCH_ALLOWED_ROOTS as well as the directory named: a target inside an allowed subdirectory never lets a
+   * patch reach sibling paths of a repository rooted outside the roots. An apply targets the checkout its stage was built for
+   * (`stagedTargetPath`): that is the default when `target_cwd` is omitted, and another checkout of the same repository is refused.
+   */
   private async integrationTarget(
     request: IntegrateRequest, ledger: PersistedPlanRecord | undefined,
-    candidates: ReadonlyArray<{ candidate: IntegrationCandidate }>,
+    candidates: ReadonlyArray<{ candidate: IntegrationCandidate }>, stagedTargetPath?: string,
   ): Promise<ValidatedCwd & { gitCommonDir: string; gitTopLevel: string }> {
     const first = candidates[0] ? this.lookupJob(candidates[0].candidate.job_id)?.record.cwd
       ?? (await this.storedJob(candidates[0].candidate.job_id))?.cwd : undefined;
     const planCwd = ledger?.cwd ?? (request.plan_id ? this.plans.get(request.plan_id)?.cwd ?? undefined : undefined);
-    const targetCwd = request.target_cwd ?? planCwd ?? first;
+    const targetCwd = request.target_cwd ?? stagedTargetPath ?? planCwd ?? first;
     if (!targetCwd) throw invalidInputError("target_cwd is required: the integration target could not be determined.");
-    const target = await validateCwd(targetCwd, this.options.allowedCwdRoots ?? allowedRootsFromEnv(this.options.env ?? process.env));
+    const roots = this.options.allowedCwdRoots ?? allowedRootsFromEnv(this.options.env ?? process.env);
+    const target = await validateCwd(targetCwd, roots);
     if (!target.gitCommonDir || !target.gitTopLevel) throw failure("INVALID_CWD", "The integration target must be a Git checkout.");
+    if (target.gitTopLevel !== target.realCwd) {
+      const top = await validateCwd(target.gitTopLevel, roots);
+      await revalidateCwd(top.realCwd, roots);
+    }
+    if (stagedTargetPath !== undefined) {
+      const stagedTop = await realpath(stagedTargetPath).catch(() => stagedTargetPath);
+      if (stagedTop !== target.gitTopLevel) {
+        throw invalidInputError("target_cwd is not the checkout this integration was staged for; apply it there (omit target_cwd), " +
+          "or stage the integration again for this checkout.", ["target_cwd"]);
+      }
+    }
     return { ...target, gitCommonDir: target.gitCommonDir, gitTopLevel: target.gitTopLevel };
   }
 
@@ -8311,12 +11127,14 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     const graceSec = options.stragglerGraceSec ?? DEFAULT_STRAGGLER_GRACE_SEC;
     if (!Number.isInteger(minCompleted) || minCompleted < 1) throw invalidInputError("min_completed must be an integer of 1 or more.");
     if (!Number.isFinite(graceSec) || graceSec < 0) throw invalidInputError("straggler_grace_sec must be a number of 0 or more.");
-    const host = (options.hostVendor?.trim() || savedHostVendor)?.toLowerCase();
+    // Same vendor normalization as the preview, so "agy", "antigravity" and "Google" all name the google family.
+    const host = normalizeHostVendor(options.hostVendor?.trim() || savedHostVendor);
+    const required = (options.requiredVendors ?? []).map((vendor) => normalizeHostVendor(vendor))
+      .filter((vendor): vendor is string => vendor !== undefined);
     return {
       minCompleted, graceMs: Math.round(graceSec * 1_000), stragglerGraceSec: graceSec, config: this.options.configManager.reloadIfChanged(),
       ...(host ? { hostVendor: host } : {}),
-      requiredVendors: [...new Set((options.requiredVendors ?? []).map((vendor) => vendor.trim().toLowerCase()))]
-        .filter((vendor) => isKnownVendor(vendor) && vendor !== host),
+      requiredVendors: [...new Set(required)].filter((vendor) => isKnownVendor(vendor) && vendor !== host),
     };
   }
 
@@ -8520,19 +11338,46 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
    * `JobStore.reconcileOrphanedJobs`); jobs this runner owns are skipped. Returns the reconciled job IDs. Never throws.
    */
   async reconcileOrphanedJobs(force = false): Promise<string[]> {
+    // A follow-up the store swallows (it retries the job next pass) still means recovery is incomplete: remembered for this pass.
+    let followUpFailure: unknown;
     try {
       const reconciled = await this.store.reconcileOrphanedJobs({
         skipJobIds: new Set(this.jobs.keys()), force,
         // The plan node of a reconciled job is reconciled too (idempotent; a newer attempt is never overwritten).
-        onReconciled: (record) => this.planLedger.reconcileInterruptedJob(record),
+        // Its terminal usage is settled too (idempotent per job ID), so a crash between the job's meta.json and the ledger write never
+        // loses a halting failure or its cost; a failure throws, which keeps the follow-up pending for the next pass.
+        onReconciled: async (record) => {
+          try {
+            // The node's review holds, its final state and the usage commit in ONE atomic ledger write (one transaction, not two).
+            const planId = record.plan_id;
+            if (planId === undefined || !validPrivateId(planId)) {
+              await this.planLedger.reconcileInterruptedJob(record);
+            } else {
+              const outcome: { usage?: PlanTerminalUsageResult } = {};
+              await this.writeLedger(planId, async () => {
+                outcome.usage = await this.settleTerminalUsage(record, true, { interrupted: true });
+              });
+              if (outcome.usage?.newly_halted) {
+                const cached = this.plans.get(planId);
+                if (cached) cached.auto_advance_paused = true;
+              }
+            }
+          } catch (cause) {
+            followUpFailure ??= cause ?? new Error("Interrupted job settlement failed.");
+            throw cause;
+          }
+        },
       });
       if (reconciled.length > 0) {
         logger.info("Marked orphaned jobs failed.", { count: reconciled.length });
         this.notify();
       }
       await this.reconcileLineageBookkeeping();
+      this.recoveryFailure = followUpFailure;
       return reconciled;
     } catch (cause) {
+      // Remembered, never only logged: plan-bound admission refuses until a later pass succeeds (see `assertRecoveryComplete`).
+      this.recoveryFailure = cause ?? new Error("Orphan reconciliation failed.");
       logger.warn("Could not reconcile orphaned jobs.", { error: asStructuredError(cause, []) });
       return [];
     }
@@ -9004,7 +11849,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
 
   /** Validates an opt-in continuation synchronously and decides whether the parent's worktree can be reused. */
   private resolveContinuation(
-    request: ResolvedRunRequest, cwd: ValidatedCwd, mode: RunMode, isolation: IsolationMode,
+    request: ResolvedRunRequest, cwd: ValidatedCwd, mode: RunMode, isolation: IsolationMode, worktreeQuarantined: boolean,
   ): { parent: JobState; reusedWorktree?: WorktreeInfo; warnings: string[] } {
     this.assertContinuationScope(request, cwd);
     const parent = this.assertParentUsable(request.continue_from_job_id ?? "");
@@ -9018,6 +11863,11 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     if (parent.terminationError || this.poisonedWorktrees.has(worktree.path)) {
       // Escaped child processes (of this job or of a sibling that shared the checkout) may still be writing into it.
       return { parent, warnings: ["Parent worktree was not reused because its process tree could not be terminated; created a fresh worktree."] };
+    }
+    if (worktreeQuarantined) {
+      // The durable quarantine (another runner's, or this one's from before a restart) names the worktree, or cannot be read.
+      return { parent, warnings: ["Parent worktree was not reused because the checkout quarantine names it or could not be read " +
+        "(a process tree that used it may still be running); created a fresh worktree."] };
     }
     if (request.base_ref && request.base_ref !== "HEAD" && request.base_ref !== worktree.base_commit) {
       return { parent, warnings: ["Parent worktree was not reused because base_ref differs from its base commit; created a fresh worktree."] };
@@ -9540,6 +12390,15 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     state.lastOutputAt = Date.now();
   }
 
+  /**
+   * Waits for a job's admission AND its completion under ONE `waitMs` deadline: a job whose admission is still pending when the
+   * deadline passes is returned as it is (live), never waited on past `wait_ms`. A failed admission still rejects.
+   */
+  private async waitForAdmittedCompletion(state: JobState, waitMs?: number, signal?: AbortSignal): Promise<void> {
+    const completion = this.waitForCompletion(state, waitMs, signal);
+    await Promise.all([Promise.race([state.admission, completion]), completion]);
+  }
+
   private async waitForCompletion(state: JobState, waitMs?: number, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     if (waitMs === undefined && !signal) return state.done;
@@ -9584,8 +12443,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         return;
       }
       const reason = result.reason ?? "The process tree could not be confirmed ended.";
-      // A restricted PowerShell/WMI must not lock every later shared write out after a job that finished cleanly; a
-      // timeout, cancellation or failed run keeps the strict rule, because then children may well be running.
+      // A restricted PowerShell/WMI after a clean exit is reported as a warning, not a failure; it is still not proof that the
+      // tree stopped, so a leased writer's lease is turned into a quarantine (`settleCheckoutWriter`) instead of being released.
       if (result.processTableUnavailable && cleanSelfExit) state.terminationWarning = reason;
       // A tree that could not be confirmed ended counts like a failed termination: children may still be writing.
       else state.terminationError = reason;
@@ -9614,6 +12473,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       } catch (writeError) {
         logger.error("Could not persist the failed job metadata.", { jobId: failed.job_id, error: asStructuredError(writeError, []) });
       } finally {
+        await this.settleCheckoutWriter(state, failed);
         this.settleTerminal(state, failed);
       }
     } finally {
@@ -9736,12 +12596,25 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         effectiveCwd = prepared.effectiveCwd;
         warnings.push(...prepared.warnings);
       }
-      let systemContext = request.system_context;
+      // A blind judge never receives the caller's system_context: free text there could name a candidate, its angle or its route.
+      // Its task requirements and output contract are still appended below.
+      const blindJudgeItem = execution.plan?.item?.is_judge === true;
+      const callerContext = blindJudgeItem ? undefined : request.system_context;
+      if (blindJudgeItem && request.system_context?.trim()) warnings.push(BLIND_JUDGE_SYSTEM_CONTEXT_WARNING);
+      let systemContext = callerContext;
+      // A blind judge sees only its own bundle: a handoff from any non-judge job could carry a candidate's identity or angle.
+      const blindJudge = blindJudgeItem || state.record.role === "judge" || state.record.contract_kind === "judge";
+      // The role brief exists only for role-bound jobs: a bare run without a role keeps its system context untouched.
+      const roleBrief = state.stop || state.record.role === undefined ? undefined
+        : await this.resolveJobPersona(state, execution, { effectiveCwd, worktreePath: (worktree ?? reader)?.path, blindJudge, extraSecrets, warnings });
       if (!state.stop && state.record.continued_from !== undefined) {
-        const handoff = await this.buildPriorContextHandoff(state, extraSecrets);
         const parent = this.jobs.get(state.record.continued_from)?.record;
-        if (handoff && parent) {
-          systemContext = [handoff, request.system_context].filter(Boolean).join("\n\n");
+        const judgeParent = parent?.role === "judge" || parent?.contract_kind === "judge";
+        const handoff = blindJudge && !judgeParent ? undefined : await this.buildPriorContextHandoff(state, extraSecrets);
+        if (blindJudge && !judgeParent) {
+          warnings.push(`Prior job ${state.record.continued_from} was not handed to the blind judge: only a judge's own earlier attempt may continue it.`);
+        } else if (handoff && parent) {
+          systemContext = [handoff, callerContext].filter(Boolean).join("\n\n");
           warnings.push(parent.harness !== state.record.harness || parent.model !== state.record.model
             ? `Continued from job ${parent.job_id} with a model switch (${parent.harness}/${parent.model} -> ` +
               `${state.record.harness}/${state.record.model}); context passed as a portable summary.`
@@ -9750,6 +12623,8 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           warnings.push(`Prior job ${state.record.continued_from} is no longer available; running without handoff.`);
         }
       }
+      // Order: role brief, then handoff and caller context, then the output contract, then the task requirements.
+      if (roleBrief) systemContext = [roleBrief, systemContext].filter(Boolean).join("\n\n");
       const contractKind = execution.plan?.output;
       if (contractKind) systemContext = [systemContext, buildContractSystemContext(contractKind)].filter(Boolean).join("\n\n");
       const requirements = taskRequirements(execution.plan?.scope, execution.plan?.acceptance);
@@ -9768,6 +12643,11 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         if (!state.stop && planned) {
           const packet = judgePacket !== undefined ? redactSecrets(judgePacket, secrets) : await this.buildUpstreamArtifacts(state, item, secrets);
           if (packet) built = `${packet}\n\n${request.prompt}`;
+        }
+        // A tournament candidate is steered by its own starting angle; a judge (and its bundle) never sees any angle. The angle is
+        // appended AFTER the upstream packet is assembled, so a packet never replaces the prompt that carries it.
+        if (planned && item.approach_angle && item.is_judge !== true && item.candidate_index !== undefined) {
+          built = `${built}${APPROACH_ANGLE_HEADING}${item.approach_angle}`;
         }
         return state.stop ? built : this.withDeltaReviewPackets(state, built, effectiveCwd, secrets);
       };
@@ -10019,12 +12899,45 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       }
     }
     const phaseTimings = this.buildPhaseTimings(state);
+    const verifiedCheckout = await this.verifiedCheckoutOf(state, effectiveCwd);
     await this.finalize(state, {
       status, error, result, worktree, effective_cwd: effectiveCwd,
+      ...(verifiedCheckout ? { verified_checkout: verifiedCheckout } : {}),
       ...(progress ? { progress } : {}),
       ...(phaseTimings ? { phase_timings: phaseTimings } : {}),
       warnings: warnings.map((warning) => redactSecrets(warning, extraSecrets)),
     });
+  }
+
+  /**
+   * The `<role_brief>` block of a role-bound job, or undefined when briefs are off or disabled for the role. Records which
+   * persona ran (`JobRecord.persona`) and adds its warnings. Persona files are read only from the operator's config directory
+   * (or an explicit operator path), never from inside the job's checkout; a blind judge always gets the neutral built-in charter.
+   */
+  private async resolveJobPersona(
+    state: JobState, execution: Execution,
+    job: { effectiveCwd: string; worktreePath?: string; blindJudge: boolean; extraSecrets: string[]; warnings: string[] },
+  ): Promise<string | undefined> {
+    const mode = state.record.mode;
+    const options = {
+      role: state.record.role, mode: execution.defaults.role_personas, roles: execution.roles,
+      configDir: dirname(this.options.configManager.userPath), harnessId: state.record.harness, runMode: mode,
+      skills: harnessEcosystemEnvelopes(execution.adapter, execution.harness)[mode].skills,
+      forbiddenRoots: [state.record.cwd, execution.cwd.realCwd, execution.cwd.gitTopLevel, job.effectiveCwd, job.worktreePath],
+      extraSecrets: job.extraSecrets, blindJudge: job.blindJudge,
+    };
+    let persona: Awaited<ReturnType<typeof resolveRolePersona>>;
+    try {
+      persona = await resolveRolePersona(options);
+    } catch (cause) {
+      // Fail closed toward the built-in charter: an unexpected file-system error never lets an unchecked file through.
+      job.warnings.push(`role_persona_fallback: the persona file could not be checked (${failureMessage(cause)}); using the built-in charter.`);
+      persona = await resolveRolePersona({ ...options, mode: options.mode === "off" ? "off" : "builtin" });
+    }
+    if (persona === undefined) return undefined;
+    job.warnings.push(...persona.warnings);
+    this.update(state, { persona: persona.meta });
+    return renderRoleBrief(persona);
   }
 
   /**
@@ -10529,8 +13442,11 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
   ): Promise<string> {
     const planId = state.record.plan_id!;
     const candidates: IntegrationCandidate[] = [];
+    const persistedPlan = await this.getPersistedPlan(planId);
     for (const subtaskId of item.judge_candidates ?? []) {
       const jobId = state.reviewedUpstream?.[subtaskId]?.job_id;
+      // The candidate's raw approach angle identifies it, so the bundle builder scrubs it from every judge-visible string.
+      const angle = persistedPlan !== undefined && Object.hasOwn(persistedPlan.nodes, subtaskId) ? persistedPlan.nodes[subtaskId].approach_angle : undefined;
       const record = jobId ? await this.storedJob(jobId) : undefined;
       if (record?.status !== "completed" || !record.worktree?.result_commit) {
         throw {
@@ -10542,6 +13458,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       }
       candidates.push({
         job_id: record.job_id, subtask_id: subtaskId, worktree: record.worktree, harness: record.harness, model: record.model,
+        ...(angle !== undefined ? { approach_angle: angle } : {}),
         ...(record.result?.scope_violations ? { scope_violations: record.result.scope_violations } : {}),
         ...(record.verification ? { verification: record.verification } : {}),
         ...(record.contract_kind === "patch_report" && record.result?.contract === "valid" ? { patch_report: record.result.structured } : {}),
@@ -10595,6 +13512,9 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
           treeFingerprint(cwd, root, jobId), snapshotWorkspace(cwd, root, state.execution.cwd.relativeCwd ?? "", jobId),
           this.sharedCheckoutTree(cwd), gitHeadOf(root, jobId),
         ]);
+      } else if (this.canVouchForCheckout(state) && !state.stop) {
+        // A readonly or testing job may later be named as the sandbox that checked an artifact: what its checkout held when it started.
+        state.checkoutBefore = await this.observeCheckout(cwd, jobId);
       }
       if (state.stop) throw state.stop;
       // The write-progress baseline is taken before the CLI can change anything, so its first shell edit is a change against it. It
@@ -10607,6 +13527,11 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         if (!finished && (state.probeEpoch ?? 0) === epoch) state.probeEpoch = epoch + 1;
         if (state.stop) throw state.stop;
       }
+      // A writer is never spawned into a checkout without a durable lease on it. Taking the lease also judges the quarantine,
+      // under the same lock: a job admitted before another runner quarantined this checkout (it waited in the queue meanwhile)
+      // must not start in it.
+      await this.acquireWriterLease(state, worktree);
+      if (state.stop) throw state.stop;
       // The final check of the working directory runs after every await of the setup, immediately before the spawn.
       await this.revalidateBeforeSpawn(state, cwd, worktree);
       if (state.stop) throw state.stop;
@@ -10736,6 +13661,7 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
         tail.push(chunk);
       }, undefined, () => forcedDrain);
       child.stdin.end(invocation.stdin);
+      this.noteLeaseWriter(state, child.pid);
 
       const handleFailure = (cause: unknown) => {
         this.stopChild(state);
@@ -11324,7 +14250,221 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
       }
       await this.store.persistJobMeta(terminal).catch(() => undefined);
     } finally {
+      await this.settleCheckoutWriter(state, terminal);
       this.settleTerminal(state, terminal);
+    }
+  }
+
+  /**
+   * The checkout a write job's CLI writes into: the shared checkout of a shared write, or the worktree of any other write job,
+   * whether a continuation reuses it or this job just created it. Every writer is leased, a fresh worktree included: a runner that
+   * dies while its writer runs leaves processes behind that keep changing the worktree, whose result a later job could capture
+   * or integrate, and only a durable lease lets the next reader of the store tell that from a finished job.
+   */
+  private async leasedCheckoutOf(
+    state: JobState, worktree: WorktreeInfo | undefined,
+  ): Promise<(CheckoutRef & { worktreePath?: string; operation: QuarantinedOperation }) | undefined> {
+    if (state.sharedWrite) {
+      return {
+        key: state.sharedWriteKey ?? state.record.cwd, git: state.gitCommonDir !== undefined,
+        operation: state.record.continued_from === undefined ? "shared write" : "continuation of a shared write",
+      };
+    }
+    if (state.record.mode !== "write" || worktree === undefined) return undefined;
+    return {
+      key: await canonicalWorktreePath(worktree.path), git: true, worktreePath: worktree.path,
+      operation: state.reservedWorktree?.path === worktree.path ? "continuation in a worktree" : "write in a worktree",
+    };
+  }
+
+  /**
+   * Takes the durable writer lease of this job's checkout, right before its CLI is spawned. The quarantine (durable and
+   * in-memory) is judged under the store lock that also writes the lease, so the job is either refused with
+   * CHECKOUT_QUARANTINED or holds a lease that a runner crash turns into a quarantine. A store that cannot be read, locked or
+   * written refuses too: no writer starts without its lease.
+   */
+  private async acquireWriterLease(state: JobState, worktree: WorktreeInfo | undefined): Promise<void> {
+    const checkout = await this.leasedCheckoutOf(state, worktree);
+    if (!checkout) return;
+    const { operation, worktreePath, ...ref } = checkout;
+    // Remembered before the store is asked: should the lease reach the disk and the call still fail (the directory sync after
+    // the rename, say), finalize removes it instead of leaving a lease nobody knows about.
+    state.checkoutLease = { ...ref, ...(worktreePath !== undefined ? { worktreePath } : {}) };
+    try {
+      await acquireCheckoutLease(this.stateDir, { ...ref, job_id: state.record.job_id }, {
+        inspect: (stored) => this.refuseQuarantined(stored, ref.key, ref, operation),
+      });
+    } catch (cause) {
+      throw this.quarantineRefusal(cause, ref.key, operation);
+    }
+  }
+
+  /** Notes the spawned CLI's PID on the job's lease, so a quarantine a runner crash makes from it names the process to look for. */
+  private noteLeaseWriter(state: JobState, pid: number | undefined): void {
+    const lease = state.checkoutLease;
+    if (!lease || pid === undefined) return;
+    const jobId = state.record.job_id;
+    state.leaseWriterNote = noteCheckoutLeaseWriter(this.stateDir, lease.key, jobId, pid).catch((cause: unknown) => {
+      logger.warn("Could not note the writer PID on the checkout lease.", { jobId, checkout: lease.key, error: asStructuredError(cause, this.envSecrets()) });
+    });
+  }
+
+  /**
+   * Why the writer's process tree is not proven stopped, or undefined when it is (or no CLI was ever spawned). A failed termination
+   * always counts. A leased writer whose CLI was spawned and whose tree was never verified counts too, even after a clean exit
+   * where `stopChild` only recorded a warning: nothing then shows that no child is left writing into the leased checkout.
+   */
+  private unconfirmedTermination(state: JobState, terminal: JobRecord): string | undefined {
+    if (state.terminationError) return state.terminationError;
+    if (state.checkoutLease === undefined || state.treeTerminated === true) return undefined;
+    if ((state.child?.pid ?? terminal.pid) === undefined) return undefined;
+    return state.terminationWarning ?? "The process tree of the CLI was not confirmed ended.";
+  }
+
+  /**
+   * Settles what this job durably holds on its checkouts, BEFORE `settleTerminal` releases the job's in-memory lock.
+   *
+   * Process tree proven stopped (or never spawned): the writer lease is released. Otherwise (a failed termination, or a clean exit
+   * whose tree was never verified, see `unconfirmedTermination`) the lease becomes a quarantine entry
+   * in one store write, and every other checkout the escaped processes may still write to is quarantined too: once the
+   * in-memory lock is gone, the on-disk entry is what keeps every runner (this one after a restart, and any other process) out.
+   *
+   * Never throws. A quarantine that cannot be written is logged and still holds in this process; a lease that cannot be
+   * released or turned into a quarantine stays, and reads as a quarantine once this runner exits.
+   */
+  private async settleCheckoutWriter(state: JobState, terminal: JobRecord): Promise<void> {
+    await state.termination;
+    await state.leaseWriterNote;
+    const lease = state.checkoutLease;
+    const unconfirmed = this.unconfirmedTermination(state, terminal);
+    if (unconfirmed === undefined) {
+      if (!lease) return;
+      try {
+        await releaseCheckoutLease(this.stateDir, lease.key, terminal.job_id);
+        state.checkoutLease = undefined;
+      } catch (cause) {
+        logger.error("Could not release the checkout writer lease; the checkout reads as quarantined once this runner exits.", {
+          jobId: terminal.job_id, checkout: lease.key, error: asStructuredError(cause, this.envSecrets()),
+        });
+      }
+      return;
+    }
+    const pid = state.child?.pid ?? terminal.pid;
+    state.unconfirmedTermination = unconfirmed;
+    const reason = redactSecrets(unconfirmed, this.envSecrets());
+    const quarantine = async (key: string, git: boolean, publish: typeof recordCheckoutQuarantine): Promise<boolean> => {
+      try {
+        await publish(this.stateDir, { key, git, job_id: terminal.job_id, ...(pid !== undefined ? { pid } : {}), reason });
+        return true;
+      } catch (cause) {
+        logger.error("Could not persist the checkout quarantine; it holds in this process only.", {
+          jobId: terminal.job_id, checkout: key, error: asStructuredError(cause, this.envSecrets()),
+        });
+        return false;
+      }
+    };
+    const leasePromoted = lease !== undefined && await quarantine(lease.key, lease.git, promoteLeaseToQuarantine);
+    if (leasePromoted) state.checkoutLease = undefined;
+    if (state.sharedWrite) {
+      const sharedKey = state.sharedWriteKey ?? terminal.cwd;
+      state.quarantinePersisted = lease?.key === sharedKey
+        ? leasePromoted : await quarantine(sharedKey, state.gitCommonDir !== undefined, recordCheckoutQuarantine);
+    }
+    // A worktree the escaped processes may still write to (the job's own, or one it only read) is quarantined durably as well:
+    // after a restart nothing in memory remembers it, and a continuation must not move back into it. A leased worktree was
+    // settled above.
+    const usedWorktree = terminal.worktree ?? state.reservedWorktree;
+    const worktreePaths = new Set([
+      ...(usedWorktree && !state.worktreeRemoved ? [usedWorktree.path] : []),
+      ...(state.readerWorktree ? [state.readerWorktree.path] : []),
+    ]);
+    if (lease?.worktreePath !== undefined) worktreePaths.delete(lease.worktreePath);
+    for (const path of worktreePaths) await quarantine(await canonicalWorktreePath(path), true, recordCheckoutQuarantine);
+  }
+
+  /**
+   * Refuses `operation` on the worktree at `path` when the checkout quarantine names it: in this process, or durably (written by
+   * any runner, or by this one before a restart). The worktree is judged by its canonical path, the key a quarantine is stored
+   * under; a store that cannot be read refuses as well.
+   */
+  private async assertWorktreeNotQuarantined(path: string, operation: QuarantinedOperation): Promise<void> {
+    await this.assertCheckoutNotQuarantined(await canonicalWorktreePath(path), { git: true }, operation);
+  }
+
+  /** Refuses `operation` in a checkout this process poisoned (the synchronous, in-memory half of the checkout quarantine). */
+  private assertCheckoutNotPoisoned(key: string, lock: CheckoutLockKind, operation: QuarantinedOperation): void {
+    const poisoned = conflictingLock(this.poisonedSharedWrites, key, lock);
+    if (!poisoned) return;
+    const [heldKey, held] = poisoned;
+    throw checkoutQuarantinedError({ key: heldKey, job_id: held.jobId, quarantined_at: held.quarantinedAt }, operation);
+  }
+
+  /**
+   * Refuses `operation` when the checkout `key` is quarantined: in this process, or durably by any runner (before a restart or in
+   * another process). A quarantine store that exists but cannot be read refuses too: an unreadable store is never an empty one.
+   */
+  private async assertCheckoutNotQuarantined(key: string, lock: CheckoutLockKind, operation: QuarantinedOperation): Promise<void> {
+    let stored: CheckoutQuarantineEntry[];
+    try {
+      stored = await listCheckoutQuarantines(this.stateDir);
+    } catch (cause) {
+      throw this.quarantineRefusal(cause, key, operation);
+    }
+    this.refuseQuarantined(stored, key, lock, operation);
+  }
+
+  /**
+   * The synchronous judgment of `operation` on the checkout `key` against the stored quarantines `stored` and this process's
+   * poison; throws CHECKOUT_QUARANTINED to refuse. Also run under the store lock (as the inspector of a lease or a guarded write).
+   */
+  private refuseQuarantined(
+    stored: readonly CheckoutQuarantineEntry[], key: string, lock: CheckoutLockKind, operation: QuarantinedOperation,
+  ): void {
+    // The store is the authority for every poison that reached it: an entry the operator cleared there (`agrmcp worktrees
+    // quarantine clear`) is released in this process too, without a restart. A poison that never reached the store stays.
+    for (const [heldKey, held] of this.poisonedSharedWrites) {
+      if (held.durable && !stored.some((entry) => entry.key === heldKey && entry.job_id === held.jobId)) {
+        this.poisonedSharedWrites.delete(heldKey);
+      }
+    }
+    this.assertCheckoutNotPoisoned(key, lock, operation);
+    const quarantine = stored.find((entry) => checkoutKeysConflict(entry.key, entry, key, lock));
+    if (quarantine) throw checkoutQuarantinedError(quarantine, operation);
+  }
+
+  /**
+   * The CHECKOUT_QUARANTINED refusal for whatever stopped a quarantine judgment: a stored quarantine, a refusal already made, or
+   * a store that could not be read, locked or written (which is never read as an empty one).
+   */
+  private quarantineRefusal(cause: unknown, key: string, operation: QuarantinedOperation): unknown {
+    if (cause instanceof CheckoutQuarantineConflictError) return checkoutQuarantinedError(cause.entry, operation);
+    if (cause instanceof CheckoutLeaseConflictError) return checkoutLeasedError(cause.lease, operation);
+    if ((cause as Partial<StructuredError> | null | undefined)?.code === "CHECKOUT_QUARANTINED") return cause;
+    return {
+      code: "CHECKOUT_QUARANTINED",
+      message: `The ${operation} is refused: ${redactSecrets(failureMessage(cause), this.envSecrets())}`,
+      retryable: false, failure_scope: "job", safe_to_reroute: false,
+      details: { checkout_key: key, quarantine_store_unreadable: true },
+    } satisfies StructuredError;
+  }
+
+  /**
+   * Runs `write` (this process writing into the checkout `key`) while holding the checkout quarantine store lock, after judging
+   * the quarantine under that lock. A quarantine published concurrently (by this runner or another process) therefore lands
+   * either before the judgment, which then refuses with CHECKOUT_QUARANTINED and nothing written, or after `write` settled.
+   */
+  private async withCheckoutWriteGuard<T>(
+    key: string, lock: CheckoutLockKind, operation: QuarantinedOperation, write: () => Promise<T>,
+  ): Promise<T> {
+    let writing = false;
+    try {
+      return await withCheckoutGuard(this.stateDir, { key, ...lock }, () => {
+        writing = true;
+        return write();
+      }, { inspect: (stored) => this.refuseQuarantined(stored, key, lock, operation) });
+    } catch (cause) {
+      // Once `write` was called the failure is its own; before that, nothing was written and the guard refused.
+      throw writing ? cause : this.quarantineRefusal(cause, key, operation);
     }
   }
 
@@ -11343,10 +14483,19 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     state.deadline = undefined;
     state.workingTree = undefined;
     const usedWorktree = terminal.worktree ?? state.reservedWorktree;
-    if (state.terminationError && usedWorktree && !state.worktreeRemoved) this.poisonedWorktrees.add(usedWorktree.path);
+    const escaped = state.terminationError ?? state.unconfirmedTermination;
+    if (escaped && usedWorktree && !state.worktreeRemoved) this.poisonedWorktrees.add(usedWorktree.path);
     if (state.sharedWrite) {
       const lockKey = state.sharedWriteKey ?? terminal.cwd;
-      if (state.terminationError) this.poisonedSharedWrites.set(lockKey, { git: state.gitCommonDir !== undefined });
+      // The poison is set before the lock is released (and its durable copy was written before this method ran), so no admission
+      // can slip between the two. A poison that never reached the store is this process's only record of it, so it is never
+      // replaced: an entry the store does hold is, by the newer one, so that clearing the older store entry cannot lift this one.
+      if (escaped && this.poisonedSharedWrites.get(lockKey)?.durable !== false) {
+        this.poisonedSharedWrites.set(lockKey, {
+          git: state.gitCommonDir !== undefined, jobId: terminal.job_id, quarantinedAt: terminal.finished_at ?? new Date().toISOString(),
+          durable: state.quarantinePersisted === true,
+        });
+      }
       this.sharedWrites.delete(lockKey);
     }
     if (state.reservedWorktree) {
@@ -11356,13 +14505,17 @@ export class OrchestratorRunner<Plan extends StoredPlan = StoredPlan> {
     this.releaseOwnWorktree(state);
     if (state.readerWorktree) {
       this.removeReader(state.readerWorktree.path, terminal.job_id);
-      if (state.terminationError) this.poisonedWorktrees.add(state.readerWorktree.path);
+      if (escaped) this.poisonedWorktrees.add(state.readerWorktree.path);
     }
     try {
       this.recordOutcome(terminal);
-      const written = this.recordNodeFinished(terminal);
+      // The plan's budget usage and breaker are settled before auto_advance reads the plan, so a halting failure stops the next wave.
+      // Both writes are queued synchronously (the per-plan ledger queue keeps their order), so a reader that awaits the queue sees both.
+      // The node's finished state and the usage are ONE ledger transaction (see `recordPlanTerminal`).
+      const written = this.recordPlanTerminal(terminal);
       const remembered = execution && terminal.plan_id && terminal.error?.safe_to_reroute === true
         ? this.rememberRerouteRequest(execution) : undefined;
+      if (remembered && terminal.subtask_id !== undefined) this.rememberForCallerReroute(terminal.job_id, remembered);
       const carriedMcp = state.planMcp ?? mcpTighteningOf(execution?.request);
       this.scheduleAutoAdvance(terminal, written, remembered, carriedMcp);
       this.pruneTerminalJobs();

@@ -43,13 +43,6 @@ weaknesses = []
 best_for = []
 avoid_for = []
 checked_at = "2026-01-01"
-
-[presets.demo]
-description = "Built-in preset"
-
-[presets.demo.roles]
-review = { harness = "claude", model = "old", effort = "high" }
-draft = { harness = "claude", model = "primary", effort = "low" }
 `;
 
 /** Schema-only defaults for session-scoped concurrency and adaptive timeouts; they must never appear in defaults/catalog.toml. */
@@ -219,7 +212,7 @@ describe("layered catalog", () => {
     expect(readdirSync(directory)).toEqual(["catalog.toml"]);
   });
 
-  it("inherits omitted fields, replaces arrays and merges preset roles by field", async () => {
+  it("inherits omitted fields and replaces arrays", async () => {
     writeFileSync(userPath, `
 [defaults]
 max_concurrency = 9
@@ -233,10 +226,6 @@ extra_args = []
 [models.primary]
 strengths = ["changed"]
 enabled = false
-
-[presets.demo.roles]
-review = { effort = "low" }
-draft = {}
 `);
     const snapshot = await writer.upsertModelOverride("custom", CUSTOM_MODEL);
 
@@ -262,11 +251,8 @@ draft = {}
       field_provenance: { cli_model: "custom", display_name: "custom" },
     });
     expect(resolveModelAlias("another", snapshot.aliases)).toBe("primary");
-    expect(snapshot.presets.demo.roles).toEqual({ review: { harness: "claude", model: "primary", effort: "low" } });
-    expect(snapshot.presets.demo.field_provenance).toMatchObject({
-      "roles.review.model": "default",
-      "roles.review.effort": "overridden",
-    });
+    expect(snapshot).not.toHaveProperty("presets");
+    expect(snapshot.config_deprecations).toEqual([]);
   });
 
   it("records a stable built-in hash, saves only differences, and reports drift", async () => {
@@ -296,12 +282,14 @@ draft = {}
     await writer.upsertModelOverride("primary", { enabled: false, cost_note: "Edited" });
     await writer.upsertModelOverride("custom", CUSTOM_MODEL);
     await writer.upsertHarnessOverride("claude", { profile: "test" });
-    await writer.upsertPresetOverride("demo", { roles: { draft: null, review: { effort: "low" } } });
-    expect(readOverrides().presets).toMatchObject({ demo: { roles: { draft: {}, review: { effort: "low" } } } });
-    let snapshot = await writer.upsertPresetOverride("demo", { roles: { review: { model: "old", effort: "high" } } });
-    expect(snapshot.presets.demo.roles).toEqual({ review: { harness: "claude", model: "primary", effort: "high" } });
-    expect(readOverrides().presets).toMatchObject({ demo: { roles: { draft: {} } } });
-    expect(readOverrides().presets).not.toMatchObject({ demo: { roles: { review: expect.anything() } } });
+    await writer.upsertRoleOverride("review", { prefer_models: ["primary"], persona: "builtin" });
+    expect(readOverrides().roles).toEqual({ review: { prefer_models: ["primary"], persona: "builtin" } });
+    let snapshot = await writer.upsertRoleOverride("review", { _unset: ["persona"] });
+    expect(snapshot.roles.review).toEqual({ prefer_models: ["primary"] });
+    expect(readOverrides().roles).toEqual({ review: { prefer_models: ["primary"] } });
+    snapshot = await writer.resetRoleField("review", "prefer_models");
+    expect(snapshot.roles).toEqual({});
+    expect(readOverrides()).not.toHaveProperty("roles");
 
     snapshot = await writer.resetModelField("primary", "cost_note");
     expect(snapshot.models.primary).toMatchObject({ enabled: false, cost_note: "Built-in price note" });
@@ -311,8 +299,6 @@ draft = {}
     expect(snapshot.models).not.toHaveProperty("custom");
     snapshot = await writer.resetOrDeleteHarness("claude");
     expect(snapshot.harnesses.claude.profile).toBeUndefined();
-    snapshot = await writer.resetOrDeletePreset("demo");
-    expect(snapshot.presets.demo.roles).toHaveProperty("draft");
     await writer.updateDefaults({ max_queue_size: 7 });
     snapshot = await writer.resetSection("defaults");
     expect(snapshot.defaults.max_queue_size).toBe(12);
@@ -354,8 +340,8 @@ draft = {}
     await writer.updateDefaults({ max_queue_size: 4 });
     const before = readFileSync(userPath);
     await expect(writer.upsertModelOverride("primary", { efforts: ["low"] })).rejects.toThrow("default_effort");
-    await expect(writer.upsertPresetOverride("demo", { roles: { review: { effort: "unknown" } } }))
-      .rejects.toThrow("presets.demo.roles.review.effort");
+    await expect(writer.upsertRoleOverride("review", { prefer_models: ["primary", "primary"] })).rejects.toThrow("listed more than once");
+    await expect(writer.upsertRoleOverride("bugfix", { prefer_models: ["primary"] })).rejects.toThrow("not a canonical role");
     expect(readFileSync(userPath)).toEqual(before);
     expect(readdirSync(directory).sort()).toEqual(["catalog.toml", "models.toml"]);
   });
@@ -530,33 +516,33 @@ describe("agrmcp config commands", () => {
     expect(readdirSync(directory)).toEqual(["models.toml"]);
   });
 
-  it("sets all fields of a preset role atomically and shows zero config warnings", async () => {
+  it("sets, clears, and resets [roles.<role>] fields and shows zero config warnings", async () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const path = "presets.balanced.roles.review";
-    const role = { harness: "codex", model: "gpt-6.2-astra", effort: "high" };
-    // Start with a different harness so separately updating harness and model would be invalid.
-    writeFileSync(userPath, readFileSync(userPath, "utf8") +
-      '[presets.balanced.roles.review]\nharness = "claude"\nmodel = "claude-sonnet-5-5"\neffort = "low"\n');
-    await runConfigCommand(["set", path, JSON.stringify(role)]);
-    await runConfigCommand(["get", path]);
-    expect(JSON.parse(log.mock.lastCall![0])).toEqual(role);
+    const preferred = ["gpt-6.2-sol", "claude-opus-5-5"];
+    const userFile = () => parse(readFileSync(userPath, "utf8"));
+    await runConfigCommand(["set", "roles.review.prefer_models", JSON.stringify(preferred)]);
+    await runConfigCommand(["set", "roles.review.persona", "builtin"]);
+    await runConfigCommand(["get", "roles.review.prefer_models"]);
+    expect(JSON.parse(log.mock.lastCall![0])).toEqual(preferred);
+    expect(userFile()).toMatchObject({ defaults: { locale: "ru" }, roles: { review: { prefer_models: preferred, persona: "builtin" } } });
     await runConfigCommand(["show", "--json"]);
-    expect(JSON.parse(log.mock.lastCall![0])).toMatchObject({ config_warnings: [], defaults: { locale: "ru" } });
+    expect(JSON.parse(log.mock.lastCall![0])).toMatchObject({
+      config_warnings: [], quarantined: [], config_deprecations: [], defaults: { locale: "ru" },
+    });
 
-    const saved = readFileSync(userPath);
-    await expect(runConfigCommand(["set", path, JSON.stringify({ ...role, harness: "claude" })])).rejects.toThrow(/does not match model/);
-    expect(readFileSync(userPath)).toEqual(saved);
+    await runConfigCommand(["set", "roles.review._unset", '["persona"]']);
+    expect(userFile().roles).toEqual({ review: { prefer_models: preferred } });
+    await runConfigCommand(["reset", "roles.review.prefer_models"]);
+    expect(userFile()).not.toHaveProperty("roles");
   });
 
   it.each([
-    ["{}", /non-empty JSON object[\s\S]*would delete the role/],
-    ['{"unknown":"x"}', /unknown: unknown/],
-    ['{"harness":""}', /invalid: harness/],
-  ])("rejects %s as a whole preset role and leaves the file untouched", async (value, message) => {
-    writeFileSync(userPath, readFileSync(userPath, "utf8") +
-      '[presets.balanced.roles.quick]\nharness = "claude"\nmodel = "claude-haiku-5-5"\neffort = "low"\n');
+    ["roles.bugfix.prefer_models", '["gpt-6.2-sol"]', /not a canonical role/],
+    ["roles.review.prefer_models", '["gpt-6.2-sol","gpt-6.2-sol"]', /listed more than once/],
+    ["roles.review._unset", '["harness"]', /cannot clear "harness"/],
+  ])("rejects config set %s %s and leaves the file untouched", async (path, value, message) => {
     const before = readFileSync(userPath);
-    await expect(runConfigCommand(["set", "presets.balanced.roles.quick", value])).rejects.toThrow(message);
+    await expect(runConfigCommand(["set", path, value])).rejects.toThrow(message);
     expect(readFileSync(userPath)).toEqual(before);
     expect(readdirSync(directory)).toEqual(["models.toml"]);
   });

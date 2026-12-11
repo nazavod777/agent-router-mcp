@@ -6,7 +6,7 @@ Communicate with the user in their language; keep commands, TOML keys, and code 
 
 ## Which job are you doing?
 
-- **Branch A: user setup / customization** (install, register MCP, enable/disable, presets, custom harness, troubleshooting).
+- **Branch A: user setup / customization** (install, register MCP, enable/disable, routing policy, custom harness, troubleshooting).
   Read ONLY the matching playbook in [`docs/AI_AGENT_GUIDE.md` §4](docs/AI_AGENT_GUIDE.md#4-playbooks-p1p10) (P1–P10). Do not edit repo files.
 - **Branch B: modifying this repo's source code or defaults** (`src/`, `defaults/`, `skills/`, `tests/`, docs).
   Follow [Contributor Rules](#branch-b-contributor-rules) and the Design Gate before architectural changes.
@@ -21,6 +21,9 @@ Communicate with the user in their language; keep commands, TOML keys, and code 
 - NEVER edit `dist/` directly or copy `dist/` outside the clone (`defaults/catalog.toml` and `skills/` are resolved relative to `dist/`).
 - ALWAYS use absolute paths to `node` (`$(command -v node)`) and `<clone>/dist/cli/main.js` when registering MCP servers (GUI IDEs often miss nvm/asdf PATH).
 - ALWAYS run `agrmcp config show --json` after any config change and treat a non-empty `config_warnings` or `quarantined` array as a failure. An invalid entity override is quarantined (ignored on its own); an unparsable file or invalid `[defaults]` falls back silently to the last valid config. On a cold start with a broken file (`cold_start_fallback: true`) every job is refused with `CONFIG_INVALID`; repair the file first.
+- Routing is preset-free: the orchestrator reads the live model pool and every route passes one admission gate. NEVER invent preset edits. An old config with `[presets.*]`, `defaults.default_preset`, or `defaults.auto_presets` still loads; `config_deprecations: [{ code: "LEGACY_PRESETS_IGNORED" }]` is a notice, not a failure (`config_warnings` stays `[]`). Remove the dead tables only on request: `agrmcp config reset legacy-presets`.
+- NEVER loosen operator routing policy (`defaults.enforce_role_floors`, `max_cost_tier`, `max_effort`, `allowed_models`, `allowed_vendors`, `max_node_reroutes`) to make a refused route pass; change the route or ask the user.
+- NEVER run `agrmcp worktrees quarantine clear --cwd <path>` on your own. A quarantine (`CHECKOUT_QUARANTINED`) means a writer's process tree was not confirmed stopped; only the local operator clears it, after confirming that no old process still runs. `agrmcp worktrees quarantine list` is read-only.
 - `agrmcp models discover` only previews; NEVER pass `--apply` unless the user asked to import models.
 - ALWAYS run `agrmcp skill install` (or `--target <cli>` / `--dir <path>`) after editing `skills/orchestrate/SKILL.md` or pulling updates, and tell the user to restart MCP clients after `npm run build`.
 - NEVER weaken sandbox flags (`allow_unsandboxed_write`, `extra_args`, `write_permission_mode`) or enable `inherit_mcp: true` just to "fix" a failing run. `write_permission_mode` is accepted for every driver but applied only by those that list modes; Codex ignores it.
@@ -57,7 +60,7 @@ agrmcp config show --json     # config_warnings and quarantined must be []
 agrmcp setup --target all     # repair drift; a target still not current gets verified:false + unverified_reason
 ```
 
-Only when the user explicitly asked to set up or verify the orchestrator (never unasked in ordinary sessions): from the MCP client call `orch_catalog` (brief), then `orch_plan_preview` with one subtask. Details: guide P2, P9.
+Only when the user explicitly asked to set up or verify the orchestrator (never unasked in ordinary sessions): from the MCP client call `orch_catalog` (brief: the ready model pool as `pool: { cols, rows }`), then `orch_plan_preview` with one subtask. Details: guide P2, P9.
 
 ## Goal → section
 
@@ -68,7 +71,9 @@ Only when the user explicitly asked to set up or verify the orchestrator (never 
 | Server missing only inside an IDE / ACP host (T3 Code, Zed, extensions) | Guide §3 "Isolated / ACP host config directories" |
 | Check health, auth, MCP/skill drift, "why is harness X not used" | Guide P2 |
 | Enable / disable a harness or model | Guide P3 |
-| Change preset role, locale (`en`/`ru`), timeouts, concurrency, safety limits | Guide P4 |
+| Change routing policy (`enforce_role_floors`, `max_cost_tier`, `max_effort`, `allowed_*`, `max_node_reroutes`), role `prefer_models`/personas, locale (`en`/`ru`), timeouts, concurrency, safety limits | Guide P4, `docs/examples/pool-routing.toml` |
+| Old config with `[presets.*]`, `config_deprecations`, `agrmcp config reset legacy-presets` | Guide P4, §5 |
+| Model pool, `routes`, node `reroute` / `skip`, `CHECKOUT_QUARANTINED`, `INTEGRATION_GATE_BLOCKED`, `TOURNAMENT_NOT_WINNER` | Guide §5 "Model pool routing", "Node reroute and skip", "Checkout quarantine" |
 | Add a wrapper binary / custom CLI / custom model / alias | Guide P5, `docs/examples/custom-harness.toml` |
 | Find and import models the installed CLIs offer (`agrmcp models discover`) | Guide P10 |
 | Edit config visually (incl. Settings UI "Discover models") | Guide P6 |
@@ -85,7 +90,7 @@ Only when the user explicitly asked to set up or verify the orchestrator (never 
 
 - Gate before claiming done: `npm run build && npm run typecheck && npm test` (all offline).
 - **Design Gate (when orchestrator/swarm is requested):** before changing contracts (MCP tool schemas, CLI flags, TOML schema), safety boundaries (sandbox, readonly, recursion, redaction), persistence/schemas, failover/concurrency, or choosing between competing architectures, consult cross-vendor advisors with `orch_plan_preview` using `intent: "design_consult"` (pass `host_vendor` so advisors come from other vendors), then record the decision.
-- Single sources of truth: drivers in `src/drivers.ts`, schema in `src/config/schema.ts`, roles in `src/roles/registry.ts`, built-in catalog in `defaults/catalog.toml`.
+- Single sources of truth: drivers in `src/drivers.ts`, schema in `src/config/schema.ts`, roles in `src/roles/registry.ts`, built-in catalog in `defaults/catalog.toml`, pool ranking in `src/planner/pool.ts`, the one route admission gate in `src/planner/admission.ts`.
 - New TOML examples go in `docs/examples/` and need an expectation in `tests/unit/docs-examples.test.ts`.
 - Execution envelopes (`executionEnvelopes` per adapter, `src/planner/capabilities.ts`) must stay truthful: declare only what the CLI flags enforce, use `unknown` otherwise, and never route on an unverified claim.
 - Keep `README.md`, `README.ru.md`, `README.zh.md` synchronized (same sections, tables, numbers).

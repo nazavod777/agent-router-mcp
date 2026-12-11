@@ -111,6 +111,7 @@ describe("unknown vendors in consultations and failover", () => {
     const config = configWithOnly({
       "claude-opus-5-5": { copyOf: "claude-opus-5-5" },
       "gpt-6.2-sol": { copyOf: "gpt-6.2-sol" },
+      "deepseek-v4-pro": { copyOf: "deepseek-v4-pro" },
       "mystery-1": MYSTERY,
     });
     expect(inferVendorFamily(config.models["mystery-1"], "claude")).toBe(UNKNOWN_VENDOR);
@@ -121,8 +122,9 @@ describe("unknown vendors in consultations and failover", () => {
         { id: "second", title: "Second opinion", task_type: "second_opinion", override: { model: "gpt-6.2-sol" } },
       ],
     });
-    // Item 0 repeats the host's vendor, so it gets cross-vendor alternatives only.
-    expect(plan.items[0].alternatives.map((alternative) => alternative.model)).toEqual(["gpt-6.2-sol"]);
+    // Item 0 repeats the host's vendor, so it gets cross-vendor alternatives only: neither the unknown vendor nor the
+    // other advisor's vendor (openai), which would duplicate a remaining perspective.
+    expect(plan.items[0].alternatives.map((alternative) => alternative.model)).toEqual(["deepseek-v4-pro"]);
   });
 
   it("ranks a known other vendor above an unknown one when failing over from a vendor outage", () => {
@@ -169,10 +171,16 @@ describe("P2-12: a Pi model inheriting its harness's upstream provider", () => {
       { id: "design", title: "Design", task_type: "architecture", override: { model: "claude-opus-5-5" } },
       { id: "second", title: "Second opinion", task_type: "second_opinion", override: { model: "gpt-6.2-sol" } },
     ];
-    const alternativesOf = (config: ConfigSnapshot) =>
-      buildPlanPreview({ config, intent: "design_consult", host_vendor: "anthropic", subtasks }).items[0].alternatives.map((alternative) => alternative.model);
+    // A third known vendor gives the host-vendor advisor a replacement; the other advisor's vendor (openai) is never one.
+    const withIndependentVendor = (config: ConfigSnapshot): ConfigSnapshot => {
+      config.models["deepseek-v4-pro"] = { ...structuredClone(loadConfig().models["deepseek-v4-pro"]), enabled: true };
+      return config;
+    };
+    const alternativesOf = (config: ConfigSnapshot) => buildPlanPreview({
+      config: withIndependentVendor(config), intent: "design_consult", host_vendor: "anthropic", subtasks,
+    }).items[0].alternatives.map((alternative) => alternative.model);
 
-    expect(alternativesOf(configWithPiOpaque("openrouter"))).toEqual(["gpt-6.2-sol"]);
+    expect(alternativesOf(configWithPiOpaque("openrouter"))).toEqual(["deepseek-v4-pro"]);
     // Control: without the aggregator the opaque model is wrongly treated as an independent vendor, which is the bug being guarded.
     expect(alternativesOf(configWithPiOpaque(undefined))).toContain("pi-mystery");
   });

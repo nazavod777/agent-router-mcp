@@ -208,6 +208,7 @@ describe("orch_* tools accept lenient arguments over MCP", () => {
     savePlan: vi.fn(), getPlan: vi.fn(), getRuntimeDegradations: vi.fn(() => []), clearRuntimeDegradations: vi.fn(),
     run: vi.fn(), getJob: vi.fn(), listJobs: vi.fn(() => [] as JobRecord[]), waitForStatus: vi.fn(async () => [] as JobRecord[]),
     readLogs: vi.fn(), cancelJob: vi.fn(), shutdown: vi.fn(),
+    launchReady: vi.fn(), integrate: vi.fn(), getPersistedPlan: vi.fn(),
   };
   let client: Client;
   let configManager: ConfigManager;
@@ -316,16 +317,22 @@ describe("orch_* tools accept lenient arguments over MCP", () => {
   });
 
   it("orch_plan_preview reports unknown subtask keys with their path and where a misplaced key belongs", async () => {
+    // `model` and `effort` are declared subtask keys (an explicit route), so they are never reported; invented keys still are.
     const misplaced = await call<{ error: StructuredError; ignored_arguments: string[] }>("orch_plan_preview", {
-      stray: 1, subtasks: [{ id: "a", task_type: "review", model: "opus", effort: "high" }, { id: "b", taskType: "review" }],
+      stray: 1,
+      subtasks: [
+        { id: "a", task_type: "review", model: "opus", effort: "high", read_dirs: ["/srv/unknown-key-value"], vendor_family: "unknown-key-value" },
+        { id: "b", taskType: "review" },
+      ],
     });
     expect(misplaced.data.ignored_arguments).toEqual([
-      "stray", 'subtasks[0].model (did you mean "override.model"?)', 'subtasks[0].effort (did you mean "override.effort"?)',
+      "stray", 'subtasks[0].read_dirs (did you mean "requires.external_read_paths"?)', "subtasks[0].vendor_family",
       'subtasks[1].taskType (did you mean "task_type"?)',
     ]);
     // The typo is also the cause of this failure, so the failed reply must carry the warning.
     expect(misplaced.data.error).toMatchObject({ code: "INVALID_INPUT", details: { missing: ["subtasks[1].task_type"] } });
-    expect(misplaced.text).not.toContain("opus");
+    // Only the names of unknown keys are echoed, never their values.
+    expect(misplaced.text).not.toContain("unknown-key-value");
   });
 
   it("orch_plan_preview rejects an out-of-range shard count with a precise INVALID_INPUT instead of silently clamping it", async () => {
@@ -381,6 +388,192 @@ describe("orch_* tools accept lenient arguments over MCP", () => {
     expect(Object.keys(request)).not.toContain("promptt");
     expect(reply.data).toMatchObject({ job_id: "job-1", ignored_arguments: ['promptt (did you mean "prompt"?)'] });
     expect(reply.text).not.toContain("TOP-SECRET-PROMPT");
+  });
+
+  it("orch_run treats wait: false as async: true and refuses a conflicting async/wait pair before any spawn", async () => {
+    runner.run.mockResolvedValue(job({ status: "running" }));
+    const base = { prompt: "p", cwd: ROOT };
+    for (const [args, expected] of [[{ wait: false }, true], [{ wait: "true" }, false], [{ async: true, wait: false }, true], [{ async: false, wait: true }, false]] as const) {
+      runner.run.mockClear();
+      const reply = await call("orch_run", { ...base, ...args });
+      expect(reply.isError, JSON.stringify(args)).toBe(false);
+      const request = runner.run.mock.calls[0][0] as Record<string, unknown>;
+      expect(request.async, JSON.stringify(args)).toBe(expected);
+      expect(Object.keys(request), JSON.stringify(args)).not.toContain("wait");
+    }
+    for (const args of [{ async: true, wait: true }, { async: false, wait: false }]) {
+      runner.run.mockClear();
+      const reply = await call<{ error: StructuredError }>("orch_run", { ...base, ...args });
+      expect(reply.isError, JSON.stringify(args)).toBe(true);
+      expect(reply.data.error, JSON.stringify(args)).toMatchObject({
+        code: "INVALID_INPUT", message: expect.stringContaining("async and wait conflict"), details: { missing: ["async", "wait"] },
+      });
+      expect(runner.run).not.toHaveBeenCalled();
+    }
+    // wait: false and async: true are one canonical call, so a retry that swaps the spelling replays the first job.
+    runner.run.mockClear();
+    await call("orch_run", { ...base, wait: false, client_request_id: "swap" });
+    const replay = await call("orch_run", { ...base, async: true, client_request_id: "swap" });
+    expect(replay.isError).toBe(false);
+    expect(runner.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("orch_run refuses an async/wait conflict or a waiting batch launch with INVALID_INPUT before launchReady runs", async () => {
+    runner.launchReady.mockResolvedValue({ plan_id: "plan_1", launched: [], skipped: [] });
+    const base = { plan_id: "plan_1", launch: "ready" };
+    for (const args of [{ async: true, wait: true }, { async: false, wait: false }, { wait: true }, { async: false }, { async: "false", wait: "false" }]) {
+      const reply = await call<{ error: StructuredError }>("orch_run", { ...base, ...args });
+      expect(reply.isError, JSON.stringify(args)).toBe(true);
+      expect(reply.data.error, JSON.stringify(args)).toMatchObject({ code: "INVALID_INPUT", details: { missing: ["async", "wait"] } });
+    }
+    expect(runner.launchReady).not.toHaveBeenCalled();
+    // Negative control: a batch launch already returns at once, so the non-waiting spellings stay valid.
+    for (const args of [{}, { async: true }, { wait: false }, { async: true, wait: false }]) {
+      const reply = await call("orch_run", { ...base, ...args });
+      expect(reply.isError, JSON.stringify(args)).toBe(false);
+    }
+    expect(runner.launchReady).toHaveBeenCalledTimes(4);
+  });
+
+  describe("orch_integrate apply without target_cwd under ORCH_ALLOWED_ROOTS", () => {
+    const stagedElsewhere = "/somewhere/else/than/the/plan";
+    beforeEach(() => {
+      vi.stubEnv("ORCH_ALLOWED_ROOTS", ROOT);
+      // The recursion gate reads this process's environment, which may itself run under an orchestrator.
+      vi.stubEnv("ORCH_DEPTH", "0");
+      runner.integrate.mockResolvedValue({ action: "apply", ok: true, integration_id: "int-1" });
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it("lets the runner resolve the staged checkout after a restart, with and without plan_id", async () => {
+      // Nothing was staged through this server (a restart or an evicted cache), and the plan lives in another checkout.
+      runner.getPlan.mockReturnValue({ plan_id: "plan_1", cwd: stagedElsewhere, items: [] });
+      runner.getPersistedPlan.mockResolvedValue({ plan_id: "plan_1", cwd: stagedElsewhere });
+      for (const args of [{ action: "apply", integration_id: "int-1" }, { action: "apply", integration_id: "int-1", plan_id: "plan_1" }]) {
+        runner.integrate.mockClear();
+        const reply = await call("orch_integrate", args);
+        expect(reply.isError, JSON.stringify(args)).toBe(false);
+        expect(runner.integrate).toHaveBeenCalledTimes(1);
+        const request = runner.integrate.mock.calls[0][0] as Record<string, unknown>;
+        // Never the plan's cwd: the runner reads the checkout the stage recorded and authorizes it against the roots itself.
+        expect(request, JSON.stringify(args)).toMatchObject({ action: "apply", integration_id: "int-1", target_cwd: undefined });
+      }
+      runner.getPlan.mockReset();
+    });
+
+    it("keeps the checkout this server staged for, and still resolves stage's default checkout from the plan", async () => {
+      runner.getPlan.mockReturnValue({ plan_id: "plan_1", cwd: ROOT, items: [] });
+      runner.integrate.mockResolvedValueOnce({ action: "stage", integration_id: "int-1", stage: { ok: true } });
+      await call("orch_integrate", { action: "stage", plan_id: "plan_1" });
+      expect(runner.integrate.mock.calls[0][0]).toMatchObject({ action: "stage", target_cwd: expect.stringContaining("agent-router-mcp") });
+      const staged = (runner.integrate.mock.calls[0][0] as { target_cwd?: string }).target_cwd;
+
+      runner.integrate.mockClear();
+      await call("orch_integrate", { action: "apply", integration_id: "int-1", plan_id: "plan_1" });
+      expect(runner.integrate.mock.calls[0][0]).toMatchObject({ action: "apply", target_cwd: staged });
+      runner.getPlan.mockReset();
+    });
+
+    it("still needs target_cwd for a stage whose checkout cannot be determined", async () => {
+      const reply = await call<{ error: StructuredError }>("orch_integrate", { action: "stage", job_ids: ["missing"] });
+      expect(reply).toMatchObject({ isError: true, data: { error: { code: "INVALID_INPUT", details: { missing: ["target_cwd"] } } } });
+      expect(runner.integrate).not.toHaveBeenCalled();
+    });
+  });
+
+  it("orch_run caps a synchronous wait below the host timeout and leaves the job running with a next hint", async () => {
+    runner.run.mockResolvedValue(job({ status: "running" }));
+    const base = { prompt: "p", cwd: ROOT };
+    const waitOf = async (args: Record<string, unknown>) => {
+      runner.run.mockClear();
+      await call("orch_run", { ...base, ...args });
+      return (runner.run.mock.calls[0][0] as { wait_ms?: number }).wait_ms;
+    };
+    // The test server caps holds at 1000 ms: an omitted or longer wait_ms is lowered, a shorter one is kept.
+    expect(await waitOf({})).toBe(1_000);
+    expect(await waitOf({ wait_ms: 600_000 })).toBe(1_000);
+    expect(await waitOf({ wait_ms: 250 })).toBe(250);
+    // async returns at once, so its wait_ms is the caller's own and is never capped here.
+    expect(await waitOf({ async: true })).toBeUndefined();
+    expect(await waitOf({ async: true, wait_ms: 5_000 })).toBe(5_000);
+
+    const sync = await call<{ status: string; next?: { tool: string; args: Record<string, unknown> } }>("orch_run", base);
+    expect(sync.isError).toBe(false);
+    expect(sync.data).toMatchObject({ job_id: "job-1", status: "running", next: { tool: "orch_status", args: { job_ids: ["job-1"], until: "any_terminal" } } });
+    const background = await call<{ next?: unknown }>("orch_run", { ...base, async: true });
+    expect(background.data.next).toBeUndefined();
+    runner.run.mockResolvedValue(job());
+    expect((await call<{ next?: unknown }>("orch_run", base)).data.next).toBeUndefined();
+  });
+
+  it("orch_run charges the saved-plan lookup against the wait deadline instead of handing the runner a fresh wait_ms", async () => {
+    const LOOKUP_DELAY_MS = 40;
+    runner.run.mockResolvedValue(job({ status: "running" }));
+    // Each lookup of the saved plan takes longer than the whole requested wait: the call has already used its 5 ms when the runner is reached.
+    runner.getPersistedPlan.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, LOOKUP_DELAY_MS));
+      return undefined;
+    });
+    const started = performance.now();
+    await call("orch_run", { prompt: "p", cwd: ROOT, plan_id: "plan_1", subtask_id: "a", wait_ms: 5 });
+    expect(performance.now() - started).toBeGreaterThanOrEqual(LOOKUP_DELAY_MS);
+    expect(runner.getPersistedPlan).toHaveBeenCalled();
+    expect(runner.run).toHaveBeenCalledTimes(1);
+    // The lookup time is deducted: never the fresh full 5 ms.
+    expect((runner.run.mock.calls[0][0] as { wait_ms?: number }).wait_ms).toBe(0);
+
+    // Negative control: an async call returns at once, so its wait_ms stays the caller's own.
+    runner.run.mockClear();
+    await call("orch_run", { prompt: "p", cwd: ROOT, plan_id: "plan_1", subtask_id: "a", wait_ms: 5, async: true });
+    expect((runner.run.mock.calls[0][0] as { wait_ms?: number }).wait_ms).toBe(5);
+  });
+
+  it("orch_run learns the host's limit from a call dropped during the initial saved-plan lookup", async () => {
+    // A server whose cap starts at 60 s, so a learned cap shows as a lower wait_ms on a later call.
+    const learning = createOrchestratorMcpServer({
+      configManager, adapterRegistry, runner: runner as never, initialHoldCapMs: 60_000, maxHoldCapMs: 60_000, settleMs: 0,
+    });
+    const learningClient = new Client({ name: "mcp-input-learning-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await learning.connect(serverTransport);
+    await learningClient.connect(clientTransport);
+    const realNow = performance.now.bind(performance);
+    let skewedMs = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => realNow() + skewedMs);
+    try {
+      const waitOf = async (args: Record<string, unknown>) => {
+        runner.run.mockClear();
+        await learningClient.callTool({ name: "orch_run", arguments: { prompt: "p", cwd: ROOT, ...args } });
+        return (runner.run.mock.calls[0][0] as { wait_ms?: number }).wait_ms;
+      };
+      runner.run.mockResolvedValue(job({ status: "running" }));
+      expect(await waitOf({})).toBe(60_000);
+
+      // The host drops the call while the plan lookup is still running (40 s in), and the lookup then fails.
+      let failLookup: (reason: Error) => void = () => undefined;
+      runner.getPersistedPlan.mockImplementationOnce(() => new Promise((_resolve, reject) => { failLookup = reject; }));
+      const dropped = new AbortController();
+      const pending = learningClient.callTool(
+        { name: "orch_run", arguments: { prompt: "p", cwd: ROOT, plan_id: "plan_1", subtask_id: "a" } }, undefined, { signal: dropped.signal },
+      ).catch((error: unknown) => error);
+      await vi.waitFor(() => expect(runner.getPersistedPlan).toHaveBeenCalledTimes(1));
+      skewedMs = 40_000;
+      dropped.abort();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      failLookup(new Error("fixture: lookup failed after the host gave up"));
+      await pending;
+      await vi.waitFor(async () => expect(await waitOf({})).toBeLessThan(60_000));
+      // The cap lies 15 s below the 40 s (plus the real time the test took) the host held the call.
+      const learned = await waitOf({});
+      expect(learned).toBeGreaterThanOrEqual(25_000);
+      expect(learned).toBeLessThan(26_000);
+    } finally {
+      clock.mockRestore();
+      await learningClient.close();
+      await learning.close();
+    }
   });
 
   it("orch_run normalizes requires aliases and real booleans, and drops an empty requires", async () => {

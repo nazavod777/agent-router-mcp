@@ -2,13 +2,21 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { classifiedFailure } from "../../src/adapters/probe-utils.js";
+import type { CliAdapter } from "../../src/adapters/types.js";
+import { ConfigManager } from "../../src/config/resolver.js";
 import { isolatedGitEnvironment } from "../../src/runtime/guard.js";
 import {
   applyIntegration, buildBlindJudgeBundle, checkIntegration, discardCandidates, stageIntegration,
   type IntegrationCandidate,
 } from "../../src/runtime/integrate.js";
+import { LineageLedger } from "../../src/runtime/lineage-ledger.js";
+import { readPlanTimeline } from "../../src/runtime/plan-events.js";
+import { deriveIntegrationGates, effectiveIntegrationGates, PlanLedger } from "../../src/runtime/plan-ledger.js";
+import { OrchestratorRunner, type StoredPlan, type StoredPlanItem } from "../../src/runtime/runner.js";
 import { captureWorktreeArtifact, createWorktree, listWorktreeManifests } from "../../src/runtime/worktree.js";
+import type { JobRecord } from "../../src/types.js";
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", ["-c", "user.name=Orch Test", "-c", "user.email=orch@example.invalid", ...args], {
@@ -556,4 +564,629 @@ describe("candidate integration", () => {
     expect(bundle.promptPacket).toContain("[REDACTED] checked src/adapters/[REDACTED].ts");
     expect(bundle.promptPacket).not.toMatch(/sonnet|qwen|gpt|\b5\.5\b/i);
   });
+
+  it("inlines a bounded, angle- and identity-scrubbed patch_excerpt so a cwd_only judge needs no patch_file", async () => {
+    const angle = "Prefer immutable snapshot copies";
+    type Evidence = { candidate: string; patch_file: string; patch_excerpt: string; patch_truncated: boolean; patch_bytes: number };
+    const evidenceOf = (packet: string): Evidence[] => packet.split("\n")
+      .filter((line) => line.startsWith("{") && line.includes('"candidate"')).map((line) => JSON.parse(line) as Evidence);
+
+    const small: IntegrationCandidate = {
+      ...await candidate("excerpt-small", (path) => writeFile(join(path, "small.txt"),
+        `visible inline change\n// ${angle.toUpperCase()} by claude-sonnet-5-5\n`)),
+      harness: "claude", model: "claude-sonnet-5-5", approach_angle: angle,
+    };
+    const smallBundle = await buildBlindJudgeBundle({ planId: "plan-excerpt", gitCommonDir, judgeDir: join(root, "judge-excerpt"), candidates: [small] });
+    const [smallEvidence] = evidenceOf(smallBundle.promptPacket);
+    const patchFile = await readFile(join(smallBundle.bundleDir, "A.patch"), "utf8");
+    expect(smallEvidence.patch_excerpt).toContain("+visible inline change");
+    expect(smallEvidence).toMatchObject({ patch_truncated: false, patch_bytes: Buffer.byteLength(patchFile) });
+    expect(smallEvidence.patch_file).toContain("A.patch");
+    // The angle is scrubbed from both views; the model name only from the inline excerpt, which sits in the prompt.
+    expect(patchFile.toLowerCase()).not.toContain(angle.toLowerCase());
+    expect(smallEvidence.patch_excerpt.toLowerCase()).not.toContain(angle.toLowerCase());
+    expect(patchFile).toContain("claude-sonnet-5-5");
+    expect(smallBundle.promptPacket).not.toMatch(/claude|sonnet/i);
+
+    // A patch far over the packet budget is cut to the candidate's share, never dropped, and flagged truncated.
+    const bigLine = (index: number) => `line ${index} ${"x".repeat(60)}\n`;
+    const big = (jobId: string, file: string) => candidate(jobId, (path) =>
+      writeFile(join(path, file), Array.from({ length: 4_000 }, (_, index) => bigLine(index)).join("")));
+    const bigBundle = await buildBlindJudgeBundle({
+      planId: "plan-excerpt-big", gitCommonDir, judgeDir: join(root, "judge-excerpt-big"),
+      candidates: [await big("excerpt-big-1", "big1.txt"), await big("excerpt-big-2", "big2.txt")],
+    });
+    expect(Buffer.byteLength(bigBundle.promptPacket)).toBeLessThanOrEqual(48 * 1024);
+    const bigEvidence = evidenceOf(bigBundle.promptPacket);
+    expect(bigEvidence).toHaveLength(2);
+    for (const entry of bigEvidence) {
+      expect(entry.patch_truncated).toBe(true);
+      expect(entry.patch_bytes).toBeGreaterThan(100_000);
+      expect(entry.patch_excerpt).toContain("+line 0 ");
+      expect(entry.patch_excerpt).toMatch(/\[Patch excerpt truncated; see patch_truncated and patch_file\.\]\n$/);
+      expect(Buffer.byteLength(entry.patch_excerpt)).toBeGreaterThan(16_000);
+    }
+  });
+});
+
+/** The mock CLI runs whatever follows the last marker in its prompt, so judge packets can be prepended safely. */
+const SCRIPT_MARKER = "SCRIPT:";
+const script = (code: string) => `${SCRIPT_MARKER}${code}`;
+const say = (text: string) => `require("node:fs").writeSync(1, JSON.stringify(${JSON.stringify(text)}) + "\\n");`;
+const fence = (value: unknown) => "```orch_result\n" + JSON.stringify(value) + "\n```";
+const writeFileCode = (file: string, content: string) =>
+  `require("node:fs").writeFileSync(${JSON.stringify(file)}, ${JSON.stringify(content)});`;
+const VERDICT_APPROVE = { decision: "approve", reasons: ["Looks right."], must_fix: [] };
+const SCORES = { spec_compliance: 8, correctness: 8, risk: 2, test_evidence: "none" };
+/** A valid judge decision over the labels A and B; `"none"` is the contract's "no acceptable candidate". */
+const judgeDecision = (winner: "A" | "B" | "none") =>
+  script(say(fence({ winner, ranking: winner === "B" ? ["B", "A"] : ["A", "B"], per_candidate: { A: SCORES, B: SCORES } })));
+const BASE_ITEM = { harness: "claude", model: "claude-sonnet-5-5", effort: "low" } as const;
+const readonlyItem = (id: string, extra: Partial<StoredPlanItem> = {}): StoredPlanItem =>
+  ({ ...BASE_ITEM, id, mode: "readonly", isolation: "shared", ...extra });
+const writeItem = (id: string, extra: Partial<StoredPlanItem> = {}): StoredPlanItem =>
+  ({ ...BASE_ITEM, id, mode: "write", isolation: "worktree", ...extra });
+const TOURNAMENT_REFUSED = { code: "TOURNAMENT_NOT_WINNER", retryable: false, safe_to_reroute: false } as const;
+const GATE_BLOCKED = { code: "INTEGRATION_GATE_BLOCKED", retryable: false, safe_to_reroute: false } as const;
+const RUNNER_TEST_MS = 30_000;
+
+describe("integration gates and tournament winners (runner)", () => {
+  let root: string;
+  let repo: string;
+  let runner: OrchestratorRunner;
+  let runners: OrchestratorRunner[];
+
+  function createAdapter(): CliAdapter {
+    return {
+      driver: "claude",
+      securityGuarantees: { readonly: "tool_allowlist", write: "unsandboxed" },
+      mapEffort: (effort) => effort,
+      async probe() { throw new Error("No live probe expected"); },
+      async buildInvocation(input) {
+        const at = input.prompt.lastIndexOf(SCRIPT_MARKER);
+        const code = at >= 0 ? input.prompt.slice(at + SCRIPT_MARKER.length) : input.prompt;
+        return { command: process.execPath, args: ["-e", code], stdin: "", nativeEffort: input.effort, tempFiles: [], warnings: [], outputMode: "buffered" };
+      },
+      createStreamParser() {
+        const text: string[] = [];
+        return {
+          pushLine(line) {
+            if (line) text.push(String(JSON.parse(line)));
+          },
+          finish(input) {
+            if (input.exitCode) return classifiedFailure("Mock", input, undefined, "NON_ZERO_EXIT");
+            return { ok: true, summary: text.join("\n") };
+          },
+          checkpoint: () => ({ tool_trail: [], turns: 0 }),
+        };
+      },
+    };
+  }
+
+  async function makeRunner(): Promise<OrchestratorRunner> {
+    const configPath = join(root, "override.toml");
+    await writeFile(configPath, "[defaults]\nallow_unsandboxed_write = true\nmax_timeout_sec = 6\n");
+    const adapter = createAdapter();
+    const created = new OrchestratorRunner({
+      configManager: new ConfigManager({ userPath: configPath }),
+      adapterRegistry: {
+        get: () => adapter,
+        async probeHarness() { throw new Error("No live probe expected"); },
+        getCachedHealth: (id, harness) => ({
+          harness: id, driver: harness.driver, enabled: true, installed: true, auth_status: "ready",
+          security_guarantees: { readonly: "os_sandbox", write: "os_sandbox" }, checked_at: new Date().toISOString(),
+        }),
+      },
+      runsDir: join(root, "runs"),
+      worktreesDir: join(root, "worktrees"),
+      locksDir: join(root, "locks"),
+      allowedCwdRoots: [root],
+      env: {},
+      terminateGraceMs: 80,
+      cliLimits: { home: join(root, "home"), cacheTtlMs: 0 },
+    });
+    runners.push(created);
+    return created;
+  }
+
+  /** A second runner on the same state: what a restarted server, or another MCP client's server, sees. */
+  async function restart(): Promise<void> {
+    await runner.shutdown();
+    runner = await makeRunner();
+  }
+
+  const ledgerFile = (planId: string) => join(root, "runs", "plans", `${planId}.json`);
+  const plansLedger = () => new PlanLedger(join(root, "runs", "plans"));
+  const deniedEvents = async (planId: string) =>
+    (await readPlanTimeline({ planId, plansDir: join(root, "runs", "plans") })).events.filter((event) => event.kind === "integration_denied");
+
+  /** Rewrites stored job records the way another version would have saved them; the restarted server reads the copies on disk. */
+  async function rewriteJobRecords(jobIds: readonly string[], change: (record: Record<string, unknown>) => void): Promise<void> {
+    await runner.shutdown();
+    for (const jobId of jobIds) {
+      const file = join(root, "runs", jobId, "meta.json");
+      const record = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+      change(record);
+      await writeFile(file, JSON.stringify(record));
+    }
+    runner = await makeRunner();
+  }
+
+  beforeEach(async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), "orch-integration-gates-")));
+    repo = join(root, "repo");
+    await mkdir(repo);
+    git(repo, "init", "-q", "--template=");
+    await writeFile(join(repo, "tracked.txt"), "one\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "--no-gpg-sign", "-qm", "Initial");
+    runners = [];
+    runner = await makeRunner();
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    try {
+      for (const created of runners) await created.shutdown();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  function reviewedPlan(planId: string): StoredPlan {
+    return {
+      plan_id: planId, cwd: repo, items: [
+        writeItem("author", { prompt: script(writeFileCode("feature.txt", "first\n") + say("built")) }),
+        writeItem("docs", { prompt: script(writeFileCode("docs.txt", "docs\n") + say("built")) }),
+        readonlyItem("review", { depends_on: ["author"], output: "verdict", prompt: script(say(fence(VERDICT_APPROVE))) }),
+      ],
+    };
+  }
+
+  /** A two-candidate tournament whose judges answer with the given labels (one entry per judge permutation). */
+  function tournamentPlan(planId: string, winners: ReadonlyArray<"A" | "B" | "none">): StoredPlan {
+    const candidates = ["pick@1", "pick@2"];
+    return {
+      plan_id: planId, cwd: repo, items: [
+        writeItem("pick@1", { tournament_group: "pick", candidate_index: 1, prompt: script(writeFileCode("answer.txt", "first\n") + say("one")) }),
+        writeItem("pick@2", { tournament_group: "pick", candidate_index: 2, prompt: script(writeFileCode("answer.txt", "second\n") + say("two")) }),
+        ...winners.map((winner, index) => readonlyItem(index === 0 ? "pick.judge" : `pick.judge#${index + 1}`, {
+          tournament_group: "pick", is_judge: true, judge_candidates: candidates, judge_permutation: index + 1, depends_on: candidates,
+          output: "judge", prompt: judgeDecision(winner),
+        })),
+      ],
+    };
+  }
+
+  /**
+   * Runs both candidates and every judge. Labels are assigned by the server (permutation 2 is the exact reverse of permutation
+   * 1), so who won is read back from the server-owned label map of the first judge, never assumed.
+   */
+  async function runTournament(planId: string, winners: ReadonlyArray<"A" | "B" | "none">, extra: Partial<StoredPlan> = {}) {
+    runner.savePlan({ ...tournamentPlan(planId, winners), ...extra });
+    const first = await runner.run({ plan_id: planId, subtask_id: "pick@1" });
+    const second = await runner.run({ plan_id: planId, subtask_id: "pick@2" });
+    expect([first.status, second.status]).toEqual(["completed", "completed"]);
+    const judges: JobRecord[] = [];
+    for (const [index] of winners.entries()) {
+      const judge = await runner.run({ plan_id: planId, subtask_id: index === 0 ? "pick.judge" : `pick.judge#${index + 1}` });
+      expect(judge).toMatchObject({ status: "completed", result: { contract: "valid" } });
+      judges.push(judge);
+    }
+    const labels = (await runner.getJudgeLabelMap(judges[0].job_id))!;
+    const labelled = (label: "A" | "B") => [first, second].find((job) => job.job_id === labels[label])!;
+    return { first, second, judges, labelA: labelled("A"), labelB: labelled("B") };
+  }
+
+  it("persists a version 1 integration_gates manifest for reviewed writers and tournament candidates", async () => {
+    runner.savePlan(reviewedPlan("gated"));
+    runner.savePlan(tournamentPlan("duel", ["A", "B"]));
+
+    expect((await runner.getPersistedPlan("gated"))?.integration_gates).toEqual({
+      version: 1,
+      by_writer: {
+        author: { required_reviews: ["review"], required_judges: [] },
+        docs: { required_reviews: [], required_judges: [] },
+      },
+    });
+    const candidateGates = { required_reviews: [], required_judges: ["pick.judge", "pick.judge#2"], tournament_group: "pick" };
+    const duel = (await runner.getPersistedPlan("duel"))!;
+    expect(duel.integration_gates).toEqual({ version: 1, by_writer: { "pick@1": candidateGates, "pick@2": candidateGates } });
+    // The manifest is on disk (a restarted server reads it back), and the same nodes always derive the same manifest.
+    expect((JSON.parse(await readFile(ledgerFile("duel"), "utf8")) as { integration_gates: unknown }).integration_gates).toEqual(duel.integration_gates);
+    expect(deriveIntegrationGates(duel.nodes, duel.node_order)).toEqual(duel.integration_gates);
+
+    // A ledger written before the manifest existed is gated by what its nodes derive; a persisted manifest only ever adds gates.
+    const { integration_gates: _manifest, ...legacy } = duel;
+    expect(effectiveIntegrationGates(legacy)).toEqual(duel.integration_gates);
+    const { "pick.judge#2": _dropped, ...withoutSecondJudge } = duel.nodes;
+    expect(effectiveIntegrationGates({ ...duel, nodes: withoutSecondJudge }).by_writer["pick@1"].required_judges)
+      .toEqual(["pick.judge", "pick.judge#2"]);
+  });
+
+  it("gates check, stage and apply on the required review and refuses once that gate node is gone", async () => {
+    const planId = "gated";
+    runner.savePlan(reviewedPlan(planId));
+    const author = await runner.run({ plan_id: planId, subtask_id: "author" });
+    // The review has not run: the existing, retryable dependency gate answers.
+    await expect(runner.integrate({ action: "check", job_ids: [author.job_id] })).rejects.toMatchObject({ code: "DEPENDENCY_PENDING", retryable: true });
+    await runner.run({ plan_id: planId, subtask_id: "review" });
+    expect(await runner.integrate({ action: "check", job_ids: [author.job_id] })).toMatchObject({ check: { ok: true } });
+    const staged = await runner.integrate({ action: "stage", job_ids: [author.job_id] });
+    expect(staged.stage).toMatchObject({ ok: true });
+
+    // The review node disappears from the ledger while the server-owned manifest still requires it.
+    const persisted = (await runner.getPersistedPlan(planId))!;
+    delete persisted.nodes.review;
+    persisted.node_order = persisted.node_order.filter((id) => id !== "review");
+    persisted.waves = persisted.waves.map((wave) => wave.filter((id) => id !== "review")).filter((wave) => wave.length > 0);
+    await plansLedger().savePlan(persisted);
+    await restart();
+
+    const blocked = { ...GATE_BLOCKED, details: { plan_id: planId, job_id: author.job_id, missing_gate: "review", reason: "gate_node_missing" } };
+    await expect(runner.integrate({ action: "check", job_ids: [author.job_id] })).rejects.toMatchObject(blocked);
+    await expect(runner.integrate({ action: "stage", job_ids: [author.job_id] })).rejects.toMatchObject(blocked);
+    await expect(runner.integrate({ action: "apply", integration_id: staged.integration_id })).rejects.toMatchObject(blocked);
+    await expect(stat(join(repo, "feature.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+  }, RUNNER_TEST_MS);
+
+  it("fails closed when the ledger of a plan it still expects is missing or unreadable", async () => {
+    const planId = "ledgerless";
+    runner.savePlan(reviewedPlan(planId));
+    const docs = await runner.run({ plan_id: planId, subtask_id: "docs" });
+    const staged = await runner.integrate({ action: "stage", job_ids: [docs.job_id] });
+    expect(staged.stage).toMatchObject({ ok: true });
+    await runner.getPersistedPlan(planId);
+
+    // Unreadable is never "absent": the gates cannot be checked, whoever asks.
+    await writeFile(ledgerFile(planId), "{ not json");
+    await restart();
+    await expect(runner.integrate({ action: "check", job_ids: [docs.job_id] })).rejects.toMatchObject({
+      ...GATE_BLOCKED, details: { plan_id: planId, job_id: docs.job_id, reason: "plan_ledger_unreadable" },
+    });
+    // Gone: the staged integration still names the plan, so its apply is refused as well.
+    await rm(ledgerFile(planId));
+    await expect(runner.integrate({ action: "apply", integration_id: staged.integration_id })).rejects.toMatchObject({
+      ...GATE_BLOCKED, details: { plan_id: planId, reason: "plan_ledger_missing" },
+    });
+    await expect(stat(join(repo, "docs.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+  }, RUNNER_TEST_MS);
+
+  it("integrates only the judged winner: a loser named by job_ids is TOURNAMENT_NOT_WINNER on check, stage and apply", async () => {
+    const planId = "single-judge";
+    const { judges, labelA: winner, labelB: loser } = await runTournament(planId, ["A"]);
+    expect((await runner.getJudgeLabelMap(judges[0].job_id))?.A).toBe(winner.job_id);
+
+    const refused = {
+      ...TOURNAMENT_REFUSED,
+      details: { plan_id: planId, job_id: loser.job_id, tournament_group: "pick", reason: "not_winner", winner_job_ids: [winner.job_id] },
+    };
+    await expect(runner.integrate({ action: "check", job_ids: [loser.job_id] })).rejects.toMatchObject(refused);
+    await expect(runner.integrate({ action: "stage", job_ids: [loser.job_id] })).rejects.toMatchObject(refused);
+    // Winner and loser together are refused as a whole, and neither is proposed by default.
+    await expect(runner.integrate({ action: "check", job_ids: [winner.job_id, loser.job_id] })).rejects.toMatchObject(TOURNAMENT_REFUSED);
+    await expect(runner.integrate({ action: "check", plan_id: planId })).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+    expect(await runner.integrate({ action: "check", job_ids: [winner.job_id] })).toMatchObject({ job_ids: [winner.job_id], check: { ok: true } });
+    const staged = await runner.integrate({ action: "stage", job_ids: [winner.job_id] });
+    expect(staged.stage).toMatchObject({ ok: true });
+    await restart();
+    const applied = await runner.integrate({ action: "apply", integration_id: staged.integration_id });
+    expect(applied.apply).toMatchObject({ applied: true, changed_files: ["answer.txt"] });
+    expect(await readFile(join(repo, "answer.txt"), "utf8")).toBe(winner.subtask_id === "pick@1" ? "first\n" : "second\n");
+  }, RUNNER_TEST_MS);
+
+  it("refuses every candidate when the judge chose no winner or has not decided yet", async () => {
+    const planId = "no-winner";
+    runner.savePlan(tournamentPlan(planId, ["none"]));
+    const first = await runner.run({ plan_id: planId, subtask_id: "pick@1" });
+    const second = await runner.run({ plan_id: planId, subtask_id: "pick@2" });
+    // Before the judge ran nothing proves a winner.
+    await expect(runner.integrate({ action: "check", job_ids: [first.job_id] })).rejects.toMatchObject({
+      ...TOURNAMENT_REFUSED, details: { reason: "judge_unresolved", judge: "pick.judge" },
+    });
+    const judge = await runner.run({ plan_id: planId, subtask_id: "pick.judge" });
+    expect(judge).toMatchObject({ status: "completed", result: { contract: "valid", structured: { winner: "none" } } });
+    for (const job of [first, second]) {
+      for (const action of ["check", "stage"] as const) {
+        await expect(runner.integrate({ action, job_ids: [job.job_id] })).rejects.toMatchObject({
+          ...TOURNAMENT_REFUSED, details: { job_id: job.job_id, reason: "no_winner", judge: "pick.judge" },
+        });
+      }
+    }
+  }, RUNNER_TEST_MS);
+
+  it("refuses both candidates when two judge permutations disagree", async () => {
+    const planId = "split";
+    // Permutation 2 reverses the labels, so two judges answering "A" name two different candidates.
+    const { first, second, judges } = await runTournament(planId, ["A", "A"]);
+    const [mapOne, mapTwo] = await Promise.all(judges.map((judge) => runner.getJudgeLabelMap(judge.job_id)));
+    expect(mapOne?.A).not.toBe(mapTwo?.A);
+    for (const job of [first, second]) {
+      await expect(runner.integrate({ action: "stage", job_ids: [job.job_id] })).rejects.toMatchObject({
+        ...TOURNAMENT_REFUSED,
+        details: { job_id: job.job_id, reason: "judges_disagree", winner_job_ids: expect.arrayContaining([first.job_id, second.job_id]) },
+      });
+    }
+    await expect(runner.integrate({ action: "check", job_ids: [first.job_id] })).rejects.toMatchObject(TOURNAMENT_REFUSED);
+  }, RUNNER_TEST_MS);
+
+  it("passes check, stage and apply for the unanimous winner of two permutations, and a single open judge blocks it", async () => {
+    const planId = "unanimous";
+    runner.savePlan(tournamentPlan(planId, ["A", "B"]));
+    const first = await runner.run({ plan_id: planId, subtask_id: "pick@1" });
+    const second = await runner.run({ plan_id: planId, subtask_id: "pick@2" });
+    const judgeOne = await runner.run({ plan_id: planId, subtask_id: "pick.judge" });
+    const winnerId = (await runner.getJudgeLabelMap(judgeOne.job_id))!.A;
+    const winner = [first, second].find((job) => job.job_id === winnerId)!;
+    const loser = [first, second].find((job) => job.job_id !== winnerId)!;
+    // One of two required judges is not enough, even though it already named this candidate.
+    await expect(runner.integrate({ action: "check", job_ids: [winner.job_id] })).rejects.toMatchObject({
+      ...TOURNAMENT_REFUSED, details: { reason: "judge_unresolved", judge: "pick.judge#2" },
+    });
+    const judgeTwo = await runner.run({ plan_id: planId, subtask_id: "pick.judge#2" });
+    expect((await runner.getJudgeLabelMap(judgeTwo.job_id))!.B).toBe(winnerId);
+
+    // The decision is bound to the digest and commit each judge was shown.
+    const judgeState = (await runner.getPersistedPlan(planId))!.nodes["pick.judge#2"].state;
+    expect(judgeState.reviewed_upstream?.[winner.subtask_id!]).toMatchObject({
+      job_id: winner.job_id, result_commit: winner.worktree?.result_commit, artifact_fingerprint: winner.worktree?.artifact_digest,
+    });
+    await expect(runner.integrate({ action: "check", job_ids: [loser.job_id] })).rejects.toMatchObject({
+      ...TOURNAMENT_REFUSED, details: { reason: "not_winner", winner_job_ids: [winnerId] },
+    });
+    expect(await runner.integrate({ action: "check", job_ids: [winner.job_id] })).toMatchObject({ check: { ok: true } });
+    const staged = await runner.integrate({ action: "stage", job_ids: [winner.job_id] });
+    expect(staged.stage).toMatchObject({ ok: true });
+    const applied = await runner.integrate({ action: "apply", integration_id: staged.integration_id });
+    expect(applied.apply).toMatchObject({ applied: true, changed_files: ["answer.txt"] });
+    expect(await readFile(join(repo, "answer.txt"), "utf8")).toBe(winner.subtask_id === "pick@1" ? "first\n" : "second\n");
+  }, RUNNER_TEST_MS);
+
+  it.each([
+    ["a judge that decided again for the other candidate", "judges_disagree"],
+    ["a label map that is gone", "label_unmapped"],
+    ["a judge decision bound to another digest than the winner's", "judge_unresolved"],
+  ] as const)("re-checks a staged winner at apply and refuses on %s", async (change, reason) => {
+    const planId = "stale-stage";
+    const { judges, labelA: winner } = await runTournament(planId, ["A", "B"]);
+    const staged = await runner.integrate({ action: "stage", job_ids: [winner.job_id] });
+    expect(staged.stage).toMatchObject({ ok: true });
+
+    if (change === "a judge that decided again for the other candidate") {
+      const again = await runner.run({ plan_id: planId, subtask_id: "pick.judge#2", prompt: judgeDecision("A") });
+      expect(again).toMatchObject({ status: "completed", result: { contract: "valid", structured: { winner: "A" } } });
+    } else if (change === "a label map that is gone") {
+      await rm(join(root, "runs", "plans", ".judge-maps", `${judges[1].job_id}.json`));
+    } else {
+      // The judge is recorded as having seen another artifact: its decision is stale and cannot be tied to what is being applied.
+      const persisted = (await runner.getPersistedPlan(planId))!;
+      persisted.nodes["pick.judge"].state.reviewed_upstream![winner.subtask_id!].artifact_fingerprint = "0".repeat(64);
+      await plansLedger().savePlan(persisted);
+    }
+    await restart();
+
+    const refused = { ...TOURNAMENT_REFUSED, details: { plan_id: planId, job_id: winner.job_id, reason } };
+    await expect(runner.integrate({ action: "apply", integration_id: staged.integration_id })).rejects.toMatchObject(refused);
+    await expect(runner.integrate({ action: "check", job_ids: [winner.job_id] })).rejects.toMatchObject(refused);
+    await expect(stat(join(repo, "answer.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+  }, RUNNER_TEST_MS);
+
+  it("keeps a continuation of a tournament candidate that candidate's attempt, so continuing the loser never gets around the judge", async () => {
+    const planId = "cont-loser";
+    const { labelA: winner, labelB: loser } = await runTournament(planId, ["A"], { context_id: "task-7" });
+    expect(await runner.integrate({ action: "check", job_ids: [winner.job_id] })).toMatchObject({ check: { ok: true } });
+
+    const more = script(writeFileCode("answer.txt", "revised\n") + say("more"));
+    // With and without naming the task the plan belongs to: the continuation is the losing node's next attempt, in its worktree.
+    const continuations: JobRecord[] = [];
+    for (const call of [{}, { context_id: "task-7" }]) {
+      const continued = await runner.run({ continue_from_job_id: loser.job_id, prompt: more, ...call });
+      expect(continued, JSON.stringify(call)).toMatchObject({
+        status: "completed", plan_id: planId, subtask_id: loser.subtask_id, integration_gated: true, worktree: { path: loser.worktree!.path },
+      });
+      continuations.push(continued);
+      for (const action of ["check", "stage"] as const) {
+        await expect(runner.integrate({ action, job_ids: [continued.job_id] }), action).rejects.toMatchObject({
+          ...TOURNAMENT_REFUSED, details: { plan_id: planId, job_id: continued.job_id, tournament_group: "pick" },
+        });
+      }
+    }
+    await expect(stat(join(repo, "answer.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+    // Each refused stage is a decision of the plan and is journaled; a check only asks and leaves no event.
+    const denied = await deniedEvents(planId);
+    expect(denied.map((event) => event.job_id)).toEqual(continuations.map((job) => job.job_id));
+    expect(denied[0]).toMatchObject({ error_code: "TOURNAMENT_NOT_WINNER", subtask_id: loser.subtask_id });
+  }, RUNNER_TEST_MS);
+
+  /** A review-gated plan and an ungated one of the same task, so a job of the first can be continued under the second. */
+  function saveGatedAndUngatedPlans(gatedPlanId: string, ungatedPlanId: string): void {
+    runner.savePlan({ ...reviewedPlan(gatedPlanId), context_id: "task-9" });
+    runner.savePlan({
+      plan_id: ungatedPlanId, cwd: repo, context_id: "task-9",
+      items: [writeItem("free", { prompt: script(writeFileCode("free.txt", "free\n") + say("built")) })],
+    });
+  }
+  const MORE_WORK = script(writeFileCode("feature.txt", "second\n") + say("more"));
+
+  it("gates a same-worktree continuation under an ungated plan or node on the review of the job it continues", async () => {
+    const planId = "origin-gated";
+    saveGatedAndUngatedPlans(planId, "origin-free");
+    const author = await runner.run({ plan_id: planId, subtask_id: "author" });
+    const pending = { code: "DEPENDENCY_PENDING", retryable: true } as const;
+    // The original writer is refused: its required review has not run.
+    await expect(runner.integrate({ action: "check", job_ids: [author.job_id] })).rejects.toMatchObject(pending);
+
+    const origin = { plan_id: planId, subtask_id: "author", job_id: author.job_id };
+    // Continued in the author's worktree under another, ungated plan, and under an ungated node of the same plan.
+    const elsewhere = await runner.run({ plan_id: "origin-free", subtask_id: "free", continue_from_job_id: author.job_id, prompt: MORE_WORK });
+    expect(elsewhere).toMatchObject({
+      status: "completed", plan_id: "origin-free", subtask_id: "free", integration_gated: false, continued_from: author.job_id,
+      worktree: { path: author.worktree!.path }, origin_gate_targets: [origin],
+    });
+    const sibling = await runner.run({ plan_id: planId, subtask_id: "docs", continue_from_job_id: author.job_id, prompt: MORE_WORK });
+    expect(sibling).toMatchObject({
+      status: "completed", plan_id: planId, subtask_id: "docs", integration_gated: false,
+      worktree: { path: author.worktree!.path }, origin_gate_targets: [origin],
+    });
+    // A continuation of its own node inherits nothing: that node's gates decide it.
+    const sameNode = await runner.run({ continue_from_job_id: sibling.job_id, prompt: MORE_WORK });
+    expect(sameNode).toMatchObject({ plan_id: planId, subtask_id: "docs", origin_gate_targets: [origin] });
+
+    for (const continued of [elsewhere, sibling]) {
+      const refused = {
+        ...pending,
+        details: { job_id: continued.job_id, inherited_gate: true, origin_job_id: author.job_id, origin_plan_id: planId, origin_subtask_id: "author" },
+      };
+      for (const action of ["check", "stage"] as const) {
+        await expect(runner.integrate({ action, job_ids: [continued.job_id] }), `${continued.subtask_id} ${action}`).rejects.toMatchObject(refused);
+      }
+    }
+    // The refused stage of the ungated plan is journaled there, against the candidate that was named.
+    expect(await deniedEvents("origin-free")).toMatchObject([{ error_code: "DEPENDENCY_PENDING", job_id: elsewhere.job_id, subtask_id: "free" }]);
+
+    // Negative control: once the review approved the job they continue, the inherited gate no longer blocks the continuation.
+    await runner.run({ plan_id: planId, subtask_id: "review" });
+    expect(await runner.integrate({ action: "check", job_ids: [elsewhere.job_id] })).toMatchObject({ check: { ok: true } });
+    const staged = await runner.integrate({ action: "stage", job_ids: [elsewhere.job_id] });
+    expect(staged.stage).toMatchObject({ ok: true });
+
+    // The inherited gate is judged again at apply: the review node is gone from the plan the stage never named.
+    const persisted = (await runner.getPersistedPlan(planId))!;
+    delete persisted.nodes.review;
+    persisted.node_order = persisted.node_order.filter((id) => id !== "review");
+    persisted.waves = persisted.waves.map((wave) => wave.filter((id) => id !== "review")).filter((wave) => wave.length > 0);
+    await plansLedger().savePlan(persisted);
+    await restart();
+    await expect(runner.integrate({ action: "apply", integration_id: staged.integration_id })).rejects.toMatchObject({
+      ...GATE_BLOCKED, details: { job_id: elsewhere.job_id, inherited_gate: true, origin_job_id: author.job_id, missing_gate: "review", reason: "gate_node_missing" },
+    });
+    await expect(stat(join(repo, "feature.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+  }, RUNNER_TEST_MS);
+
+  it("fails closed when the provenance of a continuation cannot be read, and rebuilds it for a record saved without it", async () => {
+    const planId = "origin-lost";
+    saveGatedAndUngatedPlans(planId, "origin-lost-free");
+    const author = await runner.run({ plan_id: planId, subtask_id: "author" });
+    const continued = await runner.run({ plan_id: "origin-lost-free", subtask_id: "free", continue_from_job_id: author.job_id, prompt: MORE_WORK });
+    expect(continued).toMatchObject({ status: "completed", worktree: { path: author.worktree!.path } });
+    const recordedTargets = continued.origin_gate_targets;
+    const check = () => runner.integrate({ action: "check", job_ids: [continued.job_id] });
+
+    // A record saved before the origin was persisted: the chain it continues is walked, and the unmet review still refuses it.
+    await rewriteJobRecords([continued.job_id], (record) => { delete record.origin_gate_targets; });
+    await expect(check()).rejects.toMatchObject({
+      code: "DEPENDENCY_PENDING", retryable: true, details: { job_id: continued.job_id, inherited_gate: true, origin_job_id: author.job_id },
+    });
+
+    // The job it continues can no longer be read: the gates of the work it carries cannot be checked, so nothing passes.
+    await rm(join(root, "runs", author.job_id, "meta.json"));
+    const unavailable = { ...GATE_BLOCKED, details: { job_id: continued.job_id, continued_job_id: author.job_id, reason: "origin_provenance_unavailable" } };
+    await expect(check()).rejects.toMatchObject(unavailable);
+    await expect(runner.integrate({ action: "stage", job_ids: [continued.job_id] })).rejects.toMatchObject(unavailable);
+    // The same holds for the origin the record itself names, and for a record whose origin list is not what the server writes.
+    await rewriteJobRecords([continued.job_id], (record) => { record.origin_gate_targets = recordedTargets; });
+    await expect(check()).rejects.toMatchObject({ ...unavailable, details: { ...unavailable.details, origin_job_id: author.job_id, origin_plan_id: planId } });
+    await rewriteJobRecords([continued.job_id], (record) => { record.origin_gate_targets = [{ plan_id: planId }]; });
+    await expect(check()).rejects.toMatchObject(unavailable);
+    await expect(stat(join(repo, "feature.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+  }, RUNNER_TEST_MS);
+
+  it("refuses a plan job that names no node instead of skipping its gates, and gates it through the job it continues", async () => {
+    const planId = "nameless";
+    runner.savePlan(reviewedPlan(planId));
+    const author = await runner.run({ plan_id: planId, subtask_id: "author" });
+    const continued = await runner.run({ continue_from_job_id: author.job_id, prompt: script(writeFileCode("feature.txt", "second\n") + say("more")) });
+    expect(continued).toMatchObject({ status: "completed", plan_id: planId, subtask_id: "author" });
+    runner.savePlan({ plan_id: "solo", cwd: repo, items: [writeItem("only", { prompt: script(writeFileCode("solo.txt", "solo\n") + say("built")) })] });
+    const only = await runner.run({ plan_id: "solo", subtask_id: "only" });
+    const withoutSubtask = (record: Record<string, unknown>) => { delete record.subtask_id; };
+
+    // A record saved before continuations kept their node: it is the attempt of the job it continues, whose review never ran.
+    await rewriteJobRecords([continued.job_id, only.job_id], withoutSubtask);
+    await expect(runner.integrate({ action: "check", job_ids: [continued.job_id] })).rejects.toMatchObject({ code: "DEPENDENCY_PENDING", retryable: true });
+    // Negative control: in a plan of one node there is nothing to tell apart, so the nameless job is that node's.
+    expect(await runner.integrate({ action: "check", job_ids: [only.job_id] })).toMatchObject({ check: { ok: true } });
+
+    // No job in the chain names a node any more: which review gates it cannot be told, and it is not waved through.
+    await rewriteJobRecords([author.job_id], withoutSubtask);
+    for (const job of [author, continued]) {
+      const blocked = { ...GATE_BLOCKED, details: { plan_id: planId, job_id: job.job_id, reason: "subtask_unidentified" } };
+      await expect(runner.integrate({ action: "check", job_ids: [job.job_id] })).rejects.toMatchObject(blocked);
+      await expect(runner.integrate({ action: "stage", job_ids: [job.job_id] })).rejects.toMatchObject(blocked);
+    }
+    expect(await deniedEvents(planId)).toMatchObject([author, continued].map((job) => ({
+      error_code: "INTEGRATION_GATE_BLOCKED", reason: "subtask_unidentified", job_id: job.job_id,
+    })));
+    expect(await deniedEvents("solo")).toEqual([]);
+  }, RUNNER_TEST_MS);
+
+  it("reads the plan ledger again when it gates: one that turned unreadable since the call loaded it refuses, never the earlier copy", async () => {
+    const planId = "mid-call";
+    runner.savePlan(reviewedPlan(planId));
+    const docs = await runner.run({ plan_id: planId, subtask_id: "docs" });
+    await runner.getPersistedPlan(planId);
+    const ledgerText = await readFile(ledgerFile(planId), "utf8");
+    const check = () => runner.integrate({ action: "check", plan_id: planId, job_ids: [docs.job_id] });
+
+    // The call has loaded the plan and is claiming the candidates' lineages when the ledger on disk becomes unreadable.
+    const claim = LineageLedger.prototype.acquireIntegrationClaim;
+    const corrupted = vi.spyOn(LineageLedger.prototype, "acquireIntegrationClaim")
+      .mockImplementationOnce(async function (this: LineageLedger, ...args: Parameters<typeof claim>) {
+        await writeFile(ledgerFile(planId), "{ not json");
+        return claim.apply(this, args);
+      });
+    await expect(check()).rejects.toMatchObject({
+      ...GATE_BLOCKED, details: { plan_id: planId, job_id: docs.job_id, reason: "plan_ledger_unreadable" },
+    });
+    expect(corrupted).toHaveBeenCalledTimes(1);
+
+    // Negative control: the same call passes once the ledger can be read again.
+    await writeFile(ledgerFile(planId), ledgerText);
+    expect(await check()).toMatchObject({ check: { ok: true } });
+  }, RUNNER_TEST_MS);
+
+  it("never takes an ungoverned plan as proof that no gate bound a candidate once its ledger is gone or unreadable", async () => {
+    const planId = "aged-out";
+    runner.savePlan(reviewedPlan(planId));
+    const author = await runner.run({ plan_id: planId, subtask_id: "author" });
+    const docs = await runner.run({ plan_id: planId, subtask_id: "docs" });
+    await runner.run({ plan_id: planId, subtask_id: "review" });
+    const { labelA: winner } = await runTournament("aged-duel", ["A"]);
+    // None of the plans has a budget, so every job is ungoverned; whether a gate binds its result is recorded separately.
+    expect(author).toMatchObject({ plan_governed: false, integration_gated: true });
+    expect(docs).toMatchObject({ plan_governed: false, integration_gated: false });
+    expect(winner).toMatchObject({ plan_governed: false, integration_gated: true });
+    const checkOf = (job: JobRecord) => runner.integrate({ action: "check", job_ids: [job.job_id] });
+    for (const job of [author, docs, winner]) expect(await checkOf(job)).toMatchObject({ check: { ok: true } });
+
+    // The ledger turns unreadable under the running server: the plan it loaded earlier never stands in for the one on disk.
+    await runner.getPersistedPlan(planId);
+    const ledgerText = await readFile(ledgerFile(planId), "utf8");
+    await writeFile(ledgerFile(planId), "{ not json");
+    for (const job of [author, docs]) {
+      await expect(checkOf(job)).rejects.toMatchObject({
+        ...GATE_BLOCKED, details: { plan_id: planId, job_id: job.job_id, reason: "plan_ledger_unreadable" },
+      });
+    }
+    await writeFile(ledgerFile(planId), ledgerText);
+    expect(await checkOf(author)).toMatchObject({ check: { ok: true } });
+
+    // Both ledgers age out and the server restarts: no request, stage or process names the plans any more.
+    await rm(ledgerFile(planId));
+    await rm(ledgerFile("aged-duel"));
+    await restart();
+    for (const [job, ownPlan] of [[author, planId], [winner, "aged-duel"]] as const) {
+      for (const action of ["check", "stage"] as const) {
+        await expect(runner.integrate({ action, job_ids: [job.job_id] }), `${ownPlan} ${action}`).rejects.toMatchObject({
+          ...GATE_BLOCKED, details: { plan_id: ownPlan, job_id: job.job_id, reason: "plan_ledger_missing" },
+        });
+      }
+    }
+    // Negative control: the job recorded as bound by no gate is still integrable.
+    expect(await checkOf(docs)).toMatchObject({ check: { ok: true } });
+    // A record that does not say (saved by an older version) proves nothing and fails closed like the gated ones.
+    await rewriteJobRecords([docs.job_id], (record) => { delete record.integration_gated; });
+    await expect(checkOf(docs)).rejects.toMatchObject({ ...GATE_BLOCKED, details: { plan_id: planId, job_id: docs.job_id, reason: "plan_ledger_missing" } });
+  }, RUNNER_TEST_MS);
 });

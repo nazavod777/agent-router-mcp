@@ -790,7 +790,8 @@ describe("Claude write-mode Edit/Write hint", () => {
       ["--input-format", "stream-json", "--name", "--input-format=text"],
       ["--input-format", "stream-json", "-n", "--input-format=text"],
       ["--input-format", "stream-json", "--debug-file", "--input-format=text"],
-      ["--input-format", "stream-json", "--fallback-model", "--input-format", "text"],
+      // (Not --fallback-model: a fallback model other than the admitted one is refused as a route change before this parser matters.)
+      ["--input-format", "stream-json", "--json-schema", "--input-format", "text"],
       ["--input-format", "stream-json", "--betas", "--input-format=text", "beta-two"],
     ]) {
       const invocation = await adapter().buildInvocation(input("write", undefined, extraArgs, prompt));

@@ -14,7 +14,7 @@ locale = "en"              # "en" (default) or "ru"
 max_concurrency = 2        # parallel jobs (positive integer)
 default_timeout_sec = 600  # explicit override below the 900s default (max_timeout_sec defaults to 3600)
 
-# Disable a harness you do not use. Presets that point at it fall back to
-# an installed, enabled alternative during orch_plan_preview.
+# Disable a harness you do not use. Its models leave the pool, so
+# orch_plan_preview routes to the enabled, installed harnesses instead.
 [harnesses.kiro]
 enabled = false

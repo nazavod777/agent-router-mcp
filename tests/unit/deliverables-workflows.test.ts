@@ -7,6 +7,7 @@ import {
 import { expandWorkflow, type WorkflowDeliverable, type WorkflowSpec } from "../../src/planner/workflows.js";
 import type { RuntimeDegradation } from "../../src/runtime/runner.js";
 import { inferVendorFamily, resolveRoleId } from "../../src/roles/registry.js";
+import { buildPersistedPlanRecord } from "../../src/runtime/plan-ledger.js";
 
 const CATALOG_PATH = join(import.meta.dirname, "../../defaults/catalog.toml");
 const MISSING_USER_PATH = join(import.meta.dirname, "__no_user_config__.toml");
@@ -36,6 +37,13 @@ function vendorOf(model: string): string {
   const card = config.models[model];
   const harness = config.harnesses[card.harness];
   return inferVendorFamily(card, harness.driver, harness.default_upstream_provider);
+}
+
+/** What the model pool alone picks for one role on the default catalog (no routes, no overrides). */
+function poolPick(role: string): { harness: string; model: string; effort?: string } {
+  const [picked] = preview({ subtasks: [{ id: "probe", title: "Probe", task_type: role }] }).items;
+  expect(picked.selection_source).toBe("pool");
+  return picked;
 }
 
 const item = (plan: PlanPreviewResult, id: string) => {
@@ -169,7 +177,7 @@ describe("peer diagnostics raise no false positives", () => {
       { id: "a", title: "A", task_type: "architecture" },
       { id: "b", title: "B", task_type: "architecture" },
     ] });
-    expect(plan.items.every((entry) => entry.selection_source === "catalog_match" && entry.harness !== "claude")).toBe(true);
+    expect(plan.items.every((entry) => entry.selection_source === "pool" && entry.harness !== "claude")).toBe(true);
     expect(peerWarnings(plan)).toEqual([]);
   });
 });
@@ -437,22 +445,25 @@ describe("per-edge review independence", () => {
     expect(codeReview.warnings.join("\n")).not.toMatch(/self-review/);
   });
 
-  it("routes a generated deliverables review away from its producer's vendor even when the preset would not", () => {
-    const sameVendorConfig = loadConfig();
-    sameVendorConfig.presets.balanced.roles.second_opinion = { harness: "pi", model: "pi-gemini-4-argon", effort: "high" };
-    const plan = buildPlanPreview({ config: sameVendorConfig, workflow: { kind: "research_review", deliverables: MONITORS.slice(0, 2) } });
+  it("routes a generated deliverables review away from its producer's vendor even when the pool would pick the same one", () => {
+    // The pool's own second_opinion pick is the model the research routes pin, so only the generated per-edge independence can separate them.
+    const producer = poolPick("second_opinion");
+    const researchRoute = { research: { harness: producer.harness, model: producer.model, effort: "high" } };
+    const plan = buildPlanPreview({ config, routes: researchRoute, workflow: { kind: "research_review", deliverables: MONITORS.slice(0, 2) } });
     for (const id of ["m1", "m2"]) {
       const research = item(plan, `${id}.research`);
       const verify = item(plan, `${id}.verify`);
-      expect(vendorOf(research.model)).toBe("google");
-      expect(vendorOf(verify.model)).not.toBe("google");
+      expect(research).toMatchObject({ model: producer.model, selection_source: "route" });
+      expect(verify.selection_source).toBe("pool");
+      expect(vendorOf(verify.model)).not.toBe(vendorOf(producer.model));
       expect(verify.warnings.join("\n")).not.toMatch(/self-review/);
     }
-    expect(vendorOf(item(plan, "coherence").model)).not.toBe("google");
-    // The plain workflow keeps its preset routing and flags the self-review instead.
-    const plain = buildPlanPreview({ config: sameVendorConfig, workflow: { kind: "research_review" } });
-    expect(item(plain, "verify").model).toBe("pi-gemini-4-argon");
-    expect(item(plain, "verify").warnings).toContainEqual(expect.stringMatching(/^self-review — same vendor \(google\)/));
+    expect(vendorOf(item(plan, "coherence").model)).not.toBe(vendorOf(producer.model));
+    // Two explicit routes on one vendor are honored, and the plain workflow flags the self-review instead of rerouting.
+    const bothRoutes = { ...researchRoute, second_opinion: { ...researchRoute.research } };
+    const plain = buildPlanPreview({ config, routes: bothRoutes, workflow: { kind: "research_review" } });
+    expect(item(plain, "verify")).toMatchObject({ model: producer.model, selection_source: "route" });
+    expect(item(plain, "verify").warnings).toContainEqual(expect.stringMatching(/^self-review — same vendor \(/));
   });
 });
 
@@ -461,7 +472,7 @@ describe("role aliases", () => {
     expect(resolveRoleId("coherence")).toBe("second_opinion");
     expect(resolveRoleId("Synthesis")).toBe("second_opinion");
     const plan = preview({ subtasks: [{ id: "c", title: "C", task_type: "coherence" }] });
-    expect(plan.items[0].model).toBe(config.presets.balanced.roles.second_opinion.model);
+    expect(plan.items[0].model).toBe(poolPick("second_opinion").model);
   });
 });
 
@@ -505,8 +516,8 @@ describe("stage-1 review fixes", () => {
     const coherence = item(plan, "coherence");
     const verifierVendors = new Set(["m1", "m2", "m3"].map((id) => vendorOf(item(plan, `${id}.verify`).model)));
     const researcherVendors = new Set(["m1", "m2", "m3"].map((id) => vendorOf(item(plan, `${id}.research`).model)));
-    // The preset sends second_opinion (verify and coherence) to one model, so the old routing put coherence on the verifiers' vendor.
-    expect(item(plan, "m1.verify").model).toBe(config.presets.balanced.roles.second_opinion.model);
+    // The pool sends second_opinion (verify and coherence) to one model, so un-nudged routing would put coherence on the verifiers' vendor.
+    expect(item(plan, "m1.verify").model).toBe(poolPick("second_opinion").model);
     expect(verifierVendors.has(vendorOf(coherence.model))).toBe(false);
     expect(researcherVendors.has(vendorOf(coherence.model))).toBe(false);
     expect(coherence.warnings.join("\n")).not.toMatch(/self-review|independence unverified/);
@@ -563,8 +574,9 @@ describe("stage-1 review fixes", () => {
   });
 
   describe("M4: peer_route_skew only when the override caused the split", () => {
-    const researchModel = config.presets.balanced.roles.research.model;
-    const otherEffort = config.models[researchModel].efforts.find((effort) => effort !== config.presets.balanced.roles.research.effort)!;
+    const researchPick = poolPick("research");
+    const researchModel = researchPick.model;
+    const otherEffort = config.models[researchModel].efforts.find((effort) => effort !== researchPick.effort)!;
     const peers = (override: PlanSubtaskInput["override"]): PlanSubtaskInput[] => [
       { id: "logs", title: "Read logs", task_type: "research", requires: { shell: "readonly" } },
       { id: "docs", title: "Read docs", task_type: "research", override },
@@ -574,7 +586,7 @@ describe("stage-1 review fixes", () => {
 
     it.each([
       ["effort-only override", { effort: otherEffort }],
-      ["redundant pin of the preset model", { model: researchModel }],
+      ["redundant pin of the pool's model", { model: researchModel }],
     ])("%s next to a requires-driven split raises nothing", (_name, override) => {
       const plan = preview({ cwd: "/tmp", subtasks: peers(override) });
       expect(item(plan, "docs").selection_source).toBe("override");
@@ -929,14 +941,14 @@ describe("stage-3 review fixes: peer diagnostics scale, share one baseline and r
   });
 
   it("peer_route_skew reports one warning per unpinned baseline, never one warning merging two baselines", () => {
-    const researchModel = config.presets.balanced.roles.research.model;
+    const researchModel = poolPick("research").model;
     const plan = preview({ cwd: "/tmp", subtasks: [
       { id: "logs_a", title: "Read logs A", task_type: "research", requires: { shell: "readonly" }, override: { model: "claude-opus-5-5" } },
       { id: "logs_b", title: "Read logs B", task_type: "research", requires: { shell: "readonly" } },
       { id: "docs_a", title: "Read docs A", task_type: "research", override: { model: "claude-opus-5-5" } },
       { id: "docs_b", title: "Read docs B", task_type: "research" },
     ] });
-    // Two baselines: the requires rows route away from the preset model, the plain rows stay on it.
+    // Two baselines: the requires rows route away from the pool's plain pick, the plain rows stay on it.
     expect(item(plan, "docs_b").model).toBe(researchModel);
     expect(item(plan, "logs_b").model).not.toBe(researchModel);
     expect(item(plan, "logs_b").model).not.toBe("claude-opus-5-5");
@@ -1028,6 +1040,48 @@ describe("stage-3 review fixes: unified stage prompts list each acceptance crite
     for (const id of ["verify", "coherence"]) {
       expect(item(plan, id).prompt, id).toContain(`[... cut; ${ENTRY_HAS_FULL_REQUEST}]`);
       expect(item(plan, id).prompt, id).not.toContain(LIMIT_CUT_NOTE);
+    }
+  });
+});
+
+describe("peer parity across deliverables", () => {
+  const stages = (plan: PlanPreviewResult, stage: "research" | "verify") =>
+    plan.items.filter((entry) => entry.id.endsWith(`.${stage}`));
+  const routeOf = (entry: { harness: string; model: string; effort: string }) => `${entry.harness}/${entry.model}@${entry.effort}`;
+
+  it("routes every peer deliverable's stage through one pool pick and persists the shared peer_group", () => {
+    const plan = preview({ workflow: { kind: "research_review", deliverables: MONITORS } });
+    for (const stage of ["research", "verify"] as const) {
+      const rows = stages(plan, stage);
+      expect(rows).toHaveLength(MONITORS.length);
+      expect(new Set(rows.map(routeOf)).size, stage).toBe(1);
+      expect(rows.every((entry) => entry.selection_source === "pool" && entry.peer_group === stage), stage).toBe(true);
+    }
+    expect(item(plan, "coherence").peer_group).toBeUndefined();
+    expect(peerWarnings(plan)).toEqual([]);
+    const record = buildPersistedPlanRecord(plan);
+    expect(Object.values(record.nodes).map((node) => [node.id, node.peer_group])).toEqual(plan.items.map((entry) => [entry.id, entry.peer_group]));
+  });
+
+  it("holds the same parity when routes[role] pins the stages, recorded as route selections", () => {
+    const routes = { research: { model: "claude-opus-5-5", effort: "high" }, second_opinion: { model: "gpt-6.2-sol" } };
+    const plan = preview({ routes, workflow: { kind: "research_review", deliverables: MONITORS } });
+    for (const [stage, model] of [["research", "claude-opus-5-5"], ["verify", "gpt-6.2-sol"]] as const) {
+      const rows = stages(plan, stage);
+      expect(new Set(rows.map(routeOf)).size, stage).toBe(1);
+      expect(rows.every((entry) => entry.model === model && entry.selection_source === "route" && entry.peer_group === stage), stage).toBe(true);
+    }
+    expect(peerWarnings(plan)).toEqual([]);
+  });
+
+  it("still refuses a per-deliverable harness, model, effort or override, whatever routes say", () => {
+    const routes = { research: { model: "claude-opus-5-5" } };
+    for (const key of ["harness", "model", "effort", "override"] as const) {
+      const value = key === "override" ? { model: "gpt-6.2-sol" } : key === "effort" ? "low" : key === "harness" ? "codex" : "gpt-6.2-sol";
+      const error = planError(() => preview({ routes, workflow: { kind: "research_review", deliverables: [{ ...MONITORS[0], [key]: value }, MONITORS[1]] } }));
+      expect(error.structured.code, key).toBe("INVALID_INPUT");
+      expect(error.message, key).toMatch(/share one role routing/);
+      expect(error.structured.details, key).toMatchObject({ field: `workflow.deliverables[0].${key}` });
     }
   });
 });

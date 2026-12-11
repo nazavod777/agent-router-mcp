@@ -1,0 +1,97 @@
+# Sparse user override: model-pool routing metadata, operator routing policy,
+# and per-role preferences.
+#
+# agent-router-mcp has no presets. The orchestrator reads the live model pool
+# (`orch_catalog`), chooses routes itself, and every route passes one admission
+# gate. Whatever it leaves unchosen, the server fills from the pool by
+# role_fit, the roles' `prefer_models`, vendor independence, freshness, cost,
+# speed, and each model's `effort_profile`.
+#
+# Copy to the "User config" path printed by `agrmcp config path`
+# (default: ~/.config/orchestrator-mcp/models.toml), or apply single values with
+# `agrmcp config set ...`. Store ONLY the fields you change; everything else is
+# inherited from defaults/catalog.toml.
+# After editing, `agrmcp config show --json` must report empty `config_warnings`
+# and `quarantined` arrays.
+#
+# Verified by tests/unit/docs-examples.test.ts.
+
+schema_version = 1
+
+[defaults]
+# Operator routing policy. Every route (an explicit choice, a plan-level route,
+# a pool pick, or a reroute) is checked against it, in the preview and again
+# before any process starts. A refused route is CAPABILITY_MISMATCH.
+
+# Default true: a verdict role (review, spec_review, security, judge) routed
+# below its quality floor, or to a model whose `avoid_roles` lists the role, is
+# refused. Verdict floors need a verified effort of medium or higher; an effort
+# the server cannot rank (for example "default") fails unless the model card's
+# `effort_profile.<effort>.rank` maps it. Set false to only warn.
+enforce_role_floors = true
+
+# Most times one plan node may be moved to another route after a failure
+# (orch_run with reroute: true, and auto_advance, share this counter).
+# 0 disables rerouting; default 4, range 0..20.
+max_node_reroutes = 4
+
+# Ceilings. A model above this cost tier, or a route above this effort (or at
+# an effort with no known rank), is refused. Unset means no ceiling.
+max_cost_tier = "high"        # low | medium | high | premium
+max_effort = "xhigh"          # off | none | minimal | low | medium | high | xhigh | max
+
+# Optional allowlist of vendor families (lower case). Every other vendor, and
+# any model whose vendor is unknown, is refused. Unset allows all; an empty
+# list allows none. `allowed_models` works the same way for model IDs/aliases.
+allowed_vendors = ["anthropic", "openai", "google"]
+
+# Role briefs injected as <role_brief> ahead of a role-bound job's system
+# context: "configured" (default; built-in charter, or your persona file where
+# present), "builtin", or "off".
+role_personas = "configured"
+
+# Richer model-card metadata makes pool ranking and `orch_catalog` answers more
+# precise. These fields are all optional and sparse: set only what you know.
+[models."claude-sonnet-5-5"]
+description = "Balanced Claude model for implementing features from a plan and writing tests."
+# How well the model fits each canonical role: 1 weak, 2 adequate, 3 strong.
+role_fit = { implementation = 3, testing = 3, frontend = 2, debugging = 2, review = 1 }
+capabilities = ["code", "tool_use", "structured_output", "reasoning"]
+modalities = ["text", "image"]
+speed_tier = "medium"             # fast | medium | slow
+# Per effort the model supports: `avoid` keeps automatic picks off it (never
+# allowed on the default effort), `rel_cost` / `rel_latency` are relative to
+# the default effort, and `rank` maps an opaque effort name onto the ladder.
+effort_profile = { max = { avoid = true, note = "Little measured gain over high or xhigh." }, xhigh = { rel_cost = 1.8, rel_latency = 1.5 } }
+# Canonical roles this model must not take. Ranks it last for them, and with
+# `enforce_role_floors` refuses the route.
+avoid_roles = ["security", "judge"]
+
+[models."claude-haiku-5-5"]
+description = "Light, very fast Claude model for triage, code search, and short edits."
+role_fit = { quick = 3, repo_recon = 3, codebase_qa = 2 }
+speed_tier = "fast"
+avoid_roles = ["security", "review", "spec_review", "judge"]
+
+# Per-role preferences. `prefer_models` lists up to 8 model IDs or aliases, best
+# first, that pool ranking favors for the role (the admission gate still applies).
+# `persona` is "builtin", "file", or "none". A persona file lives in your user
+# config directory (or another operator-owned path), never inside a repository
+# or worktree; YAML frontmatter is stripped, the body is capped at 4 KiB and
+# secret-redacted. `skill_hints` are bare skill names, emitted to the worker only
+# when its harness loads skills natively (otherwise `skill_hint_unavailable`).
+[roles.review]
+prefer_models = ["gpt-6.2-sol", "claude-opus-5-5"]
+persona = "file"
+persona_file = "~/.config/orchestrator-mcp/personas/review.md"
+skill_hints = ["delivery-verification"]
+
+[roles.implementation]
+prefer_models = ["claude-sonnet-5-5", "gpt-6.2-sol"]
+persona = "builtin"
+skill_hints = ["pattern-transfer"]
+
+# No role brief for quick one-off tasks.
+[roles.quick]
+prefer_models = ["claude-haiku-5-5"]
+persona = "none"

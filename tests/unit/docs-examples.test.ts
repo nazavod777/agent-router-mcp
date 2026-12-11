@@ -78,12 +78,47 @@ const EXPECTATIONS: Record<string, (config: ConfigSnapshot) => void> = {
     expect(config.defaults.default_timeout_sec).toBe(900);
     expect(config.defaults_provenance.default_timeout_sec).not.toBe("overridden");
   },
-  "preset-role.toml": (config) => {
-    const preset = config.presets.balanced;
-    expect(preset.roles.quick).toEqual({ harness: "claude", model: "claude-sonnet-5-5", effort: "medium" });
-    expect(preset.provenance).toBe("overridden");
-    // Other roles stay inherited from the built-in catalog.
-    expect(preset.roles.implementation).toEqual({ harness: "claude", model: "claude-sonnet-5-5", effort: "high" });
+  "pool-routing.toml": (config) => {
+    expect(config.defaults).toMatchObject({
+      enforce_role_floors: true,
+      max_node_reroutes: 4,
+      max_cost_tier: "high",
+      max_effort: "xhigh",
+      allowed_vendors: ["anthropic", "openai", "google"],
+      role_personas: "configured",
+    });
+    expect(config.defaults_provenance.max_cost_tier).toBe("overridden");
+    expect(config.defaults_provenance.allowed_vendors).toBe("overridden");
+    const sonnet = config.models["claude-sonnet-5-5"];
+    expect(sonnet).toMatchObject({
+      provenance: "overridden",
+      role_fit: { implementation: 3, testing: 3, frontend: 2, debugging: 2, review: 1 },
+      speed_tier: "medium",
+      avoid_roles: ["security", "judge"],
+      effort_profile: { max: { avoid: true }, xhigh: { rel_cost: 1.8, rel_latency: 1.5 } },
+    });
+    expect(config.models["claude-haiku-5-5"]).toMatchObject({
+      provenance: "overridden",
+      role_fit: { quick: 3, repo_recon: 3, codebase_qa: 2 },
+      speed_tier: "fast",
+      avoid_roles: ["security", "review", "spec_review", "judge"],
+    });
+    expect(config.roles).toEqual({
+      review: {
+        prefer_models: ["gpt-6.2-sol", "claude-opus-5-5"],
+        persona: "file",
+        persona_file: "~/.config/orchestrator-mcp/personas/review.md",
+        skill_hints: ["delivery-verification"],
+      },
+      implementation: { prefer_models: ["claude-sonnet-5-5", "gpt-6.2-sol"], persona: "builtin", skill_hints: ["pattern-transfer"] },
+      quick: { prefer_models: ["claude-haiku-5-5"], persona: "none" },
+    });
+    // Every preferred model is a real, enabled catalog entry.
+    for (const role of Object.values(config.roles)) {
+      for (const id of role.prefer_models ?? []) expect(config.models[id]?.enabled, id).toBe(true);
+    }
+    // Untouched defaults stay inherited.
+    expect(config.defaults.default_timeout_sec).toBe(900);
   },
 };
 
@@ -99,10 +134,20 @@ describe("docs/examples TOML files", () => {
     expect(exampleFiles).toEqual(Object.keys(EXPECTATIONS).sort());
   });
 
-  it.each(exampleFiles)("%s loads with zero config_warnings and applies its override", (name) => {
+  it.each(exampleFiles)("%s loads with zero config_warnings, quarantine, and deprecations and applies its override", (name) => {
     const config = loadWithUserConfig(join(EXAMPLES_DIR, name));
+    expect(config.cold_start_fallback).toBe(false);
     expect(config.config_warnings).toEqual([]);
+    expect(config.quarantined).toEqual([]);
+    expect(config.config_deprecations).toEqual([]);
     EXPECTATIONS[name](config);
+  });
+
+  it("ships no example that still teaches the retired routing presets", () => {
+    for (const name of exampleFiles) {
+      const source = readFileSync(join(EXAMPLES_DIR, name), "utf8");
+      expect(source, name).not.toMatch(/^\s*\[presets[.\]]|^\s*(default_preset|auto_presets)\s*=|^\s*\[defaults\.auto_presets\]/m);
+    }
   });
 
   describe("negative control", () => {
@@ -112,15 +157,21 @@ describe("docs/examples TOML files", () => {
       scratch = undefined;
     });
 
-    it("reports a config warning when a preset role breaks the harness/model invariant", () => {
+    it("reports a config warning and quarantines the role when a role table of the pool example is broken", () => {
       scratch = mkdtempSync(join(tmpdir(), "orch-docs-examples-"));
       const broken = join(scratch, "models.toml");
-      const source = readFileSync(join(EXAMPLES_DIR, "preset-role.toml"), "utf8");
-      writeFileSync(broken, source.replace('harness = "claude"', 'harness = "codex"'));
+      const source = readFileSync(join(EXAMPLES_DIR, "pool-routing.toml"), "utf8");
+      const edited = source.replace('persona = "none"', 'persona = "bogus"');
+      expect(edited).not.toBe(source);
+      writeFileSync(broken, edited);
       const config = loadWithUserConfig(broken);
       expect(config.config_warnings).toHaveLength(1);
-      expect(config.config_warnings[0]).toMatch(/does not match model/);
-      expect(config.presets.balanced.roles.quick.model).toBe("claude-haiku-5-5");
+      expect(config.config_warnings[0]).toMatch(/Quarantined roles\.quick/);
+      expect(config.quarantined).toEqual([expect.objectContaining({ section: "roles", id: "quick" })]);
+      // Only the broken table is dropped; the rest of the example still applies.
+      expect(config.roles.quick).toBeUndefined();
+      expect(config.roles.review.prefer_models).toEqual(["gpt-6.2-sol", "claude-opus-5-5"]);
+      expect(config.defaults.max_cost_tier).toBe("high");
     });
   });
 });

@@ -432,25 +432,25 @@ code, .mono { font-family: var(--font-mono); font-size: var(--text-xs); font-wei
 .toolbar-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-left: auto; }
 .section-foot { display: flex; justify-content: flex-end; gap: var(--space-2); margin-top: var(--space-5); }
 
-/* Presets: master-detail */
-.split-presets {
+/* Master-detail split (plan list and plan detail) */
+.split-master {
   display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); align-items: start;
   border-top: 1px solid var(--border-strong);
 }
-.preset-list { display: flex; flex-direction: column; border-right: 1px solid var(--border); }
-.preset-item {
+.master-list { display: flex; flex-direction: column; border-right: 1px solid var(--border); }
+.master-item {
   display: flex; flex-direction: column; gap: 2px; width: 100%; padding: var(--space-3) var(--space-4);
   border: 0; border-bottom: 1px solid var(--border); background: transparent; text-align: left; cursor: pointer;
   transition: background-color var(--dur-fast) var(--ease);
 }
-.preset-item:hover { background: var(--surface-2); }
-.preset-item[aria-current="true"] { background: var(--surface); box-shadow: inset 2px 0 0 var(--accent); }
-.preset-item-name { font-size: var(--text-sm); font-weight: 500; color: var(--text); overflow-wrap: anywhere; }
-.preset-item-meta { font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 400; color: var(--muted); }
-.preset-detail { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; padding: var(--space-4) 0 var(--space-4) var(--space-5); }
-.preset-detail-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-3); }
-.preset-detail-title { font-family: var(--font-display); font-size: var(--text-xl); font-weight: 600; line-height: var(--leading-tight); overflow-wrap: anywhere; }
-.preset-detail-desc { max-width: 72ch; font-size: var(--text-sm); font-weight: 400; color: var(--text-2); }
+.master-item:hover { background: var(--surface-2); }
+.master-item[aria-current="true"] { background: var(--surface); box-shadow: inset 2px 0 0 var(--accent); }
+.master-item-name { font-size: var(--text-sm); font-weight: 500; color: var(--text); overflow-wrap: anywhere; }
+.master-item-meta { font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 400; color: var(--muted); }
+.master-detail { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; padding: var(--space-4) 0 var(--space-4) var(--space-5); }
+.master-detail-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-3); }
+.master-detail-title { font-family: var(--font-display); font-size: var(--text-xl); font-weight: 600; line-height: var(--leading-tight); overflow-wrap: anywhere; }
+.master-detail-desc { max-width: 72ch; font-size: var(--text-sm); font-weight: 400; color: var(--text-2); }
 
 /* Limits */
 .limits-layout { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: var(--space-7); align-items: start; }
@@ -802,8 +802,8 @@ dialog[open] { animation: rise var(--dur-mid) var(--ease); }
 .readiness-link:hover { color: inherit; }
 .readiness-link:hover .readiness-value { text-decoration-line: underline; }
 .toast.warn > .icon { color: var(--warn); }
-.preset-item-row { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
-.preset-detail-title.mono { font-family: var(--font-mono); font-size: var(--text-lg); font-weight: 500; letter-spacing: 0; }
+.master-item-row { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.master-detail-title.mono { font-family: var(--font-mono); font-size: var(--text-lg); font-weight: 500; letter-spacing: 0; }
 .limits-sections { min-width: 0; }
 .input-row > .setting-unit { flex: none; white-space: nowrap; }
 
@@ -897,9 +897,9 @@ dialog[open] { animation: rise var(--dur-mid) var(--ease); }
   .filter-bar { top: var(--bar-h); }
   .page-head { grid-template-columns: minmax(0, 1fr); align-items: start; }
   .page-title { font-size: var(--text-xl); }
-  .split-presets { grid-template-columns: minmax(0, 1fr); }
-  .preset-list { border-right: 0; }
-  .preset-detail { padding: var(--space-4) 0; }
+  .split-master { grid-template-columns: minmax(0, 1fr); }
+  .master-list { border-right: 0; }
+  .master-detail { padding: var(--space-4) 0; }
   .limits-section { grid-template-columns: minmax(0, 1fr); scroll-margin-top: calc(var(--bar-h) + var(--space-3)); }
 }
 @media (max-width: 720px) {
@@ -948,7 +948,6 @@ dialog[open] { animation: rise var(--dur-mid) var(--ease); }
   <symbol id="i-brand" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="10" r="2"/><circle cx="16" cy="4.5" r="2"/><circle cx="16" cy="15.5" r="2"/><path d="M6 10h3m0 0 5.4-4.2M9 10l5.4 4.2"/></symbol>
   <symbol id="i-models" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3 3 6.5 10 10l7-3.5L10 3Z"/><path d="m3 10 7 3.5 7-3.5"/><path d="m3 13.5 7 3.5 7-3.5"/></symbol>
   <symbol id="i-harnesses" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.75" y="3.75" width="14.5" height="12.5" rx="2"/><path d="m6 8 2.5 2L6 12m4.5.5H14"/></symbol>
-  <symbol id="i-presets" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4.5" cy="5" r="1.5"/><circle cx="4.5" cy="10" r="1.5"/><circle cx="4.5" cy="15" r="1.5"/><path d="M8.5 5h8m-8 5h8m-8 5h8"/></symbol>
   <symbol id="i-runs" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 10h3l2-5.5 3.5 11 2.25-5.5H17.5"/></symbol>
   <symbol id="i-sliders" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h8m4 0h2M3 14h2m4 0h8"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="14" r="2"/></symbol>
   <symbol id="i-search" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="5.25"/><path d="m13 13 4 4"/></symbol>
@@ -1015,7 +1014,8 @@ const COST_TIERS = ["low", "medium", "high", "premium"];
 const FALLBACK_DRIVERS = ["claude", "codex", "dsh", "pi", "antigravity", "opencode", "gemini", "freehand", "cursor", "grok", "kiro", "fx",
   "muse", "copilot", "droid", "qwen", "kimi", "vibe"];
 const EFFORT_SUGGESTIONS = ["minimal", "low", "medium", "high", "xhigh", "max"];
-const META_KEYS = new Set(["provenance", "field_provenance", "default_changed", "is_stale", "_base_hash", "custom"]);
+// Derived by the server from other fields, so never part of an editable draft or of a saved patch.
+const META_KEYS = new Set(["provenance", "field_provenance", "default_changed", "is_stale", "freshness", "_base_hash", "custom"]);
 // Mirrors src/config/ids.ts, the one creation policy shared by the writer, the CLI, the settings server, and this page.
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
 const RESERVED_IDS = new Set(["__proto__", "constructor", "prototype"]);
@@ -1023,13 +1023,14 @@ const MODEL_DISCOVERY_MODES = ["manual", "native", "wrapper"];
 const MAX_CONCURRENCY_LIMIT = 64;
 const FALLBACK_EFFORTS = ["low", "medium", "high"];
 const MAX_LISTED_IDS = 8;
+// Mirrors LEGACY_PRESETS_RESET_COMMAND in src/config/resolver.ts.
+const LEGACY_PRESETS_RESET_COMMAND = "agrmcp config reset legacy-presets";
 /** Optional fields: an empty value means "not set", sent as `_unset` when the stored entity had one. */
 const HARNESS_OPTIONAL_KEYS = ["profile", "default_upstream_provider", "write_permission_mode", "inherit_mcp", "max_concurrency", "model_discovery",
   "api_base", "api_key_env", "auth_mode"];
 /** Mirrors FREEHAND_AUTH_MODES in src/adapters/freehand-credentials.ts; an empty value lets the driver decide. */
 const AUTH_MODE_OPTIONS = ["auto", "chatgpt", "api_key", "google", "none"];
 const MODEL_OPTIONAL_KEYS = ["cli_model", "cli_provider", "vendor_family", "context_window", "checked_at"];
-const ROLE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const HEARTBEAT_MS = 60_000;
 /** While the server is unreachable the heartbeat keeps probing at this faster pace, so the page recovers on its own. */
 const RECONNECT_MS = 10_000;
@@ -1040,7 +1041,6 @@ let language = "en";
 const russian = {
   "Models": "Модели",
   "Harnesses": "Харнессы",
-  "Presets": "Пресеты",
   "Limits and security": "Лимиты и безопасность",
   "modified": "изменено",
   "custom": "своя",
@@ -1238,7 +1238,7 @@ const russian = {
   "Enable harness {0}": "Включить харнесс {0}",
   "Executable": "Бинарник",
   "Harness ID": "ID харнесса",
-  "Used by models and presets. The ID cannot be changed later.": "Используется в моделях и пресетах. Изменить потом нельзя.",
+  "Used by models. The ID cannot be changed later.": "Используется в моделях. Изменить потом нельзя.",
   "Driver": "Драйвер",
   "How the orchestrator starts the CLI and reads its output.": "Как оркестратор запускает и разбирает вывод CLI.",
   "claude or /abs/path": "claude или /abs/path",
@@ -1263,37 +1263,6 @@ const russian = {
   "Enter a name and an executable.": "Название и бинарник обязательны.",
   "Harness added": "Харнесс добавлен",
   "Harness saved": "Харнесс сохранён",
-  "The model and effort level used for each subtask role.": "Какая модель и effort берутся для каждой роли подзадачи.",
-  "Add preset": "Добавить пресет",
-  "Reset presets to defaults": "Сбросить пресеты к дефолту",
-  "Open preset {0}": "Открыть пресет {0}",
-  "role": "роль",
-  "Preset {0} enabled": "Пресет {0} включён",
-  "Preset {0} disabled": "Пресет {0} выключен",
-  "New role": "Новая роль",
-  "Harness for role {0}": "Харнесс для роли {0}",
-  "Model for role {0}": "Модель для роли {0}",
-  "Effort for role {0}": "Effort для роли {0}",
-  "Remove role {0}": "Удалить роль {0}",
-  "role name, e.g. docs": "имя роли, например docs",
-  "New role name": "Имя новой роли",
-  "Use Latin letters, digits, underscores, or hyphens in the role name.": "Имя роли: латиница, цифры, «_» или «-».",
-  "Role “{0}” already exists.": "Роль «{0}» уже есть.",
-  "The built-in preset has changed since your edit. Compare its roles with the new defaults or reset the preset.": "Встроенный пресет обновился после вашей правки. Сравните роли с новым дефолтом или сбросьте пресет.",
-  "Preset ID": "ID пресета",
-  "For example, my-team. The ID cannot be changed later.": "Например my-team. Изменить потом нельзя.",
-  "Description": "Описание",
-  "Roles": "Роли",
-  "No roles yet.": "Ролей пока нет.",
-  "Roles to remove: {0}": "Будут удалены роли: {0}",
-  "Add role": "Добавить роль",
-  "Default roles:\n": "Роли по умолчанию:\n",
-  "New preset": "Новый пресет",
-  "preset": "пресет",
-  "Choose a model and effort for role “{0}”.": "Роль «{0}»: выберите модель и effort.",
-  "Enter a preset description.": "Добавьте описание пресета.",
-  "Preset added": "Пресет добавлен",
-  "Preset saved": "Пресет сохранён",
   "On": "Включено",
   "Off": "Выключено",
   "Global queue, timeout, output size, and security settings from [defaults].": "Глобальные ограничения раздела [defaults]: очередь, таймауты, размер вывода и политики безопасности.",
@@ -1311,7 +1280,7 @@ const russian = {
   "The host concurrency cap cannot be below the concurrent-task limit.": "Потолок параллелизма на хосте не может быть ниже лимита параллельных задач.",
   "Limits saved": "Лимиты сохранены",
   "Reset all settings to defaults?": "Сбросить всё к дефолту?",
-  "This will remove all edits to models, harnesses, presets, and limits and restore the built-in catalog.": "Все ваши правки моделей, харнессов, пресетов и лимитов будут удалены — останется только встроенный каталог.",
+  "This will remove all edits to models, harnesses, roles, limits, and routing policy and restore the built-in catalog.": "Все ваши правки моделей, харнессов, ролей, лимитов и политики маршрутизации будут удалены — останется только встроенный каталог.",
   "A backup will be saved before the reset at {0}.bak.<timestamp>": "Перед сбросом автоматически создаётся резервная копия: {0}.bak.<время>",
   "Reset all": "Сбросить всё",
   "Defaults restored. A .bak backup was saved beside your configuration file.": "Конфиг сброшен к дефолту. Резервная копия сохранена рядом (.bak).",
@@ -1391,9 +1360,6 @@ const russian = {
   "Edit": "Изменить",
   "Status: {0}": "Статус: {0}",
   "No matching harnesses.": "Подходящих харнессов нет.",
-  "No presets yet.": "Пресетов пока нет.",
-  "Select a preset to see its role routing.": "Выберите пресет, чтобы увидеть маршрутизацию ролей.",
-  "Role routing": "Маршрутизация ролей",
   // Harness summary strip
   "Total": "Всего",
   "Ready": "Готовы",
@@ -1414,7 +1380,6 @@ const russian = {
   "Value on disk": "Значение на диске",
   "Keep mine": "Оставить моё",
   "Use value on disk": "Взять с диска",
-  "Edited elsewhere": "Изменено в другом месте",
   "Built-in default changed": "Встроенный дефолт изменился",
   "Resolve conflicts": "Разрешить конфликты",
   "Conflicting fields: {0}": "Конфликтующих полей: {0}",
@@ -1434,15 +1399,6 @@ const russian = {
   "No models yet.": "Моделей пока нет.",
   "Binary": "Бинарник",
   "Models count": "Моделей",
-  "Missing harness": "Нет харнесса",
-  "Missing model": "Нет модели",
-  "Harness disabled": "Харнесс выключен",
-  "Model disabled": "Модель выключена",
-  "Effort not supported": "Effort не поддерживается",
-  "Model belongs to {0}": "Модель относится к {0}",
-  "{0} of {1} roles need attention: their harness or model is disabled or missing.": "Ролей с проблемами: {0} из {1} — их харнесс или модель выключены либо отсутствуют.",
-  "Edit preset": "Изменить пресет",
-  "Preset list": "Список пресетов",
   "Edited elsewhere: this entry was deleted": "Запись удалена в другом месте",
   "This entry was deleted in another window or in the file. Your edits are kept: select Create to recreate it, or close the panel to discard them.": "Запись удалили в другом окне или в файле. Ваши правки сохранены: нажмите «Создать», чтобы восстановить её, или закройте панель, чтобы отказаться.",
   "Discard your edits to the deleted entry?": "Отказаться от правок удалённой записи?",
@@ -1470,7 +1426,6 @@ const russian = {
   "No options available": "Нет доступных вариантов",
   "{0} (unavailable)": "{0} (недоступно)",
   "“{0}” is already in the list.": "«{0}» уже есть в списке.",
-  "Enable preset {0}": "Включить пресет {0}",
   "RO": "Чтение",
   "Options": "Варианты",
   "Save changes bar": "Панель сохранения",
@@ -1489,7 +1444,6 @@ const russian = {
   "auto (inferred)": "авто (определяется)",
   "Groups models by maker for cross-vendor review. Leave empty to infer it from the model name.": "Группирует модели по производителю для кросс-вендорной проверки. Оставьте пустым, чтобы определять по имени модели.",
   "Leave empty to use the model ID.": "Оставьте пустым, чтобы использовать ID модели.",
-  "Enabled for explicit selection or fallback; add to a preset role for automatic routing.": "Включена для явного выбора или фолбэка; добавьте в роль пресета для автоматической маршрутизации.",
   "This driver has no separate effort setting; “default” is usually right.": "У этого драйвера нет отдельной настройки усилия; обычно подходит «default».",
   "Enter the date the card was last checked.": "Укажите дату последней проверки карточки.",
   "Inherit default (On)": "Как по умолчанию (вкл.)",
@@ -1695,6 +1649,9 @@ const russian = {
   "{0} unverified": "не проверено: {0}",
   "Plan {0}": "План {0}",
   "Preset {0} · created {1} · updated {2}": "Пресет {0} · создан {1} · обновлён {2}",
+  "Created {0} · updated {1}": "Создан {0} · обновлён {1}",
+  "Routing presets were retired. Your configuration file still has old preset settings. They are ignored and nothing is broken. To remove them, run this command in a terminal:": "Пресеты маршрутизации больше не используются. В вашем файле настроек остались старые настройки пресетов. Они игнорируются, ничего не сломано. Чтобы убрать их, выполните в терминале команду:",
+  "Ignored settings: {0}": "Игнорируемые настройки: {0}",
   "Workflow": "Сценарий",
   "auto-advance": "автопродвижение",
   "Show runs": "Показать запуски",
@@ -1817,7 +1774,6 @@ const nounForms = {
   "unsaved change": ["несохранённое изменение", "несохранённых изменения", "несохранённых изменений"],
   level: ["уровень", "уровня", "уровней"],
   model: ["модель", "модели", "моделей"],
-  role: ["роль", "роли", "ролей"],
   wave: ["волна", "волны", "волн"],
   run: ["запуск", "запуска", "запусков"],
   plan: ["план", "плана", "планов"],
@@ -1834,7 +1790,6 @@ function countLabel(count, noun) {
 const TABS = [
   { id: "models", label: "Models", icon: "models" },
   { id: "harnesses", label: "Harnesses", icon: "harnesses" },
-  { id: "presets", label: "Presets", icon: "presets" },
   { id: "limits", label: "Limits and security", icon: "sliders" },
   { id: "runs", label: "Runs & Plans", icon: "runs" },
 ];
@@ -1846,7 +1801,6 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const MOBILE_QUERY = "(max-width: 960px)";
 const STATUS_FILTERS = [["all", "All"], ["enabled", "Enabled"], ["disabled", "Disabled"], ["modified", "Modified"], ["stale", "Stale"]];
 const STATUS_FILTER_IDS = STATUS_FILTERS.map(([id]) => id);
-const DEFAULT_PRESET = "balanced";
 const MAX_QUERY_LENGTH = 200;
 const URL_SYNC_DEBOUNCE_MS = 250;
 const COPY_FEEDBACK_MS = 1_600;
@@ -1969,7 +1923,6 @@ const state = {
   harnessFilter: "",
   tierFilter: "all",
   statusFilter: "all",
-  presetSelected: "",
   limitsSection: "",
   railOpen: false,
   pathCopied: false,
@@ -2166,11 +2119,6 @@ function effortSuggestionsFor(harnessId) {
 /** Cards found by discovery and not yet reviewed may omit the context window and the checked date (mirrors ModelSchema). */
 function modelMayOmitCardFacts(model) {
   return model.source === "discovered" && model.metadata_quality !== "reviewed";
-}
-
-function modelReferencedByEnabledPreset(id) {
-  return Object.values(state.snap.presets).some((preset) => preset.enabled &&
-    Object.values(preset.roles || {}).some((role) => role && role.model === id));
 }
 
 function today() {
@@ -2907,7 +2855,6 @@ function readUrl() {
   const status = params.get("status");
   state.statusFilter = STATUS_FILTER_IDS.includes(status) ? status : "all";
   state.query = (params.get("q") || "").slice(0, MAX_QUERY_LENGTH);
-  state.presetSelected = params.get("preset") || "";
   if (state.tab === "runs") {
     const view = params.get("view");
     state.runs.view = RUNS_VIEW_IDS.includes(view) ? view : RUNS_VIEW_IDS[0];
@@ -2918,7 +2865,6 @@ function readUrl() {
 function normalizeFilters() {
   if (!state.snap) return;
   if (state.harnessFilter !== ALL_HARNESSES && !Object.hasOwn(state.snap.harnesses, state.harnessFilter)) state.harnessFilter = ALL_HARNESSES;
-  if (state.presetSelected && !Object.hasOwn(state.snap.presets, state.presetSelected)) state.presetSelected = "";
 }
 
 function urlForState(tab = state.tab) {
@@ -2930,7 +2876,6 @@ function urlForState(tab = state.tab) {
     if (state.statusFilter !== "all") params.set("status", state.statusFilter);
     if (state.query.trim()) params.set("q", state.query.trim());
   }
-  if (tab === "presets" && state.presetSelected && state.presetSelected !== defaultPresetId()) params.set("preset", state.presetSelected);
   if (tab === "runs" && state.runs.view !== RUNS_VIEW_IDS[0]) params.set("view", state.runs.view);
   const query = params.toString();
   return query ? `${location.pathname}?${query}` : location.pathname;
@@ -2984,7 +2929,7 @@ function clearModelFilters() {
 function modifiedCount() {
   if (!state.snap) return 0;
   let count = 0;
-  for (const section of ["models", "harnesses", "presets"]) {
+  for (const section of ["models", "harnesses"]) {
     for (const entity of Object.values(state.snap[section])) if (entity.provenance !== "default") count++;
   }
   for (const provenance of Object.values(state.snap.defaults_provenance || {})) if (provenance !== "default") count++;
@@ -3036,7 +2981,6 @@ function renderNav() {
   const counts = state.snap ? {
     models: Object.keys(state.snap.models).length,
     harnesses: Object.keys(state.snap.harnesses).length,
-    presets: Object.keys(state.snap.presets).length,
   } : {};
   $("tabs").setAttribute("aria-label", t("Settings sections"));
   $("tabs").replaceChildren(...TABS.map((tab, index) => railLink(urlForState(tab.id), () => navigate(tab.id, { focusMain: mobileRailOpen() }), {
@@ -3356,9 +3300,9 @@ function modelRow(id, model) {
 }
 
 // ---------------------------------------------------------------------------
-// Drawer (shared by models, harnesses, presets)
+// Drawer (shared by models and harnesses)
 // ---------------------------------------------------------------------------
-const SECTION_OF = { model: "models", harness: "harnesses", preset: "presets" };
+const SECTION_OF = { model: "models", harness: "harnesses" };
 
 function newEntity(kind) {
   if (kind === "model") {
@@ -3370,11 +3314,8 @@ function newEntity(kind) {
       strengths: [], weaknesses: [], best_for: [], avoid_for: [], cost_note: "", speed_note: "",
     };
   }
-  if (kind === "harness") {
-    // Optional fields stay absent (inherit_mcp included, so a new harness follows the global default) until the user sets them.
-    return { display_name: "", driver: "claude", binary: "", extra_args: [], enabled: true };
-  }
-  return { description: "", enabled: true, roles: {} };
+  // Optional fields stay absent (inherit_mcp included, so a new harness follows the global default) until the user sets them.
+  return { display_name: "", driver: "claude", binary: "", extra_args: [], enabled: true };
 }
 
 function focusDrawerStart() {
@@ -3473,30 +3414,8 @@ function rebaseObject(oldBase, localDraft, freshBase) {
   return { merged, conflicts };
 }
 
-/** Per-role three-way merge: keeps concurrent edits to other roles and flags roles edited on both sides. */
-function rebaseRoles(oldRoles, localRoles, freshRoles) {
-  const merged = clone(freshRoles || {});
-  const conflicts = [];
-  const names = new Set([...Object.keys(oldRoles || {}), ...Object.keys(localRoles || {})]);
-  for (const role of names) {
-    const before = Object.hasOwn(oldRoles, role) ? oldRoles[role] : undefined;
-    const mine = Object.hasOwn(localRoles, role) ? localRoles[role] : undefined;
-    if (same(before, mine)) continue;
-    const theirs = Object.hasOwn(merged, role) ? merged[role] : undefined;
-    if (!same(before, theirs) && !same(mine, theirs)) conflicts.push(`roles.${role}`);
-    if (mine === undefined) delete merged[role]; else merged[role] = clone(mine);
-  }
-  return { merged, conflicts };
-}
-
 function rebaseEntityDraft(drawer, fresh) {
-  if (drawer.kind !== "preset") return rebaseObject(drawer.original, drawer.draft, fresh);
-  const { roles: oldRoles, ...oldRest } = drawer.original;
-  const { roles: localRoles, ...localRest } = drawer.draft;
-  const { roles: freshRoles, ...freshRest } = fresh;
-  const rest = rebaseObject(oldRest, localRest, freshRest);
-  const roles = rebaseRoles(oldRoles || {}, localRoles || {}, freshRoles || {});
-  return { merged: { ...rest.merged, roles: roles.merged }, conflicts: [...rest.conflicts, ...roles.conflicts] };
+  return rebaseObject(drawer.original, drawer.draft, fresh);
 }
 
 /**
@@ -3636,7 +3555,7 @@ function renderDrawer() {
   drawerEl.classList.add("open");
   drawerEl.removeAttribute("aria-hidden");
   const view = isDiscoveryDrawer(drawer) ? discoveryEditor(drawer) : isRunDrawer(drawer) ? runLogPanel(drawer)
-    : drawer.kind === "model" ? modelEditor(drawer) : drawer.kind === "harness" ? harnessEditor(drawer) : presetEditor(drawer);
+    : drawer.kind === "model" ? modelEditor(drawer) : harnessEditor(drawer);
   drawerEl.replaceChildren(view.head, view.body, view.foot);
   view.body.scrollTop = scrollTop;
   if (isDiscoveryDrawer(drawer)) syncDiscoveryUi(drawer.discovery);
@@ -3798,8 +3717,6 @@ function modelEditor(drawer) {
       hasVendor ? clearButton("vendor_family") : null),
     hintNode("vendor-edit", hints["vendor-edit"])),
   { hint: t("Groups models by maker for cross-vendor review. Leave empty to infer it from the model name.") });
-  const enabledHint = isCustom && d.enabled && !modelReferencedByEnabledPreset(drawer.id)
-    ? t("Enabled for explicit selection or fallback; add to a preset role for automatic routing.") : null;
   const effortHint = meta.effortSupport === "none" || meta.effortSupport === "model-variant"
     ? t("This driver has no separate effort setting; “default” is usually right.") : null;
 
@@ -3822,8 +3739,7 @@ function modelEditor(drawer) {
       props("checked_at", t("Last checked"), h("div", { class: "input-row" },
         textInput(d.checked_at, (v) => setDraft("checked_at", v === "" ? undefined : v, false), { fk: "m-checked_at", type: "date" }),
         h("button", { type: "button", class: "btn", onclick: () => setDraft("checked_at", today()) }, t("Today")))),
-      props("enabled", t("Model enabled"), toggle(d.enabled, (v) => setDraft("enabled", v), { fk: "m-enabled", label: t("Model enabled"), text: d.enabled ? t("Used in plans") : t("Hidden from plans") }),
-        { hint: enabledHint })),
+      props("enabled", t("Model enabled"), toggle(d.enabled, (v) => setDraft("enabled", v), { fk: "m-enabled", label: t("Model enabled"), text: d.enabled ? t("Used in plans") : t("Hidden from plans") }))),
     h("div", { class: "sub-title", text: t("Effort") }),
     h("div", { class: "fields" },
       props("efforts", t("Effort levels"), chipEditor(d.efforts, setEfforts, { fk: "m-efforts", placeholder: t("add…"), suggestions: effortSuggestionsFor(d.harness), label: effortLabel, highlight: d.default_effort }),
@@ -4146,7 +4062,7 @@ function harnessEditor(drawer) {
   // A cleared built-in field stays "overridden" on the server: keep its row visible so Reset can bring the built-in value back.
   const overriddenField = (key) => Boolean(entity && !isCustom && entity.field_provenance[key] === "overridden");
   const body = [
-    drawer.isNew ? newIdField(t("Harness ID"), t("Used by models and presets. The ID cannot be changed later.")) : null,
+    drawer.isNew ? newIdField(t("Harness ID"), t("Used by models. The ID cannot be changed later.")) : null,
     entity ? healthBlock(drawer.id) : null,
     h("div", { class: "row" },
       button(t("Discover models"), { cls: "btn", iconName: "search", "data-fk": "h-discover", disabled: drawer.isNew || state.busy,
@@ -4744,222 +4660,6 @@ function discoveryEditor(drawer) {
 }
 
 // ---------------------------------------------------------------------------
-// Presets view: master-detail role matrix
-// ---------------------------------------------------------------------------
-function defaultPresetId() {
-  if (!state.snap) return "";
-  const ids = Object.keys(state.snap.presets);
-  return ids.includes(DEFAULT_PRESET) ? DEFAULT_PRESET : (ids[0] || "");
-}
-
-function selectedPresetId() {
-  return state.snap && state.presetSelected && Object.hasOwn(state.snap.presets, state.presetSelected) ? state.presetSelected : defaultPresetId();
-}
-
-/** Problems that make a role unroutable or surprising: missing/disabled harness or model, unsupported effort. */
-function roleIssues(value) {
-  const issues = [];
-  const harness = entry(state.snap.harnesses, value.harness);
-  const model = entry(state.snap.models, value.model);
-  if (!harness) issues.push(["danger", t("Missing harness")]);
-  else if (!harness.enabled) issues.push(["warn", t("Harness disabled")]);
-  if (!model) issues.push(["danger", t("Missing model")]);
-  else {
-    if (!model.enabled) issues.push(["warn", t("Model disabled")]);
-    if (model.harness !== value.harness) issues.push(["warn", t("Model belongs to {0}", model.harness)]);
-    if (value.effort && !(model.efforts || []).includes(value.effort)) issues.push(["warn", t("Effort not supported")]);
-  }
-  return issues;
-}
-
-function selectPreset(id) {
-  state.presetSelected = id;
-  syncUrl();
-  render();
-  if (isMobile()) {
-    const detail = document.querySelector(".preset-detail");
-    if (detail) detail.scrollIntoView({ block: "start" });
-  }
-}
-
-function renderPresets() {
-  const entries = Object.entries(state.snap.presets);
-  const head = pageHead(t("Presets"), t("The model and effort level used for each subtask role."), [
-    button(t("Add preset"), { cls: "btn primary", iconName: "plus", "data-fk": "add-preset", onclick: () => openDrawer("preset", null) }),
-  ], { saveRule: true });
-  if (!entries.length) {
-    return h("div", {}, head, emptyState({ iconName: "presets", title: t("No presets yet."),
-      actions: [button(t("Add preset"), { cls: "btn primary", iconName: "plus", onclick: () => openDrawer("preset", null) })] }),
-    sectionFooter("presets", t("Reset presets to defaults")));
-  }
-  const selected = selectedPresetId();
-  const list = h("nav", { class: "preset-list", "aria-label": t("Preset list") }, entries.map(([id, preset]) => {
-    const current = id === selected;
-    const roleCount = Object.keys(preset.roles).length;
-    return h("div", { class: "preset-item", "aria-current": current ? "true" : null, onclick: rowOpener(() => selectPreset(id)) },
-      h("div", { class: "preset-item-row" },
-        h("button", { type: "button", class: "cell-button preset-item-name grow", translate: "no", "data-fk": `preset-select-${id}`,
-          "aria-current": current ? "true" : null, onclick: () => selectPreset(id) }, id),
-        toggle(preset.enabled, (checked) => void mutate("PUT", `/api/presets/${encodeURIComponent(id)}`, { patch: { enabled: checked } },
-          () => checked ? t("Preset {0} enabled", id) : t("Preset {0} disabled", id)),
-        { fk: `preset-enabled-${id}`, label: t("Enable preset {0}", id), disabled: state.busy })),
-      h("div", { class: "cell-flags" },
-        h("span", { class: "preset-item-meta", text: `${roleCount} ${countLabel(roleCount, "role")}` }),
-        id === DEFAULT_PRESET ? statusPill("muted", t("default")) : null,
-        provenancePill(preset.provenance),
-        preset.enabled ? null : statusPill("muted", t("Disabled"))));
-  }));
-  return h("div", {}, head,
-    h("div", { class: "split-presets" }, list, presetDetail(selected, state.snap.presets[selected])),
-    sectionFooter("presets", t("Reset presets to defaults")));
-}
-
-function presetDetail(id, preset) {
-  const roles = Object.entries(preset.roles);
-  const baseRoles = (entry(state.defs.presets, id) && entry(state.defs.presets, id).roles) || null;
-  let flagged = 0;
-  const rows = roles.map(([role, value]) => {
-    const issues = roleIssues(value);
-    if (issues.length) flagged++;
-    const model = entry(state.snap.models, value.model);
-    const changed = baseRoles && preset.provenance !== "custom" && !same(entry(baseRoles, role), value);
-    return h("tr", { class: [issues.length ? "is-disabled" : "", changed ? "is-modified" : ""].filter(Boolean).join(" ") || null },
-      h("td", { class: "cell-main" }, h("div", { class: "cell-primary" },
-        h("span", { class: "cell-mono", translate: "no", text: role }),
-        issues.length ? h("div", { class: "cell-flags" }, issues.map(([kind, text]) => statusPill(kind, text))) : null)),
-      h("td", { "data-label": t("Harness") }, h("span", { class: "cell-mono", translate: "no", text: value.harness })),
-      h("td", { "data-label": t("Model") }, h("div", { class: "cell-primary" },
-        model ? h("span", { class: "cell-name", text: model.display_name }) : null,
-        h("span", { class: "cell-id", translate: "no", text: value.model }))),
-      h("td", { "data-label": t("Effort") }, h("span", { class: "cell-mono", translate: "no", text: value.effort })));
-  });
-  return h("section", { class: "preset-detail", "aria-labelledby": "preset-detail-title" },
-    h("div", { class: "preset-detail-head" },
-      h("div", { class: "grow" },
-        h("h2", { class: "preset-detail-title mono", id: "preset-detail-title", translate: "no", text: id }),
-        h("div", { class: "cell-flags" },
-          id === DEFAULT_PRESET ? statusPill("muted", t("default")) : null,
-          provenancePill(preset.provenance),
-          preset.default_changed ? statusPill("muted", t("default updated")) : null,
-          statusPill(preset.enabled ? "ok" : "muted", preset.enabled ? t("Available for plans") : t("Disabled")))),
-      button(t("Edit preset"), { cls: "btn", iconName: "edit", "data-fk": `preset-edit-${id}`,
-        onclick: () => openDrawer("preset", id, { returnKey: `preset-edit-${id}` }) })),
-    preset.description ? h("p", { class: "preset-detail-desc", text: preset.description }) : null,
-    flagged ? banner("", t("{0} of {1} roles need attention: their harness or model is disabled or missing.", flagged, roles.length)) : null,
-    h("h3", { class: "sub-title" }, `${t("Role routing")} (${roles.length} ${countLabel(roles.length, "role")})`),
-    roles.length
-      ? h("div", { class: "data-table-wrap" }, h("table", { class: "data-table stack" },
-        h("thead", {}, h("tr", {}, [t("Role"), t("Harness"), t("Model"), t("Effort")].map((title) => h("th", { scope: "col", text: title })))),
-        h("tbody", {}, rows)))
-      : h("p", { class: "field-hint", text: t("No roles yet.") }));
-}
-
-function presetEditor(drawer) {
-  const entity = drawer.isNew ? null : entry(state.snap.presets, drawer.id);
-  const base = drawer.isNew ? null : (entry(state.defs.presets, drawer.id) || null);
-  const isCustom = !base || (entity && entity.provenance === "custom");
-  const d = drawer.draft;
-  const provenanceOf = (key) => (entity && !isCustom ? entity.field_provenance[key] : undefined);
-  const conflicted = new Set((drawer.conflicts || []).filter((key) => key.startsWith("roles.")).map((key) => key.slice("roles.".length)));
-  const roleRows = Object.entries(d.roles).map(([role, value]) => {
-    const original = entry(drawer.original.roles, role);
-    const models = modelsFor(value.harness);
-    const model = entry(state.snap.models, value.model);
-    const update = (changes) => { d.roles[role] = { ...value, ...changes }; render(); };
-    return h("tr", { class: original && same(original, value) && !conflicted.has(role) ? "" : "changed" },
-      h("td", { class: "role", translate: "no", title: original ? null : t("New role") }, role,
-        conflicted.has(role) ? h("div", {}, statusPill("danger", t("Conflict"), { title: t("Edited elsewhere") })) : null),
-      h("td", {}, selectBox(harnessIds(), value.harness, (harness) => {
-        const nextModels = modelsFor(harness);
-        const nextModel = nextModels.includes(value.model) ? value.model : (nextModels[0] || "");
-        const nextCard = entry(state.snap.models, nextModel);
-        const efforts = nextCard ? nextCard.efforts : [];
-        update({ harness, model: nextModel, effort: efforts.includes(value.effort) ? value.effort : (nextCard?.default_effort || "") });
-      }, { fk: `r-${role}-harness`, label: t("Harness for role {0}", role) })),
-      h("td", {}, selectBox(models.map((id) => [id, state.snap.models[id].display_name]), value.model, (modelId) => {
-        const next = entry(state.snap.models, modelId);
-        update({ model: modelId, effort: next && next.efforts.includes(value.effort) ? value.effort : (next ? next.default_effort : "") });
-      }, { fk: `r-${role}-model`, label: t("Model for role {0}", role) })),
-      h("td", {}, selectBox((model?.efforts || []).map((v) => [v, effortLabel(v)]), value.effort, (effort) => update({ effort }), { fk: `r-${role}-effort`, label: t("Effort for role {0}", role) })),
-      h("td", {}, iconButton("trash", t("Remove role {0}", role), { cls: "icon-btn danger", onclick: () => { delete d.roles[role]; render(); } })));
-  });
-  const newRoleInput = h("input", { class: "input mono", type: "text", placeholder: t("role name, e.g. docs"), "data-fk": "new-role", "aria-label": t("New role name"),
-    autocomplete: "off", spellcheck: "false",
-    onkeydown: (event) => { if (event.key === "Enter") { event.preventDefault(); addRole(event.target.value); } } });
-  const addRole = (raw) => {
-    const role = raw.trim();
-    if (!ROLE_PATTERN.test(role)) { toast("error", () => t("Use Latin letters, digits, underscores, or hyphens in the role name.")); return false; }
-    if (Object.hasOwn(d.roles, role)) { toast("error", () => t("Role “{0}” already exists.", role)); return false; }
-    const harness = harnessIds()[0];
-    const modelId = modelsFor(harness)[0] || "";
-    d.roles[role] = { harness, model: modelId, effort: entry(state.snap.models, modelId) ? state.snap.models[modelId].default_effort : "" };
-    clearPending("new-role");
-    render();
-    return true;
-  };
-  trackPending("new-role", newRoleInput, () => newRoleInput.value.trim() === "" || addRole(newRoleInput.value));
-  const removedRoles = Object.keys(drawer.original.roles).filter((role) => !Object.hasOwn(d.roles, role));
-
-  const body = [
-    entity && entity.default_changed ? banner("info", t("The built-in preset has changed since your edit. Compare its roles with the new defaults or reset the preset.")) : null,
-    drawer.isNew ? newIdField(t("Preset ID"), t("For example, my-team. The ID cannot be changed later.")) : null,
-    h("div", { class: "fields" },
-      field({ key: "description", label: t("Description"), wide: true, provenance: provenanceOf("description"), hasDefault: Boolean(base) && !isCustom,
-        defaultValue: base ? base.description : undefined,
-        control: textInput(d.description, (v) => setDraft("description", v, false), { fk: "p-description", multiline: true }) }),
-      field({ key: "enabled", label: t("Enabled"), provenance: provenanceOf("enabled"),
-        control: toggle(d.enabled, (v) => setDraft("enabled", v), { fk: "p-enabled", label: t("Enabled"), text: d.enabled ? t("Available for plans") : t("Disabled") }) })),
-    h("div", { class: "sub-title", text: t("Roles") }),
-    h("div", { class: "matrix-wrap" }, h("table", { class: "matrix" },
-      h("thead", {}, h("tr", {}, [t("Role"), t("Harness"), t("Model"), t("Effort"), ""].map((title) => h("th", { scope: "col", text: title })))),
-      h("tbody", {}, roleRows.length ? roleRows : h("tr", {}, h("td", { colspan: 5, class: "field-hint", text: t("No roles yet.") }))))),
-    removedRoles.length ? h("div", { class: "field-hint", text: t("Roles to remove: {0}", removedRoles.join(", ")) }) : null,
-    h("div", { class: "input-row" }, newRoleInput, button(t("Add role"), { cls: "btn", iconName: "plus", onclick: () => addRole(newRoleInput.value) })),
-    base && !isCustom ? h("div", { class: "default-hint" }, h("b", { text: t("Default roles:\n") }),
-      Object.entries(base.roles).map(([role, value]) => `${role}: ${value.harness} · ${value.model} · ${value.effort}`).join("\n")) : null,
-  ];
-  return drawerShell({
-    title: drawer.isNew ? (drawer.deletedElsewhere ? drawer.newId : t("New preset")) : drawer.id, subtitle: null,
-    badges: entity ? [provenanceBadge(entity.provenance)] : [],
-    body, entity, kindLabel: t("preset"), isCustom,
-    onReset: () => resetEntity("preset", drawer.id, isCustom, drawer.id),
-    onSave: () => void savePreset(),
-  });
-}
-
-async function savePreset() {
-  const drawer = state.drawer;
-  const d = drawer.draft;
-  for (const [role, value] of Object.entries(d.roles)) {
-    if (!value.model || !value.effort) { toast("error", () => t("Choose a model and effort for role “{0}”.", role)); return; }
-  }
-  let id = drawer.id;
-  let patch;
-  if (drawer.isNew) {
-    id = validateNewId("presets");
-    if (!id) return;
-    if (!d.description.trim()) { toast("error", () => t("Enter a preset description.")); return; }
-    patch = { description: d.description.trim(), enabled: d.enabled, roles: clone(d.roles), custom: true };
-  } else {
-    patch = {};
-    if (d.description !== drawer.original.description) patch.description = d.description;
-    if (d.enabled !== drawer.original.enabled) patch.enabled = d.enabled;
-    const roles = {};
-    for (const role of Object.keys(drawer.original.roles)) if (!Object.hasOwn(d.roles, role)) roles[role] = null;
-    for (const [role, value] of Object.entries(d.roles)) if (!same(value, entry(drawer.original.roles, role))) roles[role] = clone(value);
-    if (Object.keys(roles).length) patch.roles = roles;
-    if (!Object.keys(patch).length) { toast("info", () => t("No changes")); return; }
-  }
-  if (await mutate("PUT", `/api/presets/${encodeURIComponent(id)}`, { patch }, () => drawer.isNew ? t("Preset added") : t("Preset saved"))) {
-    if (state.drawer === drawer) {
-      state.presetSelected = id;
-      syncUrl();
-      openDrawer("preset", id);
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Limits & security view
 // ---------------------------------------------------------------------------
 const LIMIT_SPECS = DEFAULT_GROUPS.flatMap((group) => group.fields);
@@ -5238,7 +4938,7 @@ function limitsDirty() {
 async function resetAll() {
   const ok = await confirmDialog({
     title: t("Reset all settings to defaults?"),
-    text: t("This will remove all edits to models, harnesses, presets, and limits and restore the built-in catalog."),
+    text: t("This will remove all edits to models, harnesses, roles, limits, and routing policy and restore the built-in catalog."),
     note: t("A backup will be saved before the reset at {0}.bak.<timestamp>", state.paths.user),
     confirmLabel: t("Reset all"), danger: true,
   });
@@ -5275,6 +4975,21 @@ async function resetQuarantined(section, id) {
   });
   if (!ok) return;
   await mutate("POST", "/api/quarantined/reset", { section, id }, () => t("Invalid entry {0} was reset.", name));
+}
+
+/**
+ * A notice, never an error: an old configuration file still carries retired preset settings. They are ignored and everything
+ * else works, so the banner only says how to remove them.
+ */
+function deprecationBanner() {
+  const notices = (state.snap && state.snap.config_deprecations) || [];
+  if (!notices.length) return null;
+  const keys = notices.flatMap((notice) => notice.keys || []);
+  const listed = keys.slice(0, MAX_LISTED_IDS).join(", ") + (keys.length > MAX_LISTED_IDS ? "…" : "");
+  return h("div", { "data-fk": "config-deprecations" }, banner("info",
+    t("Routing presets were retired. Your configuration file still has old preset settings. They are ignored and nothing is broken. To remove them, run this command in a terminal:"),
+    h("div", {}, h("code", { translate: "no", "data-fk": "legacy-presets-command", text: LEGACY_PRESETS_RESET_COMMAND })),
+    keys.length ? h("div", { class: "field-hint", text: t("Ignored settings: {0}", listed) }) : null));
 }
 
 /** Config warnings without the ones the quarantine banner already lists. */
@@ -5541,7 +5256,7 @@ function selectPlan(planId) {
   state.runs.selectedPlan = planId;
   render();
   if (isMobile()) {
-    const detail = document.querySelector(".preset-detail");
+    const detail = document.querySelector(".master-detail");
     if (detail) detail.scrollIntoView({ block: "start" });
   }
 }
@@ -5564,40 +5279,43 @@ function plansView() {
       text: t("A plan appears here once orch_plan_preview stores it. Its waves fill in as the runs progress.") }));
   }
   const selected = plans.find((plan) => plan.plan_id === r.selectedPlan) || plans[0];
-  return h("div", {}, issue, h("div", { class: "split-presets" },
-    h("nav", { class: "preset-list", "aria-label": t("Plan list") }, plans.map((plan) => planListItem(plan, plan === selected))),
+  return h("div", {}, issue, h("div", { class: "split-master" },
+    h("nav", { class: "master-list", "aria-label": t("Plan list") }, plans.map((plan) => planListItem(plan, plan === selected))),
     planDetail(selected)));
 }
 
 function planListItem(plan, current) {
   const select = () => selectPlan(plan.plan_id);
   const waves = plan.waves.length;
-  return h("div", { class: "preset-item", "aria-current": current ? "true" : null, onclick: rowOpener(select) },
-    h("div", { class: "preset-item-row" },
-      h("button", { type: "button", class: "cell-button preset-item-name grow", translate: "no", "data-fk": `plan-select-${plan.plan_id}`,
+  return h("div", { class: "master-item", "aria-current": current ? "true" : null, onclick: rowOpener(select) },
+    h("div", { class: "master-item-row" },
+      h("button", { type: "button", class: "cell-button master-item-name grow", translate: "no", "data-fk": `plan-select-${plan.plan_id}`,
         "aria-current": current ? "true" : null, onclick: select }, plan.plan_id),
       plan.workflow_kind ? badge(plan.workflow_kind, "mono", { translate: "no" }) : null),
-    h("span", { class: "preset-item-meta", translate: "no", text: `${plan.preset} · ${formatWhen(plan.created_at)}` }),
+    // Only a plan stored before presets were retired carries a preset name.
+    h("span", { class: "master-item-meta", translate: "no", text: [plan.preset, formatWhen(plan.created_at)].filter(Boolean).join(" · ") }),
     h("div", { class: "plan-item-progress" }, nodeMeter(plan),
       h("span", { class: "runs-section-meta", text: `${plan.completed_nodes}/${plan.total_nodes}` })),
     h("div", { class: "cell-flags" },
-      h("span", { class: "preset-item-meta", text: `${waves} ${countLabel(waves, "wave")}` }),
+      h("span", { class: "master-item-meta", text: `${waves} ${countLabel(waves, "wave")}` }),
       plan.running_nodes ? statusPill("live", t("{0} running", plan.running_nodes)) : null,
       plan.failed_nodes ? statusPill("danger", t("{0} failed", plan.failed_nodes)) : null,
       plan.unintegrated_count ? statusPill("warn", t("{0} unintegrated", plan.unintegrated_count)) : null,
       plan.unverified_count ? statusPill("warn", t("{0} unverified", plan.unverified_count)) : null,
-      h("span", { class: "preset-item-meta", text: formatCost(plan.total_cost_usd) })));
+      h("span", { class: "master-item-meta", text: formatCost(plan.total_cost_usd) })));
 }
 
 function planDetail(plan) {
   const nodesById = new Map((plan.nodes || []).map((node) => [node.id, node]));
   const allDone = plan.total_nodes > 0 && plan.completed_nodes === plan.total_nodes;
   const tokens = { input_tokens: plan.total_input_tokens, cached_input_tokens: plan.total_cached_tokens, output_tokens: plan.total_output_tokens };
-  return h("section", { class: "preset-detail", "aria-label": t("Plan {0}", plan.plan_id) },
-    h("div", { class: "preset-detail-head" },
+  return h("section", { class: "master-detail", "aria-label": t("Plan {0}", plan.plan_id) },
+    h("div", { class: "master-detail-head" },
       h("div", { class: "grow" },
-        h("h2", { class: "preset-detail-title mono", translate: "no", text: plan.plan_id }),
-        h("p", { class: "preset-detail-desc", text: t("Preset {0} · created {1} · updated {2}", plan.preset, formatWhen(plan.created_at), formatWhen(plan.updated_at)) })),
+        h("h2", { class: "master-detail-title mono", translate: "no", text: plan.plan_id }),
+        h("p", { class: "master-detail-desc", text: plan.preset
+          ? t("Preset {0} · created {1} · updated {2}", plan.preset, formatWhen(plan.created_at), formatWhen(plan.updated_at))
+          : t("Created {0} · updated {1}", formatWhen(plan.created_at), formatWhen(plan.updated_at)) })),
       h("div", { class: "cell-flags" },
         plan.workflow_kind ? badge(plan.workflow_kind, "mono", { translate: "no", title: t("Workflow") }) : null,
         plan.auto_advance ? badge(t("auto-advance"), "info") : null,
@@ -6081,7 +5799,9 @@ function render(options = {}) {
   const quarantine = quarantineBanner();
   if (quarantine) banners.push(quarantine);
   for (const warning of visibleConfigWarnings()) banners.push(banner("", warning));
-  const view = state.tab === "models" ? renderModels() : state.tab === "harnesses" ? renderHarnesses() : state.tab === "presets" ? renderPresets()
+  const deprecation = deprecationBanner();
+  if (deprecation) banners.push(deprecation);
+  const view = state.tab === "models" ? renderModels() : state.tab === "harnesses" ? renderHarnesses()
     : state.tab === "runs" ? renderRuns() : renderLimits();
   main.replaceChildren(...banners, view);
   if (!options.skipDrawer) renderDrawer();

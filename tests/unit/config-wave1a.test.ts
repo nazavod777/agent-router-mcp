@@ -48,13 +48,6 @@ weaknesses = []
 best_for = []
 avoid_for = []
 checked_at = "2026-01-01"
-
-[presets.demo]
-description = "Built-in preset"
-
-[presets.demo.roles]
-review = { harness = "claude", model = "shared-name", effort = "high" }
-draft = { harness = "claude", model = "primary", effort = "low" }
 `;
 
 const MODEL = {
@@ -105,11 +98,12 @@ describe("model IDs take precedence over aliases", () => {
     expect(() => resolveModelAlias("p", { p: "q", q: "p" }, {})).toThrow(/cycle/);
   });
 
-  it("lets a custom model reuse a built-in alias name: presets resolve to the model, silently", async () => {
-    expect(manager.load().presets.demo.roles.review.model).toBe("primary");
+  it("lets a custom model reuse a built-in alias name: the name resolves to the model, silently", async () => {
+    const resolved = (snapshot: ReturnType<ConfigManager["load"]>) => resolveModelAlias("shared-name", snapshot.aliases, snapshot.models);
+    expect(resolved(manager.load())).toBe("primary");
     const snapshot = await writer.upsertModelOverride("shared-name", { ...MODEL, custom: true });
     expect(snapshot.models["shared-name"].display_name).toBe("Custom");
-    expect(snapshot.presets.demo.roles.review.model).toBe("shared-name");
+    expect(resolved(snapshot)).toBe("shared-name");
     expect(snapshot.config_warnings).toEqual([]);
     expect(snapshot.quarantined).toEqual([]);
   });
@@ -118,7 +112,7 @@ describe("model IDs take precedence over aliases", () => {
     writeFileSync(userPath, '[aliases]\nprimary = "somewhere-else"\n');
     const snapshot = manager.load();
     expect(snapshot.config_warnings).toEqual([expect.stringContaining('User alias "primary" is ignored')]);
-    expect(snapshot.presets.demo.roles.draft.model).toBe("primary");
+    expect(resolveModelAlias("primary", snapshot.aliases, snapshot.models)).toBe("primary");
   });
 
   it("manages aliases: set, retarget back to the built-in, reset, and refuse bad targets", async () => {
@@ -132,7 +126,7 @@ describe("model IDs take precedence over aliases", () => {
     await writer.upsertModelOverride("second", { ...MODEL, custom: true });
     snapshot = await writer.upsertAlias("shared-name", "second");
     expect(userToml().aliases["shared-name"]).toBe("second");
-    expect(snapshot.presets.demo.roles.review.model).toBe("second");
+    expect(resolveModelAlias("shared-name", snapshot.aliases, snapshot.models)).toBe("second");
     snapshot = await writer.resetAlias("shared-name");
     expect(snapshot.aliases["shared-name"]).toBe("primary");
     snapshot = await writer.resetAlias("fast");
@@ -248,14 +242,12 @@ context_window = 1000
 checked_at = "2026-01-01"
 colour = "red"
 ${goodCustomModel}
-[presets.broken]
-description = "Points nowhere"
-[presets.broken.roles]
-review = { harness = "claude", model = "nope", effort = "low" }
+[roles.review]
+persona = "bogus"
 `);
     const snapshot = manager.load();
     expect(snapshot.quarantined.map(({ section, id }) => `${section}.${id}`).sort()).toEqual([
-      "harnesses.cluade", "models.bad-effort", "models.on-typo", "models.unknown-key", "presets.broken",
+      "harnesses.cluade", "models.bad-effort", "models.on-typo", "models.unknown-key", "roles.review",
     ]);
     expect(snapshot.quarantined.find((entry) => entry.id === "bad-effort")?.reason).toContain("default_effort");
     expect(snapshot.quarantined.find((entry) => entry.id === "unknown-key")?.reason).toMatch(/colour|Unrecognized/i);
@@ -271,7 +263,7 @@ review = { harness = "claude", model = "nope", effort = "low" }
     expect(snapshot.models.keeper.checked_at).toBe("2026-11-26");
     for (const id of ["on-typo", "bad-effort", "unknown-key"]) expect(snapshot.models[id]).toBeUndefined();
     expect(snapshot.harnesses.cluade).toBeUndefined();
-    expect(snapshot.presets.broken).toBeUndefined();
+    expect(snapshot.roles.review).toBeUndefined();
   });
 
   it("falls back to the built-in definition when a user override of a built-in entity is invalid", () => {
@@ -283,14 +275,12 @@ review = { harness = "claude", model = "nope", effort = "low" }
     expect(snapshot.defaults.max_queue_size).toBe(3);
   });
 
-  it("blames the model override, not the untouched built-in preset, when the override breaks that preset", () => {
+  it("accepts a model override that narrows efforts: no preset can pin the dropped effort any more", () => {
     writeFileSync(userPath, '[defaults]\nmax_queue_size = 3\n[models.primary]\nenabled = true\nefforts = ["high"]\ndefault_effort = "high"\n');
     const snapshot = manager.load();
-    expect(snapshot.presets.demo.roles.draft.model).toBe("primary");
-    expect(snapshot.models.primary.efforts).toEqual(["low", "high"]);
-    expect(snapshot.quarantined).toEqual([expect.objectContaining({ section: "models", id: "primary" })]);
-    expect(snapshot.quarantined[0].reason).toContain('breaks the built-in preset "demo"');
-    expect(snapshot.config_warnings).toEqual([expect.stringContaining("Quarantined models.primary")]);
+    expect(snapshot.models.primary.efforts).toEqual(["high"]);
+    expect(snapshot.quarantined).toEqual([]);
+    expect(snapshot.config_warnings).toEqual([]);
     expect(snapshot.defaults.max_queue_size).toBe(3);
   });
 
@@ -468,7 +458,6 @@ describe("shared entity ID policy", () => {
     }
     await expect(writer.upsertModelOverride("a//b", { ...MODEL, custom: true })).rejects.toThrow(/Id must start/);
     await expect(writer.upsertHarnessOverride("constructor", { driver: "claude", display_name: "x", binary: "x" })).rejects.toThrow(/reserved/);
-    await expect(writer.upsertPresetOverride("bad id", { description: "d", roles: {} })).rejects.toThrow(/Id must start/);
     expect(Object.keys(userToml().models).sort()).toEqual(["acme-1.5", "openai/gpt-5", "qwen3:32b"]);
   });
 

@@ -1,6 +1,6 @@
 import { getRoleDefinition, resolveRoleId } from "../roles/registry.js";
 import type { IsolationMode, ReviewMode, SubtaskRequirements, WorkflowTier } from "../types.js";
-import type { ArtifactInputEdge, PlanSubtaskInput, TournamentDiversity } from "./preview.js";
+import type { ArtifactInputEdge, PlanRouteInput, PlanSubtaskInput, TournamentDiversity } from "./preview.js";
 
 /** P3: class-wide repair sweep brief re-exported cleanly from `delta-packet.ts` (lazy severity rank avoids init cycles). */
 export { buildRepairBrief, type RepairBriefInput } from "../runtime/delta-packet.js";
@@ -55,6 +55,16 @@ export interface WorkflowSpec {
   explorers?: number;
   /** tournament: number of competing candidates, 2..4 (default 2). */
   candidates?: number;
+  /**
+   * tournament: one starting angle per candidate (length must equal the candidate count, each entry 1..MAX_TOURNAMENT_ANGLE_CHARS
+   * characters once trimmed). Refused on any other workflow kind. Never shown to the blind judges.
+   */
+  angles?: string[];
+  /**
+   * tournament: one explicit route per candidate (`candidate_routes[i]` runs candidate `i + 1`); the length must equal the
+   * candidate count. Refused on any other workflow kind with INVALID_INPUT.
+   */
+  candidate_routes?: PlanRouteInput[];
   /** tournament: how candidates are kept independent (default "vendor"). */
   diversity?: TournamentDiversity;
   /** tournament: 2 adds a second blind judge that sees the candidates in reversed order (default 1). */
@@ -128,6 +138,12 @@ export class WorkflowSpecError extends Error {
     this.code = code;
   }
 }
+
+/** Longest tournament starting angle (characters, after trimming). */
+export const MAX_TOURNAMENT_ANGLE_CHARS = 300;
+
+/** The caller-facing name of a workflow request (`WorkflowSpec`). */
+export type WorkflowInput = WorkflowSpec;
 
 export const MIN_EXPLORERS = 2;
 export const MAX_EXPLORERS = 3;
@@ -317,6 +333,8 @@ function validateWorkflow(workflow: WorkflowSpec): void {
       field: "workflow.candidates", candidates: workflow.candidates,
     });
   }
+  validateAngles(workflow);
+  validateCandidateRoutes(workflow);
   validateVisualReview(workflow);
   validateReviewTier(workflow);
   validateExplorerRoles(workflow);
@@ -343,6 +361,36 @@ function validateAcceptanceIds(workflow: WorkflowSpec): void {
 
 function invalidField(message: string, field: string, details: Record<string, unknown> = {}): WorkflowSpecError {
   return new WorkflowSpecError(message, { field, ...details }, "INVALID_INPUT");
+}
+
+/** Refuses `angles` outside a tournament and a malformed list; their length and content are checked against the candidate count at preview. */
+function validateAngles(workflow: WorkflowSpec): void {
+  if (workflow.angles === undefined) return;
+  if (workflow.kind !== "tournament") {
+    throw invalidField("angles are only supported on tournament workflows: they give each competing candidate its own starting angle. " +
+      `Remove workflow.angles from this ${workflow.kind} workflow.`, "workflow.angles", { kind: workflow.kind });
+  }
+  if (!isStringList(workflow.angles)) {
+    throw invalidField("workflow.angles must be a list of strings, one per candidate.", "workflow.angles");
+  }
+}
+
+/** Refuses `candidate_routes` outside a tournament, a non-list value and a list whose length differs from the candidate count. */
+function validateCandidateRoutes(workflow: WorkflowSpec): void {
+  const routes: unknown = workflow.candidate_routes;
+  if (routes === undefined) return;
+  if (workflow.kind !== "tournament") {
+    throw invalidField("candidate_routes are only supported on tournament workflows: they give each competing candidate its own route. " +
+      `Remove workflow.candidate_routes from this ${workflow.kind} workflow.`, "workflow.candidate_routes", { kind: workflow.kind });
+  }
+  if (!Array.isArray(routes)) {
+    throw invalidField("workflow.candidate_routes must be a list of { model, harness?, effort? }, one per candidate.", "workflow.candidate_routes");
+  }
+  const candidates = workflow.candidates ?? DEFAULT_TOURNAMENT_CANDIDATES;
+  if (routes.length !== candidates) {
+    throw invalidField(`workflow.candidate_routes length (${routes.length}) must match the candidate count (${candidates}).`,
+      "workflow.candidate_routes", { candidate_routes_length: routes.length, candidates });
+  }
 }
 
 function validateVisualReview(workflow: WorkflowSpec): void {
@@ -1114,6 +1162,8 @@ function tournament(workflow: TemplateSpec): PlanSubtaskInput[] {
     id: "solve", title: titled(workflow, "Best-of-N solution"), task_type: workflow.author_task_type ?? DEFAULT_AUTHOR_TASK_TYPE,
     mode: "write", isolation: "worktree", output: "patch_report",
     candidates: workflow.candidates ?? DEFAULT_TOURNAMENT_CANDIDATES,
+    ...(workflow.angles !== undefined ? { angles: [...workflow.angles] } : {}),
+    ...(workflow.candidate_routes !== undefined ? { candidate_routes: workflow.candidate_routes.map((route) => ({ ...route })) } : {}),
     diversity: workflow.diversity ?? "vendor",
     judge_permutations: workflow.judge_permutations ?? 1,
     ...forward(workflow, { scope: true, acceptance: true, prompt: true }),

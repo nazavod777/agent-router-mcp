@@ -49,6 +49,8 @@ const VERDICT_CHANGES = { decision: "request_changes", reasons: ["Missing test."
 const PATCH_REPORT = { files_changed: ["src/feature.ts"], checks_run: ["npm test"], checks_passed: true, open_issues: [] };
 
 const BASE_ITEM = { harness: "claude", model: "claude-sonnet-5-5", effort: "low" } as const;
+/** A route at the quality floor of the review roles: `defaults.enforce_role_floors` admits a role-bound review on nothing less. */
+const REVIEW_ROUTE = { model: "claude-opus-5-5", effort: "medium" } as const;
 const readonlyItem = (id: string, extra: Partial<StoredPlanItem> = {}): StoredPlanItem =>
   ({ ...BASE_ITEM, id, mode: "readonly", isolation: "shared", ...extra });
 const writeItem = (id: string, extra: Partial<StoredPlanItem> = {}): StoredPlanItem =>
@@ -412,7 +414,7 @@ describe("OrchestratorRunner evolution (capture, contracts, plan DAG, stalls, in
         plan_id: planId, cwd: repo, items: [
           writeItem("author", { prompt: script(writeFileCode("feature.txt", "first") + say("done")) }),
           readonlyItem("review", {
-            role: "spec_review", depends_on: ["author"], output: "verdict", scope: ["feature.txt"],
+            ...REVIEW_ROUTE, role: "spec_review", depends_on: ["author"], output: "verdict", scope: ["feature.txt"],
             acceptance: ["Inspect the exact captured file."], prompt: script(say(fence(VERDICT_APPROVE))),
           }),
           readonlyItem("ship", { depends_on: ["review"], prompt: script(say("ship")) }),
@@ -466,7 +468,7 @@ describe("OrchestratorRunner evolution (capture, contracts, plan DAG, stalls, in
       savePlan({ plan_id: planId, cwd: repo, items: [
         readonlyItem("producer", { prompt: script(say("first-snapshot")) }),
         readonlyItem("review", {
-          role: "review", inputs: [{ from: "producer", part: "summary" }], prompt: script(say("reviewed")),
+          ...REVIEW_ROUTE, role: "review", inputs: [{ from: "producer", part: "summary" }], prompt: script(say("reviewed")),
         }),
       ] });
       await runner.run({ plan_id: planId, subtask_id: "producer" });
@@ -693,7 +695,7 @@ describe("OrchestratorRunner evolution (capture, contracts, plan DAG, stalls, in
       const planId = "reviewed-stage";
       savePlan({ plan_id: planId, cwd: repo, items: [
         writeItem("author", { prompt: script(writeFileCode("feature.txt", "first") + say("built")) }),
-        readonlyItem("review", { role: "review", depends_on: ["author"], output: "verdict", prompt: script(say(fence(VERDICT_APPROVE))) }),
+        readonlyItem("review", { ...REVIEW_ROUTE, role: "review", depends_on: ["author"], output: "verdict", prompt: script(say(fence(VERDICT_APPROVE))) }),
       ] });
       await runner.run({ plan_id: planId, subtask_id: "author" });
       await runner.run({ plan_id: planId, subtask_id: "review" });
@@ -1062,7 +1064,11 @@ describe("OrchestratorRunner evolution (capture, contracts, plan DAG, stalls, in
       expect(failed.error).toMatchObject({ code: "PROVIDER_OVERLOADED", safe_to_reroute: true });
       const rerouted = await waitFor(() => runner.listJobs({ planId: "reroute-ok" }).find((job) => job.job_id !== failed.job_id), "the rerouted job");
       expect(rerouted.subtask_id).toBe("flaky");
-      expect(await waitFor(() => invocations[1], "the rerouted invocation")).toMatchObject({ prompt, systemContext });
+      const reroutedInvocation = await waitFor(() => invocations[1], "the rerouted invocation");
+      expect(reroutedInvocation.prompt).toBe(prompt);
+      // The role brief comes first; the caller's system context must still arrive whole, exactly once.
+      expect(reroutedInvocation.systemContext?.split(systemContext)).toHaveLength(2);
+      expect(reroutedInvocation.systemContext).toBe(invocations[0].systemContext);
     });
 
     it.each([

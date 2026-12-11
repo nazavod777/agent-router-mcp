@@ -45,8 +45,11 @@ import type {
 const LABEL = "Pi";
 const SYSTEM_PROMPT_FILE = "pi-system.txt";
 const READONLY_TOOLS = "read,grep,find,ls";
-/** Tool, extension and MCP switches widen the tool set; `--export` writes the session to a file. */
-const FORBIDDEN_READONLY_ARGS = /^(?:--tools|-t|--extension|-e|--mcp|--export)(?:=|$)/;
+/**
+ * Tool, extension and MCP switches widen the tool set; `--export` writes the session to a file; `--skill` loads an explicit
+ * skill that `--no-skills` does not stop.
+ */
+const FORBIDDEN_READONLY_ARGS = /^(?:--tools|-t|--extension|-e|--mcp|--export|--skill)(?:=|$)/;
 export const PI_UNSANDBOXED_WRITE_WARNING =
   "Pi write mode runs without an OS filesystem sandbox (unsandboxed). Prefer isolation='worktree'.";
 const FAILED_STOP_REASONS = new Set(["error", "aborted", "failed"]);

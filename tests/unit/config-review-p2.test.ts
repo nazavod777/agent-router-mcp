@@ -50,17 +50,10 @@ ${CARD}
 harness = "claude"
 display_name = "Beta"
 ${CARD}
-
-[presets.balanced]
-description = "Built-in"
-
-[presets.balanced.roles]
-deep = { harness = "claude", model = "alpha", effort = "high" }
-quick = { harness = "claude", model = "beta", effort = "low" }
 `;
 
-/** A valid model override that still breaks the untouched built-in preset (alpha no longer offers "high"). */
-const BREAKING_ALPHA = '[models.alpha]\nefforts = ["low"]\ndefault_effort = "low"\n';
+/** A model override that breaks its own entity: the inherited default_effort "high" is no longer among the efforts. */
+const BREAKING_ALPHA = '[models.alpha]\nefforts = ["low"]\n';
 
 let directory: string;
 let defaultPath: string;
@@ -81,45 +74,21 @@ afterEach(() => { rmSync(directory, { recursive: true, force: true }); });
 const userToml = (): Record<string, any> => parse(readFileSync(userPath, "utf8")) as Record<string, any>;
 
 describe("P2-6A: quarantine blames only the offending entity override", () => {
-  it("keeps a valid override on another model of the same preset", () => {
+  it("keeps a valid override on another model of the same harness", () => {
     writeFileSync(userPath, `[defaults]\nmax_queue_size = 7\n[harnesses.codex]\nenabled = false\n[models.beta]\nenabled = false\n${BREAKING_ALPHA}`);
     const snapshot = manager.load();
     expect(snapshot.quarantined.map(({ section, id }) => `${section}.${id}`)).toEqual(["models.alpha"]);
     expect(snapshot.models.alpha.efforts).toEqual(["low", "high"]);
-    // The unrelated overrides survive: beta stays disabled although it is a role model of the very preset that broke.
+    // The unrelated overrides survive next to the quarantined one.
     expect(snapshot.models.beta.enabled).toBe(false);
     expect(snapshot.models.beta.provenance).toBe("overridden");
     expect(snapshot.harnesses.codex.enabled).toBe(false);
     expect(snapshot.defaults.max_queue_size).toBe(7);
-    expect(snapshot.presets.balanced.roles.deep.model).toBe("alpha");
-  });
-});
-
-describe("P2-6A (precision): only a model whose override actually causes the break is blamed", () => {
-  it("leaves an innocent override alone when a user alias redirects a role to a model it cannot serve", () => {
-    // `shared` -> gamma (a codex model) makes the claude role fail, but gamma's own harmless override is not the cause.
-    const catalog = `${CATALOG}
-[models.gamma]
-harness = "codex"
-display_name = "Gamma"
-${CARD}
-
-[presets.aliased]
-description = "Uses an alias"
-
-[presets.aliased.roles]
-deep = { harness = "claude", model = "shared", effort = "high" }
-`;
-    writeFileSync(defaultPath, catalog);
-    writeFileSync(userPath, '[aliases]\nshared = "gamma"\n[models.gamma]\ndisplay_name = "G2"\n');
-    const snapshot = manager.load();
-    expect(snapshot.models.gamma.display_name).toBe("G2");
-    expect(snapshot.quarantined.map(({ section, id }) => `${section}.${id}`).sort()).toEqual(["presets.aliased"]);
   });
 });
 
 describe("P2-6B: writes are not blocked by an untouched, already quarantined entity", () => {
-  it("lets unrelated edits through while a valid override that breaks a built-in preset is quarantined", async () => {
+  it("lets unrelated edits through while a broken model override is quarantined", async () => {
     writeFileSync(userPath, BREAKING_ALPHA);
     expect(manager.load().quarantined).toEqual([expect.objectContaining({ section: "models", id: "alpha" })]);
 
@@ -130,16 +99,16 @@ describe("P2-6B: writes are not blocked by an untouched, already quarantined ent
     const afterModel = await writer.upsertModelOverride("beta", { display_name: "Renamed" });
     expect(afterModel.models.beta.display_name).toBe("Renamed");
     // The broken override is neither dropped nor fixed by the unrelated writes.
-    expect(userToml().models.alpha).toMatchObject({ efforts: ["low"], default_effort: "low" });
+    expect(userToml().models.alpha).toEqual({ efforts: ["low"] });
     expect(afterModel.quarantined).toEqual([expect.objectContaining({ id: "alpha" })]);
   });
 
   it("still rejects a write that touches an entity and leaves it quarantined, or that breaks a new one", async () => {
     writeFileSync(userPath, BREAKING_ALPHA);
     const before = readFileSync(userPath);
-    await expect(writer.upsertModelOverride("alpha", { display_name: "Still breaks" })).rejects.toThrow(/presets\.balanced/);
-    // A different model whose new override breaks the preset is a new offender and is refused.
-    await expect(writer.upsertModelOverride("beta", { efforts: ["high"], default_effort: "high" })).rejects.toThrow(/presets\.balanced/);
+    await expect(writer.upsertModelOverride("alpha", { display_name: "Still breaks" })).rejects.toThrow(/"alpha",\s*"default_effort"/);
+    // A different model whose new override is broken in the same way is a new offender and is refused.
+    await expect(writer.upsertModelOverride("beta", { efforts: ["low"] })).rejects.toThrow(/"beta",\s*"default_effort"/);
     expect(readFileSync(userPath)).toEqual(before);
   });
 
@@ -173,12 +142,15 @@ describe("P2-7: a malformed entity quarantines only itself", () => {
       "[models]\nbroken = false\nghost = [1, 2]",
       "[models.beta]\nenabled = false",
       "[presets]\ndemo = 3",
+      "[roles]\nreview = 3",
       '[aliases]\nbad = 5\nempty = ""\nfine = "beta"',
     ].join("\n"));
     const snapshot = manager.load();
+    // The retired `[presets]` table is ignored with a notice; it is never an entity to quarantine.
     expect(snapshot.quarantined.map(({ section, id }) => `${section}.${id}`).sort()).toEqual([
-      "aliases.bad", "aliases.empty", "harnesses.codex", "models.broken", "models.ghost", "presets.demo",
+      "aliases.bad", "aliases.empty", "harnesses.codex", "models.broken", "models.ghost", "roles.review",
     ]);
+    expect(snapshot.config_deprecations).toEqual([expect.objectContaining({ code: "LEGACY_PRESETS_IGNORED", keys: ["presets.demo"] })]);
     // Nothing else was dropped: the disabled harness and model, the default, and the valid alias all still apply.
     expect(snapshot.harnesses.claude.enabled).toBe(false);
     expect(snapshot.models.beta.enabled).toBe(false);

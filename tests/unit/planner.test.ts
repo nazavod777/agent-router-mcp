@@ -1,11 +1,14 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigManager, type ConfigSnapshot } from "../../src/config/resolver.js";
 import {
   MAX_AUTO_ADVANCE_SUBTASKS, MAX_CANDIDATES, PlanPreviewError, buildPlanPreview, delegationAvailability, findScopeViolations, matchesScope,
   normalizeScopePattern, scopesOverlap, suggestRuntimeAlternatives, validateScopePatterns, type PlanPreviewResult, type PlanSubtaskInput,
 } from "../../src/planner/preview.js";
 import { ROLES, inferVendorFamily, keywordsForRole } from "../../src/roles/registry.js";
+import { PlanLedger, buildPersistedPlanRecord } from "../../src/runtime/plan-ledger.js";
 import type { DriverKind, HarnessHealth } from "../../src/types.js";
 
 const CATALOG_PATH = join(import.meta.dirname, "../../defaults/catalog.toml");
@@ -92,7 +95,7 @@ describe("inferVendorFamily", () => {
 describe("buildPlanPreview", () => {
   const config = loadConfig();
 
-  it.each([undefined, "", "   "])("uses the balanced preset for %j and maps roles to harness/model/effort", (preset) => {
+  it.each([undefined, "", "   "])("routes through the model pool whatever the retired preset argument is (%j)", (preset) => {
     const result = buildPlanPreview({
       config,
       preset,
@@ -101,7 +104,7 @@ describe("buildPlanPreview", () => {
         { id: "b", title: "Review", task_type: "review" },
       ],
     });
-    expect(result.preset).toBe("balanced");
+    expect(result).not.toHaveProperty("preset");
     expect(result.plan_id).toMatch(/^plan_[0-9a-f]{12}$/);
     expect(result.items[0]).toMatchObject({
       harness: "claude",
@@ -109,10 +112,11 @@ describe("buildPlanPreview", () => {
       effort: "high",
       mode: "readonly",
       isolation: "shared",
-      selection_source: "preset",
+      selection_source: "pool",
     });
-    expect(result.items[1]).toMatchObject({ harness: "codex", model: "gpt-6.2-sol", security_guarantee: "os_sandbox" });
+    expect(result.items[1]).toMatchObject({ harness: "codex", model: "gpt-6.2-sol", security_guarantee: "os_sandbox", selection_source: "pool" });
     expect(result.config_revision).toBe(config.revision);
+    expect(result.deprecations).toEqual(preset === undefined ? undefined : [{ code: "LEGACY_PRESET_ARGUMENT_IGNORED", keys: ["preset"] }]);
   });
 
   it("uses Russian only when requested and lets tool input override the configured locale", () => {
@@ -140,28 +144,21 @@ describe("buildPlanPreview", () => {
     ["test_implementation", "testing", "write"],
     ["sql_data", "data_sql", "readonly"],
     ["docs", "writing", "write"],
-  ] as const)("routes %s through the canonical %s preset role", (alias, canonical, mode) => {
-    const expanded = structuredClone(config);
-    const roles = expanded.presets.balanced.roles;
-    roles[canonical] ??= roles.implementation;
-    const result = buildPlanPreview({
-      config: expanded,
-      subtasks: [{ id: "a", title: "Alias", task_type: alias }],
-    });
-    expect(result.items[0]).toMatchObject({
-      ...roles[canonical], task_type: alias, mode, selection_source: "preset",
+  ] as const)("routes %s through the pool exactly like the canonical %s role", (alias, canonical, mode) => {
+    const [aliased] = buildPlanPreview({ config, subtasks: [{ id: "a", title: "Alias", task_type: alias }] }).items;
+    const [direct] = buildPlanPreview({ config, subtasks: [{ id: "a", title: "Alias", task_type: canonical }] }).items;
+    expect(aliased).toMatchObject({
+      harness: direct.harness, model: direct.model, effort: direct.effort, task_type: alias, mode, selection_source: "pool",
     });
   });
 
-  it("uses an exact custom preset role before resolving its alias", () => {
-    const expanded = structuredClone(config);
-    const roles = expanded.presets.balanced.roles;
-    roles.planning = roles.implementation;
-    const result = buildPlanPreview({
-      config: expanded,
-      subtasks: [{ id: "a", title: "Design", task_type: "planning" }],
-    });
-    expect(result.items[0]).toMatchObject({ ...roles.planning, mode: "readonly", selection_source: "preset" });
+  it("resolves an alias role to the canonical role a plan route is keyed by", () => {
+    const [direct] = buildPlanPreview({ config, subtasks: [{ id: "a", title: "Design", task_type: "planning" }] }).items;
+    const [routed] = buildPlanPreview({
+      config, routes: { architecture: { model: "gpt-6.2-sol" } }, subtasks: [{ id: "a", title: "Design", task_type: "planning" }],
+    }).items;
+    expect(direct).toMatchObject({ selection_source: "pool", mode: "readonly" });
+    expect(routed).toMatchObject({ model: "gpt-6.2-sol", selection_source: "route", mode: "readonly" });
   });
 
   it.each([
@@ -182,9 +179,10 @@ describe("buildPlanPreview", () => {
     expect(result.markdown_table).toContain("⚠ self-review");
   });
 
+  // Consultation advisors are advisor roles (architecture, second_opinion, security, root_cause); research rows are not.
   const advisors: PlanSubtaskInput[] = [
-    { id: "first", title: "Research design", task_type: "research", override: { model: "deepseek-v4-pro" } },
-    { id: "second", title: "Check design", task_type: "research", override: { model: "pi-deepseek-v4-pro" } },
+    { id: "first", title: "Design advice", task_type: "architecture", override: { model: "deepseek-v4-pro" } },
+    { id: "second", title: "Check design", task_type: "second_opinion", override: { model: "pi-deepseek-v4-pro" } },
   ];
 
   it.each([
@@ -284,47 +282,60 @@ describe("buildPlanPreview", () => {
     expect(result.items[0].warnings.join("\n")).toContain("self-review");
   });
 
-  /** Exact preset IDs shipped in defaults/catalog.toml; a missing one must fail, never fall back to another preset. */
+  /** Preset ids the catalog used to ship; callers may still send them, and the planner routes through none of them. */
   const BUILTIN_PRESET_IDS = [
     "balanced", "max-quality", "budget", "open-weights", "ui-sprint", "security-audit", "deep-refactor", "fast-sprint",
   ];
+  const allRoleSubtasks = Object.keys(ROLES).map((role) => ({ id: role, title: role, task_type: role }));
 
-  it("ships every built-in preset id in the original catalog and nothing else", () => {
-    expect(Object.keys(config.presets).sort()).toEqual([...BUILTIN_PRESET_IDS].sort());
+  it("resolves the built-in catalog without any preset table", () => {
+    expect(config).not.toHaveProperty("presets");
+    expect(config.defaults).not.toHaveProperty("default_preset");
+    expect(config.defaults).not.toHaveProperty("auto_presets");
+    expect(config.config_deprecations).toEqual([]);
   });
 
-  it.each(BUILTIN_PRESET_IDS)("routes all 25 canonical roles with the %s preset from the original catalog", (preset) => {
-    const presetConfig = config.presets[preset];
-    expect(presetConfig, `catalog preset ${preset}`).toBeDefined();
-    const subtasks = Object.keys(ROLES).map((role) => ({ id: role, title: role, task_type: role }));
-    const result = buildPlanPreview({ config, subtasks, preset });
+  it("routes all 25 canonical roles through the pool with a supported effort and no blocked row", () => {
+    const result = buildPlanPreview({ config, subtasks: allRoleSubtasks });
     expect(result.items).toHaveLength(25);
     expect(result.items.filter((item) => item.mode === "readonly")).toHaveLength(15);
     expect(result.items.filter((item) => item.mode === "write")).toHaveLength(10);
+    expect(result.launchable).toBe(true);
     for (const item of result.items) {
-      const selected = presetConfig.roles[item.task_type];
-      if (selected) {
-        expect(item).toMatchObject({ ...selected, selection_source: "preset" });
-      } else {
-        expect(item.selection_source).toBe("catalog_match");
-      }
-      expect(config.models[item.model].efforts).toContain(item.effort);
+      expect(item.selection_source, item.task_type).toBe("pool");
+      expect(item.blocked_reason, item.task_type).toBeUndefined();
+      expect(config.models[item.model].efforts, item.task_type).toContain(item.effort);
     }
   });
 
-  it("resolves a different preset and rejects unknown or disabled presets", () => {
-    const budget = buildPlanPreview({ config, preset: "budget", subtasks: [{ id: "a", title: "Impl", task_type: "implementation" }] });
-    expect(budget.items[0]).toMatchObject({
-      ...config.presets.budget.roles.implementation, mode: "write", selection_source: "preset",
-    });
+  it.each(BUILTIN_PRESET_IDS)("ignores the legacy %s preset: routing is identical to the pool's", (preset) => {
+    const baseline = buildPlanPreview({ config, subtasks: allRoleSubtasks });
+    const legacy = buildPlanPreview({ config, subtasks: allRoleSubtasks, preset });
+    const route = (item: PlanPreviewResult["items"][number]) => [item.task_type, item.harness, item.model, item.effort, item.selection_source];
+    expect(legacy.items.map(route)).toEqual(baseline.items.map(route));
+    expect(legacy.deprecations).toEqual([{ code: "LEGACY_PRESET_ARGUMENT_IGNORED", keys: ["preset"] }]);
+    expect(baseline.deprecations).toBeUndefined();
+    expect(legacy.items.some((item) => (item.selection_source as string) === "preset")).toBe(false);
+  });
 
-    expectPlanError(() => buildPlanPreview({ config, preset: "nope", subtasks: [{ id: "a", title: "x", task_type: "review" }] }),
-      "PLAN_NOT_FOUND", /does not exist/);
+  it("accepts any legacy preset value, known or unknown, without a PLAN_NOT_FOUND", () => {
+    const subtasks = [{ id: "a", title: "x", task_type: "review" }];
+    const baseline = buildPlanPreview({ config, subtasks }).items[0];
+    for (const preset of ["nope", "budget", "auto"]) {
+      const plan = buildPlanPreview({ config, preset, subtasks });
+      expect(plan.items[0]).toMatchObject({ model: baseline.model, effort: baseline.effort, selection_source: "pool" });
+      expect(plan.deprecations).toEqual([{ code: "LEGACY_PRESET_ARGUMENT_IGNORED", keys: ["preset"] }]);
+    }
+  });
 
-    const disabled = structuredClone(config);
-    disabled.presets.budget.enabled = false;
-    expectPlanError(() => buildPlanPreview({ config: disabled, preset: "budget", subtasks: [{ id: "a", title: "x", task_type: "review" }] }),
-      "PLAN_NOT_FOUND", /disabled/);
+  it("reports a retired include_preset_roles beside preset, in declaration order, and routes identically", () => {
+    const subtasks = [{ id: "a", title: "x", task_type: "review" }];
+    const baseline = buildPlanPreview({ config, subtasks }).items[0];
+    const alone = buildPlanPreview({ config, subtasks, include_preset_roles: false });
+    expect(alone.deprecations).toEqual([{ code: "LEGACY_PRESET_ARGUMENT_IGNORED", keys: ["include_preset_roles"] }]);
+    expect(alone.items[0]).toMatchObject({ model: baseline.model, effort: baseline.effort, selection_source: "pool" });
+    const both = buildPlanPreview({ config, subtasks, preset: "budget", include_preset_roles: true });
+    expect(both.deprecations).toEqual([{ code: "LEGACY_PRESET_ARGUMENT_IGNORED", keys: ["preset", "include_preset_roles"] }]);
   });
 
   it("applies explicit overrides, resolves aliases, and keeps the user's choice", () => {
@@ -343,36 +354,34 @@ describe("buildPlanPreview", () => {
     expect(result.items[2]).toMatchObject({ model: "claude-opus-5-5", effort: "max", selection_source: "override" });
   });
 
-  it("replaces a preset harness that is not installed with an installed catalog candidate", () => {
+  it("ranks a harness that is not installed behind an installed one, so the pool picks the installed candidate", () => {
     const result = buildPlanPreview({
       config,
       healthByHarness: { claude: health("claude", { installed: false }), codex: health("codex") },
       subtasks: [{ id: "a", title: "Design", task_type: "architecture" }],
     });
-    expect(result.items[0]).toMatchObject({ harness: "codex", selection_source: "catalog_match", harness_installed: true });
-    expect(result.items[0].warnings).toContain("Harness claude from preset balanced is not installed. Using an available alternative.");
+    expect(result.items[0]).toMatchObject({ harness: "codex", selection_source: "pool", harness_installed: true });
+    // The pool never offers the unavailable harness first, so there is nothing to warn about or replace.
+    expect(result.items[0].warnings).toEqual([]);
     expect(config.models[result.items[0].model].efforts).toContain(result.items[0].effort);
   });
 
-  it.each([
-    [undefined, /claude from preset balanced is not authenticated/],
-    ["ru", /claude из пресета balanced не авторизован/],
-  ] as const)("replaces an unauthenticated preset harness with a ready alternative (locale %s)", (locale, warning) => {
+  it.each([undefined, "ru"] as const)("ranks an unauthenticated harness behind a ready one (locale %s)", (locale) => {
     const plan = buildPlanPreview({
       config, locale, subtasks: [{ id: "a", title: "Design", task_type: "architecture" }],
       healthByHarness: { claude: health("claude", { auth_status: "unauthenticated" }), codex: health("codex") },
     });
-    expect(plan.items[0]).toMatchObject({ harness: "codex", harness_installed: true,
-      harness_auth_status: "ready", selection_source: "catalog_match", warnings: expect.arrayContaining([expect.stringMatching(warning)]) });
+    expect(plan.items[0]).toMatchObject({ harness: "codex", harness_installed: true, harness_auth_status: "ready", selection_source: "pool" });
+    expect(plan.items[0].warnings).toEqual([]);
   });
 
-  it("keeps the preset choice with a warning when no installed replacement exists", () => {
+  it("still shows the best pool candidate with a warning when no installed alternative exists", () => {
     const result = buildPlanPreview({
       config,
       healthByHarness: { claude: health("claude", { installed: false }) },
       subtasks: [{ id: "a", title: "Design", task_type: "architecture" }],
     });
-    expect(result.items[0]).toMatchObject({ harness: "claude", model: "claude-opus-5-5", selection_source: "preset" });
+    expect(result.items[0]).toMatchObject({ harness: "claude", model: "claude-opus-5-5", selection_source: "pool" });
     expect(result.items[0].warnings).toContain("harness claude is not installed");
   });
 
@@ -424,9 +433,9 @@ describe("buildPlanPreview", () => {
     tied.models["cursor-auto"] = { ...card, harness: "cursor" };
     tied.models["opencode-default"] = { ...card, harness: "opencode" };
     const result = buildPlanPreview({
-      config: tied, preset: "balanced", subtasks: [{ id: "a", title: "x", task_type: "custom_role", mode: "write" }],
+      config: tied, subtasks: [{ id: "a", title: "x", task_type: "custom_role", mode: "write" }],
     });
-    expect(result.items[0]).toMatchObject({ model: "opencode-default", selection_source: "catalog_match" });
+    expect(result.items[0]).toMatchObject({ model: "opencode-default", selection_source: "pool" });
   });
 
   it("rejects invalid overrides without silent fallback", () => {
@@ -495,10 +504,9 @@ describe("buildPlanPreview", () => {
     stale.models["claude-opus-5-5"].cost_tier = "premium";
     const result = buildPlanPreview({
       config: stale,
-      preset: "budget",
       cwdDirty: true,
       subtasks: [
-        { id: "a", title: "Impl", task_type: "implementation" },
+        { id: "a", title: "Impl", task_type: "implementation", override: { model: "cursor-auto" } },
         { id: "b", title: "UI", task_type: "ui" },
         { id: "c", title: "Arch", task_type: "architecture", override: { model: "claude-opus-5-5" } },
       ],
@@ -515,24 +523,17 @@ describe("buildPlanPreview", () => {
     expect(result.warnings.some((warning) => warning.startsWith("#3: premium"))).toBe(true);
   });
 
-  it("falls back to best_for catalog matching for task types without a preset role", () => {
-    const withMissingRole = structuredClone(config);
-    delete withMissingRole.presets["ui-sprint"].roles.security;
-    const result = buildPlanPreview({
-      config: withMissingRole, preset: "ui-sprint", subtasks: [{ id: "a", title: "Audit", task_type: "security" }],
-    });
-    expect(result.items[0].selection_source).toBe("catalog_match");
+  it("ranks the pool by the model cards' tier for a verdict role", () => {
+    const result = buildPlanPreview({ config, subtasks: [{ id: "a", title: "Audit", task_type: "security" }] });
+    expect(result.items[0].selection_source).toBe("pool");
     expect(result.items[0].mode).toBe("readonly");
     expect(result.items[0].tier).toBe("deep");
   });
 
   it("prefers ready harnesses for catalog matches when health is provided", () => {
-    const withMissingRole = structuredClone(config);
-    delete withMissingRole.presets["ui-sprint"].roles.security;
     const allDown = Object.fromEntries(Object.keys(config.harnesses).map((id) => [id, health(id, { installed: false })]));
     const result = buildPlanPreview({
-      config: withMissingRole,
-      preset: "ui-sprint",
+      config,
       healthByHarness: { ...allDown, dsh: health("dsh") },
       subtasks: [{ id: "a", title: "Audit", task_type: "security" }],
     });
@@ -761,13 +762,17 @@ describe("failover routing", () => {
   });
 
   it.each([["en", "recently failed in this session"], ["ru", "недавно упал в этой сессии"]] as const)(
-    "routes around active quota cooldowns in %s", (locale, warning) => {
+    "routes the pool around active quota cooldowns, and warns only for an explicit route kept despite one, in %s", (locale, warning) => {
       const input = { locale, config: loadConfig(), healthByHarness: ready, subtasks: [subtask] };
       const [chosen] = buildPlanPreview({ ...input, runtimeDegradations: [quota] }).items;
-      expect(chosen.harness).toBe("codex");
-      expect(chosen.warnings.join(" ")).toContain(warning + " (QUOTA_EXCEEDED: out of credits)");
+      expect(chosen).toMatchObject({ harness: "codex", selection_source: "pool" });
+      expect(chosen.warnings.join(" ")).not.toContain(warning);
       expect(buildPlanPreview({ ...input, runtimeDegradations: [{ ...quota, expires_at: "2000-01-01T00:00:00Z" }] })
         .items[0].harness).toBe("claude");
+      // An explicit model is never replaced: it is kept, and the row says it was selected despite the cooldown.
+      const [pinned] = buildPlanPreview({ ...input, subtasks: [{ ...subtask, override: { model: "claude-opus-5-5" } }], runtimeDegradations: [quota] }).items;
+      expect(pinned).toMatchObject({ harness: "claude", selection_source: "override" });
+      expect(pinned.warnings.join(" ")).toContain(warning + " (QUOTA_EXCEEDED: out of credits)");
     });
 
   it("honors the saved plan's excluded harnesses and models in runtime alternatives", () => {
@@ -985,40 +990,22 @@ describe("host vendor normalization", () => {
   });
 });
 
-describe("built-in presets", () => {
+describe("pool-routed implementation with independent review", () => {
   const config = loadConfig();
   const selfReview = (warnings: readonly string[]) => warnings.filter((warning) => warning.startsWith("self-review"));
 
-  it("ships all 8 presets", () => {
-    expect(Object.keys(config.presets).sort()).toEqual([
-      "balanced", "budget", "deep-refactor", "fast-sprint", "max-quality", "open-weights", "security-audit", "ui-sprint",
-    ]);
-  });
-
-  it.each(["balanced", "budget", "deep-refactor", "fast-sprint", "max-quality", "open-weights", "security-audit", "ui-sprint"])(
-    "%s plans an implementation with an independent review and security pass without self-review warnings", (preset) => {
-      for (const reviewRole of ["review", "security"]) {
-        const plan = buildPlanPreview({
-          config, preset,
-          subtasks: [
-            { id: "impl", title: "Implement", task_type: "implementation", mode: "write" },
-            { id: "check", title: "Check", task_type: reviewRole },
-          ],
-        });
-        expect(plan.items.flatMap((item) => selfReview(item.warnings)), `${preset} implementation + ${reviewRole}`).toEqual([]);
-        expect(selfReview(plan.warnings), `${preset} implementation + ${reviewRole} (plan)`).toEqual([]);
-        expect(inferVendorFamily(config.models[plan.items[1].model], plan.items[1].driver))
-          .not.toBe(inferVendorFamily(config.models[plan.items[0].model], plan.items[0].driver));
-      }
+  it.each(["review", "security"])("plans an implementation with an independent %s pass without self-review warnings", (reviewRole) => {
+    const plan = buildPlanPreview({
+      config,
+      subtasks: [
+        { id: "impl", title: "Implement", task_type: "implementation", mode: "write" },
+        { id: "check", title: "Check", task_type: reviewRole },
+      ],
     });
-
-  it("routes the three repaired presets to the intended reviewers", () => {
-    const role = (preset: string, name: string) => config.presets[preset].roles[name];
-    expect(role("ui-sprint", "review")).toEqual({ harness: "claude", model: "claude-opus-5-5", effort: "high" });
-    expect(role("ui-sprint", "security")).toEqual({ harness: "claude", model: "claude-opus-5-5", effort: "high" });
-    expect(role("deep-refactor", "review")).toEqual({ harness: "codex", model: "gpt-6.2-astra", effort: "xhigh" });
-    expect(role("security-audit", "security")).toEqual({ harness: "codex", model: "gpt-6.2-astra", effort: "xhigh" });
-    expect(config.presets["deep-refactor"].description).not.toMatch(/Opus[^.]*review/);
+    expect(plan.items.flatMap((item) => selfReview(item.warnings))).toEqual([]);
+    expect(selfReview(plan.warnings)).toEqual([]);
+    expect(inferVendorFamily(config.models[plan.items[1].model], plan.items[1].driver))
+      .not.toBe(inferVendorFamily(config.models[plan.items[0].model], plan.items[0].driver));
   });
 });
 
@@ -1360,11 +1347,13 @@ describe("plan DAG", () => {
     const info = (cap: number) => ({
       effective_cap: cap, global_cap: 8, limit_source: "cli_config" as const, fallback_used: false, native_subagents: "enabled" as const,
     });
-    const chain = [task("a"), task("b", { depends_on: ["a"] }), task("c", { depends_on: ["b"] })];
+    // Pinned to codex: the pool would otherwise spread chained reviews over several vendors.
+    const onCodex = (id: string, fields: Partial<PlanSubtaskInput> = {}): PlanSubtaskInput => task(id, { override: { harness: "codex" }, ...fields });
+    const chain = [onCodex("a"), onCodex("b", { depends_on: ["a"] }), onCodex("c", { depends_on: ["b"] })];
     const sequential = buildPlanPreview({ config, subtasks: chain, concurrencyByHarness: { codex: info(1) } });
     expect(sequential.concurrency.per_harness.codex.planned_subtasks).toBe(3);
     expect(sequential.warnings.join("\n")).not.toMatch(/target harness codex/);
-    const parallel = buildPlanPreview({ config, subtasks: [task("a"), task("b"), task("c", { depends_on: ["a"] })], concurrencyByHarness: { codex: info(1) } });
+    const parallel = buildPlanPreview({ config, subtasks: [onCodex("a"), onCodex("b"), onCodex("c", { depends_on: ["a"] })], concurrencyByHarness: { codex: info(1) } });
     expect(parallel.warnings.join("\n")).toMatch(/2 subtasks target harness codex, which runs at most 1 at a time/);
   });
 });
@@ -1491,9 +1480,9 @@ describe("Best-of-N tournaments", () => {
     return inferVendorFamily(used.models[item.model], item.driver, used.harnesses[item.harness].default_upstream_provider);
   };
   const preview = (subtask: Partial<PlanSubtaskInput>, options: { config?: ConfigSnapshot; locale?: "en" | "ru"; extra?: PlanSubtaskInput[];
-    healthByHarness?: Record<string, HarnessHealth> } = {}): PlanPreviewResult => {
+    healthByHarness?: Record<string, HarnessHealth>; routes?: Record<string, { model: string }> } = {}): PlanPreviewResult => {
     const used = options.config ?? config;
-    const plan = buildPlanPreview({ config: used, locale: options.locale, healthByHarness: options.healthByHarness,
+    const plan = buildPlanPreview({ config: used, locale: options.locale, healthByHarness: options.healthByHarness, routes: options.routes,
       subtasks: [{ id: "solve", title: "Fix", task_type: "implementation", ...subtask }, ...(options.extra ?? [])] });
     configs.set(plan, used);
     return plan;
@@ -1577,6 +1566,21 @@ describe("Best-of-N tournaments", () => {
     expect(vendorOf(plan, "solve.judge")).not.toBe("openai");
   });
 
+  it("lets routes[author role] seed candidate 1 while the other candidates still find a distinct vendor, with no false warning", () => {
+    const plan = preview({ candidates: 3 }, { routes: { implementation: { model: "gpt-6.2-sol" } } });
+    const candidates = plan.items.slice(0, 3);
+    expect(candidates[0]).toMatchObject({ model: "gpt-6.2-sol", selection_source: "route" });
+    expect(new Set(["solve@1", "solve@2", "solve@3"].map((id) => vendorOf(plan, id))).size).toBe(3);
+    expect(plan.warnings.join("\n")).not.toMatch(/tournament diversity/);
+    expect(candidates.flatMap((item) => item.warnings).join("\n")).not.toMatch(/reuses model|not from a distinct vendor/);
+  });
+
+  it("keeps the plan route for every candidate when no other model exists, and says so", () => {
+    const plan = preview({ candidates: 2 }, { config: onlyModels("gpt-6.2-sol"), routes: { implementation: { model: "gpt-6.2-sol" } } });
+    expect(plan.items.slice(0, 2).map((item) => item.model)).toEqual(["gpt-6.2-sol", "gpt-6.2-sol"]);
+    expect(plan.items[1].warnings).toContainEqual(expect.stringContaining("reuses model gpt-6.2-sol"));
+  });
+
   it("adds a second reversed-order judge and points downstream dependencies at both judges", () => {
     const plan = preview({ candidates: 2, judge_permutations: 2 }, { extra: [
       { id: "merge", title: "Merge", task_type: "review", depends_on: ["solve"] },
@@ -1622,5 +1626,267 @@ describe("Best-of-N tournaments", () => {
     ] });
     const overlaps = plan.warnings.filter((warning) => warning.startsWith("scope_overlap"));
     expect(overlaps).toEqual(["solve@1", "solve@2", "solve@3"].map((id) => expect.stringContaining(`scope_overlap (${id}/other)`)));
+  });
+});
+
+describe("explicit routing: direct subtask route and plan-level routes", () => {
+  const config = loadConfig();
+  const task = (fields: Partial<PlanSubtaskInput> = {}): PlanSubtaskInput => ({ id: "t", title: "t", task_type: "implementation", ...fields });
+  const only = (subtask: PlanSubtaskInput, extra: Partial<Parameters<typeof buildPlanPreview>[0]> = {}) =>
+    buildPlanPreview({ config, subtasks: [subtask], ...extra }).items[0];
+
+  it("takes a direct model, harness and effort as an override, exactly like override.*", () => {
+    expect(only(task({ model: "gpt-6.2-sol", effort: "high" }))).toMatchObject({ harness: "codex", model: "gpt-6.2-sol", effort: "high", selection_source: "override" });
+    expect(only(task({ harness: "codex" }))).toMatchObject({ harness: "codex", selection_source: "override" });
+    expect(only(task({ harness: "codex", model: "gpt-6.2-sol", effort: "low" }))).toMatchObject({ model: "gpt-6.2-sol", effort: "low", selection_source: "override" });
+    const viaOverride = only(task({ override: { model: "gpt-6.2-sol", effort: "high" } }));
+    const direct = only(task({ model: "gpt-6.2-sol", effort: "high" }));
+    expect({ ...direct, warnings: [] }).toEqual({ ...viaOverride, warnings: [] });
+  });
+
+  it("refuses a model that does not belong to the named harness", () => {
+    expectPlanError(() => only(task({ harness: "claude", model: "gpt-6.2-sol" })), "MODEL_UNSUPPORTED", /belongs to harness/);
+  });
+
+  it.each([
+    ["model", { model: "gpt-6.2-sol", override: { model: "claude-opus-5-5" } }, /model "gpt-6\.2-sol" conflicts with override\.model/],
+    ["effort", { effort: "low", override: { effort: "high" } }, /effort "low" conflicts with override\.effort/],
+    ["harness", { harness: "codex", override: { harness: "claude" } }, /harness "codex" conflicts with override\.harness/],
+  ] satisfies Array<[string, Partial<PlanSubtaskInput>, RegExp]>)("refuses a direct %s that disagrees with override as INVALID_INPUT", (field, fields, message) => {
+    expectPlanError(() => only(task(fields)), "INVALID_INPUT", message);
+    try {
+      only(task(fields));
+    } catch (error) {
+      expect((error as PlanPreviewError).structured.details).toMatchObject({ subtask_id: "t", field });
+    }
+  });
+
+  it("accepts the same value named in both places, a blank value is refused", () => {
+    expect(only(task({ model: "gpt-6.2-sol", effort: "high", override: { model: "gpt-6.2-sol", effort: "high" } }))).toMatchObject({
+      model: "gpt-6.2-sol", effort: "high", selection_source: "override",
+    });
+    expectPlanError(() => only(task({ model: "  " })), "INVALID_INPUT", /model must be a non-empty string/);
+  });
+
+  it("routes a role through routes[role], resolves aliases to the canonical role and keeps the pool for every other role", () => {
+    const routes = { backend: { model: "gpt-6.2-sol", effort: "medium" } };
+    const plan = buildPlanPreview({ config, routes, subtasks: [
+      task(),
+      task({ id: "alias", task_type: "backend" }),
+      task({ id: "other", task_type: "codebase_qa", mode: "readonly" }),
+    ] });
+    for (const id of ["t", "alias"]) {
+      expect(plan.items.find((entry) => entry.id === id)).toMatchObject({ harness: "codex", model: "gpt-6.2-sol", effort: "medium", selection_source: "route" });
+    }
+    expect(plan.items.find((entry) => entry.id === "other")?.selection_source).toBe("pool");
+    // The same route written under the canonical role name is the identical plan.
+    const canonical = buildPlanPreview({ config, routes: { implementation: routes.backend }, subtasks: [task()] });
+    expect(canonical.items[0]).toEqual(buildPlanPreview({ config, routes, subtasks: [task()] }).items[0]);
+  });
+
+  it("lets a subtask's effort refine its role's route and its own model outrank the route", () => {
+    const routes = { implementation: { model: "gpt-6.2-sol", effort: "low" } };
+    expect(only(task({ effort: "high" }), { routes })).toMatchObject({ model: "gpt-6.2-sol", effort: "high", selection_source: "route" });
+    expect(only(task({ model: "claude-opus-5-5" }), { routes })).toMatchObject({ model: "claude-opus-5-5", selection_source: "override" });
+  });
+
+  it("refuses two route keys that name one canonical role, an unknown role and an unknown model", () => {
+    const duplicate = { backend: { model: "gpt-6.2-sol" }, implementation: { model: "claude-opus-5-5" } };
+    expectPlanError(() => only(task(), { routes: duplicate }), "INVALID_INPUT", /both name the role "implementation"/);
+    expectPlanError(() => only(task(), { routes: { wizardry: { model: "gpt-6.2-sol" } } }), "INVALID_INPUT", /unknown role "wizardry"/);
+    expectPlanError(() => only(task(), { routes: { implementation: { model: "no-such-model-9" } } }), "MODEL_UNSUPPORTED", /unknown model "no-such-model-9"/);
+    expectPlanError(() => only(task(), { routes: [] as never }), "INVALID_INPUT", /routes must be an object/);
+  });
+});
+
+describe("route admission on the effort an Antigravity model name pins", () => {
+  const NEON = "agy-gemini-4-neon";
+  /** The catalog config with the Antigravity model renamed to a CLI model that pins `suffix`, plus extra `[defaults]` lines. */
+  async function pinnedConfig(suffix: string, defaults = ""): Promise<ConfigSnapshot> {
+    const directory = await mkdtemp(join(tmpdir(), "orch-pinned-effort-"));
+    try {
+      const userPath = join(directory, "models.toml");
+      await writeFile(userPath, `[defaults]\n${defaults}\n[models.${JSON.stringify(NEON)}]\ncli_model = "gemini-4-neon-${suffix}"\n`);
+      const snapshot = new ConfigManager({ defaultPath: CATALOG_PATH, userPath, now: () => FRESH_DATE }).load();
+      expect(snapshot.config_warnings).toEqual([]);
+      return snapshot;
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+
+  it("refuses a pinned max under defaults.max_effort, exactly like the runtime gate, and reports the native effort", async () => {
+    const config = await pinnedConfig("max", 'max_effort = "medium"');
+    const [row] = buildPlanPreview({ config, subtasks: [{ id: "a", title: "Design", task_type: "architecture", model: NEON, effort: "medium" }] }).items;
+    expect(row).toMatchObject({
+      model: NEON, effort: "medium", native_effort: "max", launchable: false, blocked_reason: "CAPABILITY_MISMATCH",
+      missing_capabilities: ["policy:max_effort"],
+    });
+    expect(row.warnings.join("\n")).toContain("effort max above the ceiling medium");
+
+    // Negative control: a pinned effort inside the ceiling is launchable and reports no separate native effort.
+    const [allowed] = buildPlanPreview({
+      config: await pinnedConfig("low", 'max_effort = "medium"'),
+      subtasks: [{ id: "a", title: "Design", task_type: "architecture", model: NEON, effort: "medium" }],
+    }).items;
+    expect(allowed).toMatchObject({ model: NEON, effort: "medium", native_effort: "low" });
+    expect(allowed).not.toHaveProperty("launchable");
+  });
+
+  /** Only `soleId` stays enabled, so the pool has nothing else to pick and a skipped card can only come back through the fallback. */
+  function onlyEnabled(config: ConfigSnapshot, soleId: string): ConfigSnapshot {
+    for (const [id, model] of Object.entries(config.models)) model.enabled = id === soleId;
+    return config;
+  }
+
+  it("never revives a card that runs at max natively through the empty-pool fallback: the row is blocked, not launched at max", async () => {
+    const architecture = { id: "a", title: "Design", task_type: "architecture" } as const;
+    // An Antigravity card advertising medium whose CLI model name pins -max: the pool skips it, the fallback still shows it.
+    const advertisingMedium = await pinnedConfig("max");
+    advertisingMedium.models[NEON] = { ...advertisingMedium.models[NEON], efforts: ["medium"], default_effort: "medium" };
+    const [pinned] = buildPlanPreview({ config: onlyEnabled(advertisingMedium, NEON), subtasks: [architecture] }).items;
+    expect(pinned).toMatchObject({
+      model: NEON, effort: "medium", native_effort: "max", selection_source: "pool", launchable: false,
+      blocked_reason: "CAPABILITY_MISMATCH", missing_capabilities: ["implicit_effort:max"],
+    });
+    expect(pinned.warnings.join("\n")).toContain("implicit_max_effort");
+
+    // A card whose only effort is max: the same.
+    const maxOnly = await pinnedConfig("medium");
+    maxOnly.models[NEON] = { ...maxOnly.models[NEON], cli_model: "gemini-4-neon", efforts: ["max"], default_effort: "max" };
+    const plan = buildPlanPreview({ config: onlyEnabled(maxOnly, NEON), subtasks: [architecture] });
+    expect(plan.items[0]).toMatchObject({
+      model: NEON, effort: "max", selection_source: "pool", launchable: false, missing_capabilities: ["implicit_effort:max"],
+    });
+    expect(plan.launchable).toBe(false);
+
+    // An explicit request for max is the caller's own choice and still works: the same card, named, at effort max.
+    const [explicit] = buildPlanPreview({
+      config: onlyEnabled(maxOnly, NEON), subtasks: [{ ...architecture, model: NEON, effort: "max" }],
+    }).items;
+    expect(explicit).toMatchObject({ model: NEON, effort: "max", selection_source: "override" });
+    expect(explicit).not.toHaveProperty("launchable");
+    const [explicitPinned] = buildPlanPreview({
+      config: onlyEnabled(await pinnedConfig("max"), NEON), subtasks: [{ ...architecture, model: NEON, effort: "medium" }],
+    }).items;
+    expect(explicitPinned).toMatchObject({ model: NEON, native_effort: "max", selection_source: "override" });
+    expect(explicitPinned).not.toHaveProperty("launchable");
+  });
+
+  it("refuses a pinned low suffix on a verdict role below its medium floor, whatever effort the row names", async () => {
+    const config = await pinnedConfig("low");
+    const [row] = buildPlanPreview({ config, subtasks: [{ id: "a", title: "Audit", task_type: "review", model: NEON, effort: "high" }] }).items;
+    expect(row).toMatchObject({
+      model: NEON, effort: "high", native_effort: "low", launchable: false, blocked_reason: "CAPABILITY_MISMATCH",
+      missing_capabilities: [expect.stringContaining("role_floor: effort low below medium")],
+    });
+    const [ok] = buildPlanPreview({
+      config: await pinnedConfig("high"), subtasks: [{ id: "a", title: "Audit", task_type: "review", model: NEON, effort: "medium" }],
+    }).items;
+    expect(ok).not.toHaveProperty("launchable");
+  });
+});
+
+describe("optional readonly leaves", () => {
+  const config = loadConfig();
+  const leaf = (fields: Partial<PlanSubtaskInput> = {}): PlanSubtaskInput =>
+    ({ id: "extra", title: "Extra recon", task_type: "codebase_qa", mode: "readonly", optional: true, ...fields });
+  const writer: PlanSubtaskInput = { id: "w", title: "Write", task_type: "implementation", mode: "write", isolation: "worktree" };
+  const refused = (subtasks: PlanSubtaskInput[], message: RegExp) => {
+    expectPlanError(() => buildPlanPreview({ config, subtasks }), "INVALID_INPUT", message);
+    try {
+      buildPlanPreview({ config, subtasks });
+    } catch (error) {
+      expect((error as PlanPreviewError).structured.details).toMatchObject({ field: "optional" });
+    }
+  };
+
+  it("accepts optional: true on an independent readonly leaf and reports it on the item", () => {
+    const plan = buildPlanPreview({ config, subtasks: [writer, leaf()] });
+    expect(plan.items.find((entry) => entry.id === "extra")).toMatchObject({ optional: true });
+    expect(plan.items.find((entry) => entry.id === "w")?.optional).toBeUndefined();
+    expect(plan.launchable).toBe(true);
+    expect(buildPlanPreview({ config, subtasks: [leaf({ optional: false })] }).items[0].optional).toBeUndefined();
+  });
+
+  it("refuses it on a write subtask, a tournament candidate, a judge and a verdict gate", () => {
+    refused([leaf({ mode: "write", isolation: "worktree" })], /only on a readonly subtask/);
+    refused([{ ...writer, id: "solve", candidates: 2, diversity: "same", optional: true }], /readonly subtask|tournament/);
+    refused([leaf({ task_type: "judge" })], /judge or a verdict gate/);
+    refused([leaf({ output: "verdict" })], /judge or a verdict gate/);
+    refused([leaf({ optional: "yes" as never })], /optional must be true or false/);
+  });
+
+  it.each([
+    ["depends_on", { depends_on: ["extra"] }],
+    ["inputs", { inputs: [{ from: "extra", part: "structured" as const }] }],
+    ["cwd_from", { cwd_from: "extra" }],
+  ] satisfies Array<[string, Partial<PlanSubtaskInput>]>)("refuses it on a node another subtask reaches through %s", (_edge, link) => {
+    refused([leaf(), { id: "reader", title: "Read it", task_type: "review", mode: "readonly", ...link }], /subtask "reader" depends on it/);
+  });
+
+  it.each([
+    ["depends_on", { depends_on: ["extra#1"] }],
+    ["inputs", { inputs: [{ from: "extra#2", part: "structured" as const }] }],
+  ] satisfies Array<[string, Partial<PlanSubtaskInput>]>)("refuses it on a node another subtask reaches by an expanded shard id through %s", (_edge, link) => {
+    refused([leaf({ shards: 2 }), { id: "reader", title: "Read it", task_type: "review", mode: "readonly", ...link }], /subtask "reader" depends on it/);
+  });
+
+  it("persists the flag and leaves an optional review out of the writer's integration gates", () => {
+    const review: PlanSubtaskInput = { id: "nice_to_have", title: "Extra review", task_type: "review", mode: "readonly", depends_on: ["w"], optional: true };
+    const gated = buildPersistedPlanRecord(buildPlanPreview({ config, subtasks: [writer, { ...review, optional: undefined }] }));
+    expect(gated.integration_gates?.by_writer.w.required_reviews).toEqual(["nice_to_have"]);
+    const record = buildPersistedPlanRecord(buildPlanPreview({ config, subtasks: [writer, review, leaf()] }));
+    expect(record.nodes.nice_to_have.optional).toBe(true);
+    expect(record.nodes.extra.optional).toBe(true);
+    expect(record.nodes.w.optional).toBeUndefined();
+    expect(record.integration_gates?.by_writer.w.required_reviews).toEqual([]);
+  });
+});
+
+describe("historical v1 plan ledgers", () => {
+  let root: string;
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "orch-v1-ledger-"));
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("loads a plan saved with a preset, its selection record and preset-era selection sources, and a new plan records none of them", async () => {
+    const config = loadConfig();
+    const plan = buildPlanPreview({ config, subtasks: [
+      { id: "a", title: "Design", task_type: "architecture" },
+      { id: "b", title: "Write", task_type: "implementation", mode: "write", isolation: "worktree" },
+      { id: "c", title: "Check", task_type: "review", depends_on: ["b"] },
+    ] });
+    const fresh = buildPersistedPlanRecord(plan);
+    expect(fresh).not.toHaveProperty("preset");
+    expect(fresh).not.toHaveProperty("preset_selection");
+    expect(Object.values(fresh.nodes).every((node) => node.selection_source === "pool")).toBe(true);
+
+    const legacy = structuredClone(fresh) as unknown as Record<string, unknown> & { nodes: Record<string, Record<string, unknown>> };
+    legacy.preset = "balanced";
+    legacy.preset_selection = {
+      mode: "auto", requested: "auto", preset: "balanced", rule: "default_preset", reason: "saved before presets were retired",
+      skipped: [{ preset: "open-weights", rule: "auto", reason: "not ready" }],
+      signals: {
+        roles: ["architecture", "implementation", "review"], write_roles: ["implementation"], scope_floor: "fast", visual_review: false,
+        complexities: ["standard"], all_subtasks_fast: false,
+      },
+    };
+    legacy.nodes.a.selection_source = "preset";
+    legacy.nodes.b.selection_source = "catalog_match";
+    legacy.nodes.c.selection_source = "fallback";
+    const plansDir = join(root, "plans");
+    await mkdir(plansDir, { recursive: true });
+    await writeFile(join(plansDir, `${fresh.plan_id}.json`), JSON.stringify(legacy));
+
+    const loaded = await new PlanLedger(plansDir).loadPlan(fresh.plan_id);
+    expect(loaded).toBeDefined();
+    expect(loaded).toMatchObject({ schema_version: 1, plan_id: fresh.plan_id, preset: "balanced" });
+    expect(loaded?.preset_selection).toMatchObject({ mode: "auto", preset: "balanced", rule: "default_preset", skipped: [{ preset: "open-weights" }] });
+    expect(["a", "b", "c"].map((id) => loaded?.nodes[id].selection_source)).toEqual(["preset", "catalog_match", "fallback"]);
+    expect(loaded?.node_order).toEqual(fresh.node_order);
   });
 });

@@ -1,18 +1,29 @@
 import { randomUUID } from "node:crypto";
-import { DRIVER_SECURITY_GUARANTEES } from "../adapters/registry.js";
-import { effectivePiModelProvider } from "../adapters/pi.js";
+import { DRIVER_ECOSYSTEM_ENVELOPES, harnessEcosystemEnvelopes } from "../adapters/registry.js";
+import { previewSkillHintWarning } from "../roles/personas.js";
 import type { ConfigSnapshot, ResolvedHarness, ResolvedModel } from "../config/resolver.js";
 import { resolveModelAlias } from "../config/resolver.js";
 import { emptyCliLimits } from "../config/cli-limits.js";
 import { resolveHarnessConcurrency } from "../runtime/concurrency.js";
 import { CONTRACT_KINDS, isContractKind, type ContractKind } from "../runtime/contracts.js";
 import type { RuntimeDegradation } from "../runtime/runner.js";
-import { UNIFIED_REVIEW_NODE_ID, WorkflowSpecError, expandWorkflow, type WorkflowKind, type WorkflowPolicy, type WorkflowSpec } from "./workflows.js";
+import {
+  MAX_TOURNAMENT_ANGLE_CHARS, UNIFIED_REVIEW_NODE_ID, WorkflowSpecError, expandWorkflow, type WorkflowKind, type WorkflowPolicy,
+  type WorkflowSpec,
+} from "./workflows.js";
 import { detectPromptAccessHints, envelopeCoveredByRequires, envelopeSatisfiesRequirements, normalizeRequirements, resolveExecutionEnvelope } from "./capabilities.js";
-import type { ModelLatency, PresetConfig, PresetRole } from "../config/schema.js";
+import {
+  COMPLEXITY_EXEMPT_ROLES, COST_RANK, admitRoute, canonicalModelId, describeFloorRequirement, evaluateOperatorPolicy, evaluateRoleFloor,
+  nativeRouteEffort, suggestedRouteEffort, type RoleFloorEvaluation,
+} from "./admission.js";
+import {
+  PoolSelectionMemo, activeDegradation, countHits, harnessEnvelope, healthForModel, isExcluded, rankPoolCandidates, readinessOf,
+  resolvePoolEffort, sandboxAllows, securityGuaranteeFor, type PoolCandidate,
+} from "./pool.js";
+import type { ModelLatency } from "../config/schema.js";
 import { DRIVER_METADATA } from "../drivers.js";
-import { UNKNOWN_VENDOR, defaultModeForRole, getRoleDefinition, inferVendorFamily, isKnownVendor, keywordsForRole, preferredTierForRole,
-  resolveRoleId } from "../roles/registry.js";
+import { ROLES, UNKNOWN_VENDOR, defaultModeForRole, getRoleDefinition, inferVendorFamily, isKnownVendor,
+  isVerdictFloorRole, keywordsForRole, preferredTierForRole, resolveRoleId, roleQualityFloor } from "../roles/registry.js";
 import type {
   ConcurrencyScope,
   CostTier,
@@ -25,13 +36,37 @@ import type {
   IsolationMode,
   ModelTier,
   RunMode,
+  PlanBudgetPolicy,
   SecurityGuarantee,
+  SelectionSource,
   StructuredError,
   SubtaskComplexity,
   SubtaskRequirements,
 } from "../types.js";
 
-export const DEFAULT_PRESET = "balanced";
+export { MAX_TOURNAMENT_ANGLE_CHARS };
+// Kept here for callers that imported the role-floor check from the planner before the admission gate owned it.
+export { evaluateRoleFloor, type RoleFloorEvaluation } from "./admission.js";
+// Kept here for callers that imported the complexity-exempt roles from the planner before the admission gate owned them.
+export { COMPLEXITY_EXEMPT_ROLES } from "./admission.js";
+export type { SelectionSource } from "../types.js";
+
+/** Returned by a tool that was handed a retired `preset` argument: the keys were accepted and had no effect. */
+export const LEGACY_PRESET_ARGUMENT_IGNORED = "LEGACY_PRESET_ARGUMENT_IGNORED";
+
+/** A notice that an accepted argument no longer does anything. */
+export interface DeprecationNotice {
+  code: typeof LEGACY_PRESET_ARGUMENT_IGNORED;
+  /** The ignored argument names, in the order the tool declares them. */
+  keys: string[];
+}
+
+/** The deprecation notice for the retired preset arguments a caller actually passed, or undefined when it passed none. */
+export function legacyPresetDeprecation(args: Readonly<Record<string, unknown>>, keys: readonly string[]): DeprecationNotice | undefined {
+  const passed = keys.filter((key) => args[key] !== undefined);
+  return passed.length > 0 ? { code: LEGACY_PRESET_ARGUMENT_IGNORED, keys: passed } : undefined;
+}
+
 const MAX_ALTERNATIVES = 2;
 const NOTE_MAX_CHARS = 70;
 /** A stored write prompt shorter than this is "short": a deep-tier model on it is probably more than the task needs. */
@@ -44,8 +79,6 @@ const MAX_REVIEW_SLICES = 3;
 const MIN_SLICING_SUBSYSTEMS = 2;
 const MIN_SLICING_PATHS = 3;
 const MAX_UNSLICED_PATHS = 8;
-/** An override that inherits one of these model defaults raises the preset's effort enough to be worth a hint. */
-const INHERITED_EFFORT_HINT_LEVELS: ReadonlySet<string> = new Set(["high", "xhigh"]);
 /**
  * Words (in a scope path or title) naming a checker whose correct behavior is only the set of cases it accepts and rejects;
  * without explicit bounds its review keeps finding "one more case" round after round.
@@ -90,13 +123,40 @@ export type TournamentDiversity = "vendor" | "model" | "same";
 
 export const TOURNAMENT_DIVERSITIES = ["vendor", "model", "same"] as const satisfies readonly TournamentDiversity[];
 
+/** An explicit route: a model (ID or alias), optionally the harness it must belong to and the effort it runs at. */
+export interface PlanRouteInput {
+  harness?: string;
+  model: string;
+  effort?: string;
+}
+
+export const ROUTE_FIELDS = ["harness", "model", "effort"] as const;
+
 export interface PlanSubtaskInput {
   id: string;
   title: string;
   task_type: string;
   mode?: RunMode;
   isolation?: IsolationMode;
+  /**
+   * The subtask's own route, named directly. Any of them makes the row an explicit choice that routing never replaces: a
+   * model the pool would not pick is reported on the row, not swapped. `effort` alone keeps the routed model and pins its effort.
+   */
+  harness?: string;
+  model?: string;
+  effort?: string;
+  /** Backwards-compatible spelling of `harness` / `model` / `effort`. A field given in both places must name the same value. */
   override?: { harness?: string; model?: string; effort?: string };
+  /**
+   * True marks a readonly leaf whose result nothing else needs: its failure never gates integration. Refused on a write
+   * subtask, a tournament, a review or judge verdict, a generated workflow stage and any subtask another one references.
+   */
+  optional?: boolean;
+  /**
+   * One explicit route per tournament candidate (`candidate_routes[i]` runs `<id>@<i+1>`); length must equal `candidates`
+   * and the routes must honour `diversity`. Refused on a subtask that is not a tournament.
+   */
+  candidate_routes?: PlanRouteInput[];
   /** Split this subtask into 2..8 independent shards (`<id>#1`..`<id>#N`); write shards always run in worktrees. */
   shards?: number;
   /** Subtask IDs that must finish first; a sharded ID stands for all its shards, a tournament ID for its judge(s). */
@@ -115,6 +175,11 @@ export interface PlanSubtaskInput {
   prompt?: string;
   /** Run 2..4 independent Best-of-N attempts (`<id>@1`..`<id>@N`) plus a blind judge (`<id>.judge`); excludes shards > 1. */
   candidates?: number;
+  /**
+   * One starting angle per tournament candidate (`angles[i]` steers `<id>@<i+1>`); length must equal `candidates`, each entry 1..300
+   * characters once trimmed. Stored on candidate nodes only, never on judges.
+   */
+  angles?: string[];
   /** Default "vendor". */
   diversity?: TournamentDiversity;
   /** Default 1; 2 adds a second blind judge (`<id>.judge#2`) that sees the candidates in reversed order. */
@@ -122,21 +187,19 @@ export interface PlanSubtaskInput {
   /** Readonly access this subtask needs (host reads, a sandboxed shell); routing only picks harnesses whose envelope fits. Refused on write. */
   requires?: SubtaskRequirements;
   /**
-   * How hard the subtask is; default "standard", which routes exactly as before. "fast" and "deep" pick the preset's
-   * `effort_tiers` route for the role (or a built-in effort shift). The review, spec_review, security and judge roles ignore it,
-   * and an explicit `override.model` / `override.effort` always wins.
+   * How hard the subtask is; default "standard". "fast" steps the routed model's effort one level down and "deep" one level
+   * up (within the role's floor and `defaults.max_effort`). The review, spec_review, security and judge roles ignore it, and
+   * an explicit effort always wins.
    */
   complexity?: SubtaskComplexity;
   /**
-   * A round >= 2 delta re-review (see `buildDeltaReviewSubtasks`): a readonly subtask without `override.effort` keeps its deep
+   * A round >= 2 delta re-review (see `buildDeltaReviewSubtasks`): a readonly subtask without an explicit effort keeps its
    * model but runs a "high"/"xhigh" effort at "medium". Round 1 (unset or false) keeps the exempt review roles untouched.
    */
   delta_review?: boolean;
 }
 
 export const COMPLEXITY_LEVELS = ["fast", "standard", "deep"] as const satisfies readonly SubtaskComplexity[];
-/** Roles that judge other work: they are never routed to a lighter tier, whatever the caller's complexity says. */
-export const COMPLEXITY_EXEMPT_ROLES: ReadonlySet<string> = new Set(["review", "spec_review", "security", "judge"]);
 /** Effort a delta re-review runs at instead of "high"/"xhigh" (same model, never a lighter tier). */
 export const DELTA_REVIEW_EFFORT = "medium";
 const DELTA_RIGHT_SIZED_EFFORTS: ReadonlySet<string> = new Set(["high", "xhigh"]);
@@ -161,8 +224,17 @@ interface TournamentRole {
   judgeCandidates?: string[];
 }
 
+/** A requested subtask whose direct `harness` / `model` / `effort` were folded into `override` (see `normalizeExplicitRoute`). */
+type NormalizedSubtask = Omit<PlanSubtaskInput, (typeof ROUTE_FIELDS)[number]>;
+
 /** A subtask after shard and tournament expansion. */
-interface ExpandedSubtask extends Omit<PlanSubtaskInput, "shards" | "candidates" | "diversity" | "judge_permutations"> {
+interface ExpandedSubtask extends Omit<NormalizedSubtask, "shards" | "candidates" | "angles" | "diversity" | "judge_permutations" | "candidate_routes"> {
+  /** Starting angle of a tournament candidate (trimmed); never set on a judge. */
+  approach_angle?: string;
+  /** The explicit route `candidate_routes` gives this tournament candidate; never set on a judge. */
+  candidateRoute?: PlanRouteInput;
+  /** Stage shared with the same node of every peer deliverable (`workflow.deliverables`, layout "per_deliverable"); peers of one stage share one route. */
+  peerGroup?: string;
   /** Set when the requested shared isolation was replaced by a worktree, naming what required it. */
   isolationForced?: "shard" | "candidate";
   /** ID of the requested subtask this item was generated from (its own ID when it was not expanded). */
@@ -184,10 +256,15 @@ export interface PlanAlternative {
   tier: ModelTier;
   cost_tier: CostTier;
   reason: string;
+  /** Present (true) only when the alternative, even at its suggested effort, is below the role's quality floor. */
+  below_role_floor?: true;
 }
 
-/** "fallback": the preset's own route was shifted by a built-in rule (for example a complexity effort shift), not by configuration. */
-export type SelectionSource = "override" | "preset" | "catalog_match" | "fallback";
+/** Present on a row only when its route breaches the role's quality floor (`ok` is then always false). */
+export interface RoleFloorStatus {
+  ok: false;
+  reasons: string[];
+}
 
 export interface PlanPreviewItem {
   index: number;
@@ -203,6 +280,8 @@ export interface PlanPreviewItem {
   model_display_name: string;
   cli_model: string;
   effort: string;
+  /** Only when the model name pins another effort (Antigravity `<model>-high`): the effort the CLI really runs at and the gate judged. */
+  native_effort?: string;
   mode: RunMode;
   mode_source: "user" | "default";
   isolation: IsolationMode;
@@ -218,16 +297,32 @@ export interface PlanPreviewItem {
   requires?: SubtaskRequirements;
   /** Present (false) only on a row whose `requires` cannot be met; the plan is then not launchable and the block is plan-local. */
   launchable?: false;
-  /** Set when the row cannot run because its harness cannot satisfy `requires` (envelope, or the capable harness is excluded, cooling down or not ready). */
+  /**
+   * Set when the row cannot run: its harness cannot satisfy `requires` (envelope, or the capable harness is excluded, cooling down
+   * or not ready), the operator's routing policy refuses the route, or the route breaches an enforced role floor.
+   */
   blocked_reason?: "CAPABILITY_MISMATCH";
-  /** Requirements the row's envelope lacks (for example "read_scope: host_readable"); present with `blocked_reason`. */
+  /**
+   * What the row lacks; present with `blocked_reason`. Envelope gaps ("read_scope: host_readable"), operator policy keys
+   * ("policy:max_cost_tier", "policy:max_effort", "policy:allowed_models", "policy:allowed_vendors") and floor breaches
+   * ("role_floor: tier standard below deep").
+   */
   missing_capabilities?: string[];
+  /**
+   * Why the row runs on this route. A new preview sets "override" (the subtask named a harness, model or effort itself),
+   * "route" (the plan's `routes[role]`) or "pool" (the model pool picked it). Plans stored before the pool existed may carry
+   * "preset", "catalog_match" or "fallback".
+   */
   selection_source: SelectionSource;
   /**
-   * Present (true) only when the subtask set `override.effort`: the runner then keeps that effort on a round >= 2 delta re-review.
-   * A model- or harness-only override (`selection_source: "override"` alone) does not pin the effort.
+   * Present (true) only when the subtask set its own effort: the runner then keeps that effort on a round >= 2 delta re-review.
+   * A model- or harness-only choice (`selection_source: "override"` alone) does not pin the effort.
    */
   effort_pinned?: true;
+  /** Present (true) only on a subtask declared `optional`: its failure never gates integration. */
+  optional?: true;
+  /** Stage shared with the same node of every peer deliverable; rows of one `peer_group` run on one route. */
+  peer_group?: string;
   /**
    * F10a: present only on a `delta_review` row whose routed effort was right-sized (for example "high" -> "medium"): the runner
    * restores it when the review still holds a lineage on its exhaustive round 1.
@@ -262,8 +357,12 @@ export interface PlanPreviewItem {
   is_judge?: boolean;
   judge_candidates?: string[];
   judge_permutation?: number;
+  /** Starting angle of a tournament candidate; absent on every other node, judges included. */
+  approach_angle?: string;
   /** Advisory only: a way to split a large readonly review into disjoint slices plus a cross-slice invariants node. */
   suggested_slicing?: SuggestedSlicing;
+  /** Present only when the route runs the role below its quality floor; omitted on every passing row. */
+  role_floor?: RoleFloorStatus;
 }
 
 /** One disjoint share of a large readonly review's scope. */
@@ -299,8 +398,10 @@ export interface PlanTournamentGroup {
 
 export interface PlanPreviewResult {
   plan_id: string;
-  preset: string;
-  preset_description: string;
+  /** Set only on a plan stored before presets were retired; a new preview never sets it. */
+  preset?: string;
+  /** Accepted arguments that no longer do anything (a retired `preset`); omitted when the caller passed none. */
+  deprecations?: DeprecationNotice[];
   config_revision: string;
   created_at: string;
   /** True when two write items may run at the same time (neither depends on the other, even transitively), in any waves. */
@@ -311,6 +412,10 @@ export interface PlanPreviewResult {
   workflow_kind?: WorkflowKind;
   auto_advance?: boolean;
   tournament_groups?: Record<string, PlanTournamentGroup>;
+  /** Effective plan budget (caller's request tightened against the operator's defaults); absent when no limit applies. */
+  budget_policy?: PlanBudgetPolicy;
+  /** Effective consecutive-failure threshold of the plan's circuit breaker; absent when the breaker is off. */
+  kill_after_consecutive_failures?: number;
   /** Flattened per-item warnings ("#2: …") plus plan-level warnings. */
   warnings: string[];
   markdown_table: string;
@@ -321,7 +426,7 @@ export interface PlanPreviewResult {
   /** Echo of the explicit routing exclusions so a later reroute never re-suggests them. */
   exclude_harnesses?: string[];
   exclude_models?: string[];
-  /** Harnesses/models named by explicit subtask overrides; they bypass the exclusions and must stay selectable after a timeout. */
+  /** Harnesses/models a subtask named itself; they bypass the exclusions and must stay selectable after a timeout. */
   explicit_harnesses?: string[];
   explicit_models?: string[];
   /** "exhausted" means every enabled delegation model is blocked: stop main work and notify the user. */
@@ -381,6 +486,11 @@ interface RoutingFilters {
   runtimeDegradations?: readonly RuntimeDegradation[];
   /** Only ready candidates whose execution envelope satisfies these requirements are selectable; omitted means no capability filter. */
   requires?: SubtaskRequirements;
+  /**
+   * Internal: rank candidates the operator's routing policy refuses too. Used only when the policy leaves no candidate at all,
+   * so the row is still routed and then flagged CAPABILITY_MISMATCH instead of being reported as a delegation outage.
+   */
+  ignoreOperatorPolicy?: boolean;
 }
 
 export interface BuildPlanPreviewInput extends Omit<RoutingFilters, "requires"> {
@@ -397,7 +507,15 @@ export interface BuildPlanPreviewInput extends Omit<RoutingFilters, "requires"> 
   workflow?: WorkflowSpec;
   /** The server advances through the waves on its own; limited to MAX_AUTO_ADVANCE_SUBTASKS expanded subtasks. */
   auto_advance?: boolean;
+  /**
+   * Plan-level routes by role (aliases resolve): every subtask of the role that names no harness or model itself runs on
+   * this route instead of a pool pick. An unknown role, or two keys naming one role, is refused with INVALID_INPUT.
+   */
+  routes?: Record<string, PlanRouteInput>;
+  /** Retired: accepted and ignored. The result reports it under `deprecations`; no plan is routed through a preset. */
   preset?: string;
+  /** Retired like `preset`: accepted, ignored and reported under `deprecations`. */
+  include_preset_roles?: boolean;
   cwdDirty?: boolean;
   /** Effective parallel limits per harness; harnesses missing here use the defaults without CLI discovery. */
   concurrencyByHarness?: Record<string, HarnessConcurrencyInfo>;
@@ -410,6 +528,22 @@ export interface BuildPlanPreviewInput extends Omit<RoutingFilters, "requires"> 
    * When omitted, a readonly architecture + second_opinion pair is treated as a consultation.
    */
   intent?: PlanIntent;
+  /**
+   * Plan-level budget. It can only tighten the operator's `defaults.max_jobs_per_plan`, `max_wall_clock_sec_per_plan`,
+   * `max_cost_usd_per_plan` and `plan_wind_down_ratio` (always, even with no cap active): a wider request is refused with SANDBOX_POLICY_VIOLATION.
+   */
+  budget?: PlanBudgetRequest;
+  /** Halt the plan after this many consecutive non-throttle job failures (1..50); tighten-only against `defaults.max_consecutive_plan_failures`. */
+  kill_after_consecutive_failures?: number;
+}
+
+/** Plan budget limits a caller may ask for; an omitted limit inherits the operator's default or stays unlimited. */
+export interface PlanBudgetRequest {
+  max_jobs?: number;
+  max_wall_clock_sec?: number;
+  max_output_tokens?: number;
+  max_cost_usd?: number;
+  wind_down_ratio?: number;
 }
 
 export type PlanIntent = "general" | "design_consult";
@@ -428,7 +562,6 @@ export class PlanPreviewError extends Error {
   }
 }
 
-const COST_RANK: Record<CostTier, number> = { low: 0, medium: 1, high: 2, premium: 3 };
 /** Tie-breaker that lets live-verified adapters win over experimental ones with equal fit. */
 const VERIFIED_CONTRACT_BONUS = 3;
 
@@ -437,6 +570,9 @@ const en = {
   cheaper: "cheaper", moreExpensive: "more expensive", otherHarness: "different harness", tier: "tier", comparable: "comparable option",
   premium: "premium — expensive model",
   unsandboxed: "unsandboxed — write without OS sandbox",
+  readonlyMcpVisible: (driver: string) =>
+    `mcp — ${driver} has no per-run MCP disable flag, so configured MCP servers may remain visible to this readonly worker ` +
+    "(orchestrator recursion is still blocked by ORCH_DEPTH)",
   experimental: (driver: string) => `experimental — experimental adapter ${driver}, check the flags in your local CLI version`,
   stale: (date: string) => `stale — model card is outdated (checked_at ${date})`,
   missing: (id: string) => `harness ${id} is not installed`,
@@ -444,18 +580,12 @@ const en = {
   shared: "parallel shared write — edit conflict risk, use worktree",
   dirty: "dirty git tree — uncommitted changes will not be copied to worktree",
   selfReview: (vendor: string) => `self-review — same vendor (${vendor}) as change author; pick another harness/vendor for independent review`,
-  disabledModel: (role: string, preset: string, model: string) =>
-    `Role ${role} in preset ${preset} points to disabled model ${model}. Using a catalog alternative.`,
-  unsafeReadonly: (role: string, preset: string, model: string) =>
-    `Role ${role} in preset ${preset} (${model}) cannot guarantee safe readonly execution. Using a safe alternative.`,
-  unsafeWrite: (role: string, preset: string, model: string) =>
-    `Role ${role} in preset ${preset} (${model}) is blocked by allow_unsandboxed_write = false. Using a safe alternative.`,
-  missingPresetHarness: (id: string, preset: string) => `Harness ${id} from preset ${preset} is not installed. Using an available alternative.`,
-  unauthenticatedPresetHarness: (id: string, preset: string) => `Harness ${id} from preset ${preset} is not authenticated. Using an available alternative.`,
-  presetLacksEffort: (model: string, effort: string, preset: string) =>
-    `Model ${model} from preset ${preset} does not support effort ${JSON.stringify(effort)}. Using an available alternative that does.`,
-  designConsultSameVendor: (vendor: string) =>
-    `design consultation — all advisors resolve to one vendor (${vendor}); add a second vendor for an independent perspective`,
+  explicitRouteUnavailable: (route: string, reason: string) =>
+    `route_unavailable — the explicit route ${route} cannot take the job now (${reason}); an explicit route is never replaced automatically. ` +
+    "Pick a ready route (see alternatives), drop the explicit choice so the pool picks one, or repair the harness. Blocked: the plan is not launchable",
+  designConsultSameVendor: (vendor: string, partial = false) => partial
+    ? `design consultation — several advisors resolve to one vendor (${vendor}); route one of them to another vendor for an independent perspective`
+    : `design consultation — all advisors resolve to one vendor (${vendor}); add a second vendor for an independent perspective`,
   designConsultHostVendor: (vendor: string) =>
     `design consultation — advisor is from the same vendor (${vendor}) as the host agent; use another vendor for an independent perspective`,
   designConsultNoAdvisors:
@@ -490,8 +620,6 @@ const en = {
     `tournament diversity — candidate ${id} is not from a distinct vendor (${vendor}): no ready model from an unused vendor is available, so the attempts are less independent`,
   tournamentSameModel: (id: string, model: string) =>
     `tournament diversity — candidate ${id} reuses model ${model} of another candidate: no other ready model is available, so the attempts are not independent`,
-  presetLacksCapability: (role: string, preset: string, model: string, missing: string) =>
-    `Role ${role} in preset ${preset} (${model}) cannot serve the subtask's requires (${missing}). Using a capable alternative.`,
   capableHarnessUnavailable: (target: string, reason: string, capable: readonly string[]) =>
     `capability_mismatch — ${target} satisfies requires but is unavailable (${reason}); no other capable harness can take this subtask` +
     (capable.length > 0 ? ` (ready now: ${capable.join(", ")})` : " (none is enabled, ready and not on cooldown right now)") +
@@ -502,7 +630,7 @@ const en = {
     (capable.length > 0 ? ` (ready now: ${capable.join(", ")})` : " (none is enabled, ready, not excluded and off cooldown right now: enable or install one, change exclusions or wait for the cooldown)") +
     ", or stage copies inside cwd / pass excerpts via inputs.",
   peerRouteSkew: (role: string, ids: readonly string[], routes: string) =>
-    `peer_route_skew — concurrent ${role} subtasks ${ids.join(", ")} run on different models (${routes}) because of explicit overrides; ` +
+    `peer_route_skew — concurrent ${role} subtasks ${ids.join(", ")} run on different models (${routes}) because of their own explicit routes; ` +
     "keep one role on one model across peer deliverables and put multi-model diversity between stages (author vs reviewer) " +
     "or in a tournament, or declare the peers as workflow.deliverables.",
   peerSinglePass: (role: string, ids: readonly string[], fanIn: string | undefined) =>
@@ -510,11 +638,6 @@ const en = {
     (fanIn ? ` and all feed ${fanIn}` : " and nothing reviews them") +
     '; declare the peers as workflow.deliverables (layout "per_deliverable" for a review per item plus a coherence check, ' +
     'or "unified" for one pipeline that covers them all).',
-  complexityRouteUnavailable: (role: string, complexity: string, preset: string) =>
-    `Complexity ${complexity} route of role ${role} in preset ${preset} cannot be used (model unusable, unsupported effort or excluded). Using the role's standard route.`,
-  inheritedEffort: (role: string, model: string, inherited: string, presetEffort: string) =>
-    `inherited_effort — the override of role ${role} names ${model} without an effort, so it inherits the model's default effort ${inherited} ` +
-    `instead of the preset's ${presetEffort}; set override.effort explicitly if that is not intended`,
   deepModelShortPrompt: (model: string, chars: number) =>
     `deep_model_short_prompt — a write subtask runs on deep-tier model ${model} but its stored prompt is only ${chars} characters ` +
     `(under ${SHORT_WRITE_PROMPT_CHARS}); if the task is small set complexity "fast" or pick a lighter model, or set complexity "deep" to confirm`,
@@ -529,6 +652,45 @@ const en = {
     `bounded_checker_scope — ${id} builds or reviews a ${checker}, but its acceptance criteria do not bound it; list the concrete ` +
     "cases it must accept and reject (inputs, edge cases, known false positives) so review rounds do not keep widening it. " +
     "Advisory only: the plan stays launchable",
+  overrideBelowRoleFloor: (role: string, model: string, actual: string, required: string, enforced: boolean) =>
+    `override_below_role_floor — the explicit route sends ${role} to ${model} (${actual}), below the role's quality floor (${required}); ` +
+    "a weaker or rushed route can miss defects. Pick a model that meets the floor or drop the explicit route. " +
+    (enforced ? "Blocked by defaults.enforce_role_floors" : "Advisory only: the explicit choice is kept"),
+  fallbackBelowRoleFloor: (role: string, model: string, actual: string, required: string, enforced: boolean) =>
+    `fallback_below_role_floor — no eligible model meets the ${role} role's quality floor (${required}), so the pool pick is ` +
+    `${model} (${actual}); enable or log in to a model that meets the floor. ` +
+    (enforced ? "Blocked by defaults.enforce_role_floors" : "Advisory only: the row stays routed"),
+  roleAvoidedModel: (role: string, model: string, notes: readonly string[]) =>
+    `role_avoided_model — the card of ${model} says to avoid it for ${role} work (avoid_for: ${notes.map((note) => JSON.stringify(note)).join(", ")}); ` +
+    "route this role to another model",
+  roleFloorPlan: (ids: readonly string[]) =>
+    `role_floor — subtasks ${ids.join(", ")} run below their role's quality floor (see each row's role_floor and warnings); ` +
+    "their results are weaker than the role expects",
+  roleAvoidedByRole: (role: string, model: string, enforced: boolean) =>
+    `role_avoided_model — ${model} lists ${role} in its structured avoid_roles, so the model card rules this role out; route this role to another model. ` +
+    (enforced ? "Blocked by defaults.enforce_role_floors" : "Advisory only: the explicit choice is kept"),
+  operatorPolicyBlocked: (route: string, effort: string, reasons: readonly string[]) =>
+    `operator_policy — ${route} at effort ${effort} is outside the operator's routing policy (${reasons.join("; ")}); ` +
+    "route this subtask to a model and effort within the policy (see alternatives) or change the named [defaults] key. " +
+    "Blocked: the plan is not launchable",
+  implicitMaxBlocked: (route: string) =>
+    `implicit_max_effort — no model of the pool serves this role below effort max, and the closest one (${route}) would run at max, ` +
+    "which is never picked implicitly. Name the model and set effort: \"max\" on the subtask yourself (operator policy permitting), " +
+    "or enable a model with a lower effort. Blocked: the plan is not launchable",
+  effortAvoided: (route: string, effort: string) =>
+    `effort_avoided — the card of ${route} marks effort ${effort} as one to avoid (effort_profile); pick another effort. ` +
+    "Advisory only: the explicit choice is kept",
+  designConsultKeptStronger: (vendor: string) =>
+    `design consultation — advisors share one vendor (${vendor}), but no ready model of another non-host vendor meets this role's quality floor, ` +
+    "so the stronger route is kept on purpose. Informational only: no change is needed",
+  designConsultScarceVendor: (vendor: string) =>
+    `design consultation — all advisors resolve to one vendor (${vendor}), and no ready, floor-compliant model of another independent vendor is available, ` +
+    "so the stronger route is kept and the perspectives are less independent than intended. Informational only: there is nothing to switch to; " +
+    "enable or log in to a model of another vendor for real independence",
+  designConsultScarceHostVendor: (vendor: string) =>
+    `design consultation — advisor is from the same vendor (${vendor}) as the host agent, and no ready, floor-compliant model of another independent vendor is available, ` +
+    "so the stronger route is kept and this advisor adds less independence than intended. Informational only: there is nothing to switch to; " +
+    "enable or log in to a model of another vendor for real independence",
 };
 
 const ru: typeof en = {
@@ -536,6 +698,9 @@ const ru: typeof en = {
   cheaper: "дешевле", moreExpensive: "дороже", otherHarness: "другой харнесс", tier: "тир", comparable: "сопоставимый вариант",
   premium: "premium — дорогая модель",
   unsandboxed: "unsandboxed — запись без песочницы ОС",
+  readonlyMcpVisible: (driver) =>
+    `mcp — у ${driver} нет флага отключения MCP на один запуск, поэтому настроенные MCP-серверы могут оставаться видимы этому readonly-воркеру ` +
+    "(рекурсию оркестратора по-прежнему блокирует ORCH_DEPTH)",
   experimental: (driver) => `experimental — адаптер ${driver} экспериментальный, проверьте флаги на локальной версии CLI`,
   stale: (date) => `stale — карточка модели устарела (checked_at ${date})`,
   missing: (id) => `харнесс ${id} не установлен`,
@@ -543,18 +708,12 @@ const ru: typeof en = {
   shared: "параллельная запись в shared — конфликт правок, нужен worktree",
   dirty: "грязное git-дерево — незакоммиченные изменения не попадут в worktree",
   selfReview: (vendor) => `саморевью — тот же вендор (${vendor}), что и автор правки; выберите другой харнесс/вендор для независимой проверки`,
-  disabledModel: (role, preset, model) =>
-    `Роль ${role} пресета ${preset} указывает на отключённую модель ${model}; выбрана замена по каталогу.`,
-  unsafeReadonly: (role, preset, model) =>
-    `Роль ${role} пресета ${preset} (${model}) не гарантирует безопасный readonly; выбрана безопасная замена.`,
-  unsafeWrite: (role, preset, model) =>
-    `Роль ${role} пресета ${preset} (${model}) запрещена политикой allow_unsandboxed_write = false; выбрана безопасная замена.`,
-  missingPresetHarness: (id, preset) => `Харнесс ${id} из пресета ${preset} не установлен; выбрана доступная замена.`,
-  unauthenticatedPresetHarness: (id, preset) => `Харнесс ${id} из пресета ${preset} не авторизован; выбрана доступная замена.`,
-  presetLacksEffort: (model, effort, preset) =>
-    `Модель ${model} из пресета ${preset} не поддерживает effort ${JSON.stringify(effort)}; выбрана доступная замена, которая его поддерживает.`,
-  designConsultSameVendor: (vendor) =>
-    `консультация по дизайну — все советники от одного вендора (${vendor}); добавьте второго вендора для независимого взгляда`,
+  explicitRouteUnavailable: (route, reason) =>
+    `route_unavailable — явный маршрут ${route} сейчас не может взять задачу (${reason}); явный маршрут никогда не заменяется автоматически. ` +
+    "Выберите готовый маршрут (см. alternatives), уберите явный выбор, чтобы маршрут выбрал пул, или почините харнесс. Заблокировано: план нельзя запустить",
+  designConsultSameVendor: (vendor, partial = false) => partial
+    ? `консультация по дизайну — несколько советников от одного вендора (${vendor}); направьте одного из них к другому вендору для независимого взгляда`
+    : `консультация по дизайну — все советники от одного вендора (${vendor}); добавьте второго вендора для независимого взгляда`,
   designConsultHostVendor: (vendor) =>
     `консультация по дизайну — советник от того же вендора (${vendor}), что и главный агент; возьмите другого вендора для независимого взгляда`,
   designConsultNoAdvisors:
@@ -589,8 +748,6 @@ const ru: typeof en = {
     `разнообразие турнира — кандидат ${id} не от отдельного вендора (${vendor}): нет готовой модели незадействованного вендора, поэтому попытки менее независимы`,
   tournamentSameModel: (id, model) =>
     `разнообразие турнира — кандидат ${id} повторяет модель ${model} другого кандидата: другой готовой модели нет, поэтому попытки не независимы`,
-  presetLacksCapability: (role, preset, model, missing) =>
-    `Роль ${role} пресета ${preset} (${model}) не удовлетворяет requires подзадачи (${missing}); выбрана подходящая замена.`,
   capableHarnessUnavailable: (target, reason, capable) =>
     `capability_mismatch — ${target} удовлетворяет requires, но недоступен (${reason}); другого подходящего харнесса для этой подзадачи нет` +
     (capable.length > 0 ? ` (сейчас готовы: ${capable.join(", ")})` : " (подходящего включённого, готового харнесса без cooldown сейчас нет)") +
@@ -601,7 +758,7 @@ const ru: typeof en = {
     (capable.length > 0 ? ` (сейчас готовы: ${capable.join(", ")})` : " (подходящего включённого, готового, не исключённого харнесса без cooldown сейчас нет: включите или установите его, измените исключения или дождитесь cooldown)") +
     ", либо скопируйте файлы внутрь cwd / передайте выдержки через inputs.",
   peerRouteSkew: (role, ids, routes) =>
-    `peer_route_skew — параллельные подзадачи роли ${role} (${ids.join(", ")}) идут на разные модели (${routes}) из-за явных override; ` +
+    `peer_route_skew — параллельные подзадачи роли ${role} (${ids.join(", ")}) идут на разные модели (${routes}) из-за собственных явных маршрутов; ` +
     "держите одну роль на одной модели для равноправных результатов, а разнообразие моделей переносите между этапами " +
     "(автор и ревьюер) или в турнир, либо опишите их как workflow.deliverables.",
   peerSinglePass: (role, ids, fanIn) =>
@@ -609,11 +766,6 @@ const ru: typeof en = {
     (fanIn ? ` и все сходятся в ${fanIn}` : ", и их никто не проверяет") +
     '; опишите их как workflow.deliverables (layout "per_deliverable" — ревью для каждого результата и проверка согласованности, ' +
     'или "unified" — один конвейер на все результаты).',
-  complexityRouteUnavailable: (role, complexity, preset) =>
-    `Маршрут сложности ${complexity} роли ${role} пресета ${preset} недоступен (модель непригодна, effort не поддержан или модель исключена); использован стандартный маршрут роли.`,
-  inheritedEffort: (role, model, inherited, presetEffort) =>
-    `inherited_effort — override роли ${role} задаёт ${model} без effort, поэтому берётся effort модели по умолчанию ${inherited} ` +
-    `вместо ${presetEffort} из пресета; задайте override.effort явно, если это не задумано`,
   deepModelShortPrompt: (model, chars) =>
     `deep_model_short_prompt — пишущая подзадача идёт на модель тира deep ${model}, но её сохранённый промпт всего ${chars} символов ` +
     `(меньше ${SHORT_WRITE_PROMPT_CHARS}); если задача небольшая, задайте complexity "fast" или выберите модель полегче, либо задайте complexity "deep" для подтверждения`,
@@ -628,14 +780,75 @@ const ru: typeof en = {
     `bounded_checker_scope — ${id} создаёт или проверяет ${checker}, но критерии приёмки его не ограничивают; перечислите конкретные ` +
     "случаи, которые он должен принимать и отклонять (входные данные, граничные случаи, известные ложные срабатывания), чтобы раунды ревью не расширяли его снова и снова. " +
     "Только совет: план остаётся запускаемым",
+  overrideBelowRoleFloor: (role, model, actual, required, enforced) =>
+    `override_below_role_floor — явный маршрут направляет роль ${role} на ${model} (${actual}), ниже порога качества роли (${required}); ` +
+    "более слабый или торопливый маршрут может пропустить дефекты. Выберите модель, которая проходит порог, или уберите явный маршрут. " +
+    (enforced ? "Заблокировано настройкой defaults.enforce_role_floors" : "Только совет: явный выбор сохранён"),
+  fallbackBelowRoleFloor: (role, model, actual, required, enforced) =>
+    `fallback_below_role_floor — ни одна подходящая модель не проходит порог качества роли ${role} (${required}), поэтому пул выбрал ` +
+    `${model} (${actual}); включите или авторизуйте модель, которая проходит порог. ` +
+    (enforced ? "Заблокировано настройкой defaults.enforce_role_floors" : "Только совет: строка остаётся с этим маршрутом"),
+  roleAvoidedModel: (role, model, notes) =>
+    `role_avoided_model — карточка ${model} советует не использовать её для роли ${role} (avoid_for: ${notes.map((note) => JSON.stringify(note)).join(", ")}); ` +
+    "направьте эту роль на другую модель",
+  roleFloorPlan: (ids) =>
+    `role_floor — подзадачи ${ids.join(", ")} идут ниже порога качества своей роли (см. role_floor и предупреждения строк); ` +
+    "их результаты слабее, чем ожидает роль",
+  roleAvoidedByRole: (role, model, enforced) =>
+    `role_avoided_model — ${model} перечисляет ${role} в структурном avoid_roles, то есть карточка модели исключает эту роль; направьте роль на другую модель. ` +
+    (enforced ? "Заблокировано настройкой defaults.enforce_role_floors" : "Только совет: явный выбор сохранён"),
+  operatorPolicyBlocked: (route, effort, reasons) =>
+    `operator_policy — ${route} с усилием ${effort} не проходит политику маршрутизации оператора (${reasons.join("; ")}); ` +
+    "направьте подзадачу на модель и усилие в рамках политики (см. alternatives) или измените названный ключ [defaults]. " +
+    "Заблокировано: план нельзя запустить",
+  implicitMaxBlocked: (route) =>
+    `implicit_max_effort — ни одна модель пула не обслуживает эту роль с усилием ниже max, а ближайшая (${route}) запустилась бы с max, ` +
+    "что никогда не выбирается неявно. Назовите модель и задайте effort: \"max\" в подзадаче сами (если политика оператора разрешает) " +
+    "или включите модель с меньшим усилием. Заблокировано: план нельзя запустить",
+  effortAvoided: (route, effort) =>
+    `effort_avoided — карточка ${route} помечает усилие ${effort} как нежелательное (effort_profile); выберите другое усилие. ` +
+    "Только совет: явный выбор сохранён",
+  designConsultKeptStronger: (vendor) =>
+    `консультация по дизайну — советники от одного вендора (${vendor}), но ни одна готовая модель другого вендора (не главного агента) ` +
+    "не проходит порог качества этой роли, поэтому более сильный маршрут сохранён намеренно. Только для сведения: менять ничего не нужно",
+  designConsultScarceVendor: (vendor) =>
+    `консультация по дизайну — все независимые советники (не главного агента) от одного вендора (${vendor}), и нет готовой модели другого независимого вендора, проходящей порог качества, ` +
+    "поэтому более сильный маршрут сохранён, а независимость мнений ниже задуманной. Только для сведения: переключаться не на что; " +
+    "включите или авторизуйте модель другого вендора для настоящей независимости",
+  designConsultScarceHostVendor: (vendor) =>
+    `консультация по дизайну — советник от того же вендора (${vendor}), что и главный агент, и нет готовой модели другого независимого вендора, проходящей порог качества, ` +
+    "поэтому более сильный маршрут сохранён, а независимость этого советника ниже задуманной. Только для сведения: переключаться не на что; " +
+    "включите или авторизуйте модель другого вендора для настоящей независимости",
 };
 
 const messages = { en, ru };
 const TABLE_DIVIDER = "|---|-----------|------------------|--------|-------|----------|------------|-----------|---------------|";
 const WAVE_TABLE_DIVIDER = "|---|------|-----------|------------------|--------|-------|----------|------------|-----------|---------------|";
 
-function countHits(notes: string[], keywords: RegExp[]): number {
-  return notes.filter((note) => keywords.some((keyword) => keyword.test(note))).length;
+// ---------------------------------------------------------------------------
+// Role quality floors
+// ---------------------------------------------------------------------------
+
+/**
+ * The effort the admission gate judges an automatic pick of this role on: the suggested effort, replaced by the one a pinned model
+ * name (Antigravity `<model>-high`) really runs at, exactly as the runtime gate does.
+ */
+function judgedEffort(config: ConfigSnapshot, roleId: string, candidate: Candidate): string {
+  return nativeRouteEffort(candidate.harness, candidate.model, suggestedRouteEffort(config, roleId, candidate.model));
+}
+
+/** True when the candidate, at the effort an automatic pick of this role would run it at, meets the role's floor. */
+function meetsRoleFloor(config: ConfigSnapshot, roleId: string, candidate: Candidate): boolean {
+  return evaluateRoleFloor(roleId, candidate, judgedEffort(config, roleId, candidate)).ok;
+}
+
+/**
+ * True when the operator's routing policy (`defaults.allowed_models`, `allowed_vendors`, `max_cost_tier`, `max_effort`) lets an
+ * automatic pick of this role use the candidate. Judged at the effort such a pick would run at, so a candidate that only fits
+ * under the effort ceiling at a lower supported effort still competes.
+ */
+function allowedByOperatorPolicy(config: ConfigSnapshot, roleId: string, candidate: Candidate): boolean {
+  return evaluateOperatorPolicy(config, candidate, judgedEffort(config, roleId, candidate)).ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -648,16 +861,19 @@ interface Candidate {
   harness: ResolvedHarness;
 }
 
+/** The three ways a new preview routes a row; the legacy sources exist only on stored plans. */
+type PlanRouteSource = "override" | "route" | "pool";
+
 interface Selection extends Candidate {
   effort: string;
-  source: SelectionSource;
+  source: PlanRouteSource;
   notes: string[];
-  /** True when the effort is the model's own default because no preset or override effort applied. */
-  effortInherited: boolean;
-  /** Effort the preset gives this role, when the preset has the role; what an override that omits effort drops. */
-  presetRoleEffort?: string;
+  /** True when the subtask set its own effort; a plan-level route's effort does not pin a row. */
+  effortPinned: boolean;
   /** F10a: the routed effort a `delta_review` row right-sized away (absent when nothing was right-sized). */
   baseEffort?: string;
+  /** True when the pool held no eligible model for the row and the closest enabled one was shown instead. */
+  poolEmpty?: boolean;
 }
 
 function isUsable(config: ConfigSnapshot, modelId: string): Candidate | undefined {
@@ -668,24 +884,20 @@ function isUsable(config: ConfigSnapshot, modelId: string): Candidate | undefine
   return { modelId, model, harness };
 }
 
-const UNKNOWN_ENVELOPE: ExecutionEnvelope = { read_scope: "unknown", shell: "unknown", verified: "unverified" };
-
 /** True when the harness is installed and not known to be unauthenticated; without any probe data every harness counts as ready. */
 function isProbeReady(health: Record<string, HarnessHealth> | undefined, candidate: Candidate): boolean {
-  if (!health) return true;
-  const probe = healthForCandidate(health[candidate.model.harness], candidate);
-  return Boolean(probe?.installed && probe.auth_status !== "unauthenticated");
+  return readinessOf(health, candidate.model, candidate.harness) !== "unavailable";
 }
 
 /** The access envelope the candidate's driver offers in `mode`: probed when known, else the driver's static table. */
 function candidateEnvelope(candidate: Candidate, mode: RunMode, health: Record<string, HarnessHealth> | undefined): ExecutionEnvelope | undefined {
-  return resolveExecutionEnvelope(candidate.harness.driver, mode, { harness: candidate.harness, health: health?.[candidate.model.harness] });
+  return harnessEnvelope(candidate.harness, mode, health?.[candidate.model.harness]);
 }
 
 /**
- * The one capability check every routing path shares (preset pick, ranking, alternatives, consult advisors, runtime
- * reroutes): the candidate is ready and its envelope satisfies `requires`. Always true when `requires` is omitted, so
- * routing without requirements is unchanged.
+ * The one capability check every routing path shares (ranking, alternatives, consult advisors, runtime reroutes): the
+ * candidate is ready and its envelope satisfies `requires`. Always true when `requires` is omitted, so routing without
+ * requirements is unchanged.
  */
 function satisfiesRequires(
   candidate: Candidate, mode: RunMode, health: Record<string, HarnessHealth> | undefined, requires: SubtaskRequirements | undefined,
@@ -715,18 +927,17 @@ function shortDiagnostic(failure: RuntimeDegradation): string {
 }
 
 function activeFailure(candidate: Candidate, filters: RoutingFilters): RuntimeDegradation | undefined {
-  return filters.runtimeDegradations?.find((entry) => Date.parse(entry.expires_at) > Date.now() &&
-    entry.harness === candidate.model.harness && (entry.scope === "harness" || entry.model === candidate.modelId));
+  return activeDegradation(candidate.modelId, candidate.model.harness, filters.runtimeDegradations);
 }
 
+/** `filters.excludeModels` holds canonical IDs (see `canonicalModelIds`). */
 function excluded(candidate: Candidate, filters: RoutingFilters, explicitHarness?: string): boolean {
-  return Boolean(filters.excludeModels?.includes(candidate.modelId) || (candidate.model.harness !== explicitHarness &&
-    filters.excludeHarnesses?.includes(candidate.model.harness)));
+  return isExcluded(candidate.modelId, candidate.model.harness, filters, explicitHarness);
 }
 
 /** Resolves aliases to canonical model IDs (deduplicated, order kept) so an excluded alias cannot slip past an ID comparison. */
 function canonicalModelIds(config: ConfigSnapshot, ids: readonly string[] | undefined): string[] | undefined {
-  return ids && [...new Set(ids.map((id) => aliasOrSelf(id, config.aliases, config.models)))];
+  return ids && [...new Set(ids.map((id) => canonicalModelId(config, id)))];
 }
 
 function healthScore(health: HarnessHealth | undefined): number {
@@ -755,13 +966,7 @@ function isAllowedBySandboxPolicy(
   mode: RunMode,
   health?: Record<string, HarnessHealth>,
 ): boolean {
-  return isAllowedGuarantee(config, mode, securityGuaranteeFor(candidate.harness.driver, mode, health?.[candidate.model.harness]));
-}
-
-/** Readonly work always needs a real guarantee; unsandboxed writes depend on allow_unsandboxed_write. */
-function isAllowedGuarantee(config: ConfigSnapshot, mode: RunMode, guarantee: SecurityGuarantee): boolean {
-  if (mode === "readonly") return guarantee !== "unsandboxed";
-  return config.defaults.allow_unsandboxed_write || guarantee !== "unsandboxed";
+  return sandboxAllows(config, mode, securityGuaranteeFor(candidate.harness.driver, mode, health?.[candidate.model.harness]));
 }
 
 function sandboxViolationReason(mode: RunMode): string {
@@ -770,21 +975,9 @@ function sandboxViolationReason(mode: RunMode): string {
     : "is unsandboxed in write mode and disabled by allow_unsandboxed_write = false";
 }
 
-function isInstalled(health: Record<string, HarnessHealth> | undefined, candidate: Candidate): boolean | undefined {
-  return health?.[candidate.model.harness]?.installed;
-}
-
-/**
- * The harness health as it applies to one model. Pi authenticates per upstream provider and its probe checks only the
- * harness's default provider, so for a model routed to another provider that result (ready or not) says nothing: the
- * auth status becomes "unknown" instead of blocking or favouring a model whose own provider was never checked.
- */
+/** The harness health as it applies to one model (see `healthForModel`). */
 function healthForCandidate(health: HarnessHealth | undefined, candidate: Candidate): HarnessHealth | undefined {
-  if (!health || health.auth_status === "unknown") return health;
-  const { driver, default_upstream_provider: checkedProvider } = candidate.harness;
-  const modelProvider = driver === "pi" ? effectivePiModelProvider(candidate.model) : undefined;
-  if (driver !== "pi" || modelProvider === undefined || modelProvider === checkedProvider) return health;
-  return { ...health, auth_status: "unknown" };
+  return healthForModel(health, candidate.model, candidate.harness);
 }
 
 function rankCandidates(
@@ -803,6 +996,7 @@ function rankCandidates(
     .filter((candidate) => !excluded(candidate, filters, harnessFilter))
     .filter((candidate) => !harnessFilter || candidate.model.harness === harnessFilter)
     .filter((candidate) => isAllowedBySandboxPolicy(config, candidate, mode, health))
+    .filter((candidate) => filters.ignoreOperatorPolicy === true || allowedByOperatorPolicy(config, taskType, candidate))
     .filter((candidate) => satisfiesRequires(candidate, mode, health, filters.requires))
     // A hard requirement leaves no room for a harness on cooldown: it would be picked only because nothing else fits.
     .filter((candidate) => !filters.requires || !activeFailure(candidate, filters))
@@ -810,196 +1004,296 @@ function rankCandidates(
       const degraded = Boolean(activeFailure(candidate, filters));
       const probe = healthForCandidate(health?.[candidate.model.harness], candidate);
       const available = !health || Boolean(probe?.installed && probe.auth_status !== "unauthenticated");
-      return { candidate, available, degraded, score: scoreCandidate(candidate, keywords, preferredTier, probe, degraded) };
+      // Among equally available candidates, one that meets the role's quality floor (and does not list the role in its
+      // structured avoid_roles) always outranks one that does not.
+      const meetsFloor = meetsRoleFloor(config, taskType, candidate);
+      return { candidate, available, degraded, meetsFloor, score: scoreCandidate(candidate, keywords, preferredTier, probe, degraded) };
     })
     .sort((a, b) => Number(b.available) - Number(a.available) || Number(a.degraded) - Number(b.degraded) ||
-      b.score - a.score || a.candidate.modelId.localeCompare(b.candidate.modelId))
+      Number(b.meetsFloor) - Number(a.meetsFloor) || b.score - a.score || a.candidate.modelId.localeCompare(b.candidate.modelId))
     .map(({ candidate }) => candidate);
 }
 
-function requireHarness(config: ConfigSnapshot, harnessId: string, subtaskId: string): ResolvedHarness {
+/** Whose explicit route is being resolved (a subtask, a plan-level route, a tournament candidate), for messages and error details. */
+interface RouteOwner {
+  label: string;
+  details: Record<string, unknown>;
+}
+
+function subtaskOwner(subtaskId: string): RouteOwner {
+  return { label: `Subtask ${subtaskId}`, details: { subtask_id: subtaskId } };
+}
+
+function requireHarness(config: ConfigSnapshot, harnessId: string, owner: RouteOwner): ResolvedHarness {
   const harness = Object.hasOwn(config.harnesses, harnessId) ? config.harnesses[harnessId] : undefined;
   if (!harness) {
-    throw new PlanPreviewError("HARNESS_UNAVAILABLE", `Subtask ${subtaskId}: unknown harness ${JSON.stringify(harnessId)}.`, {
-      subtask_id: subtaskId,
+    throw new PlanPreviewError("HARNESS_UNAVAILABLE", `${owner.label}: unknown harness ${JSON.stringify(harnessId)}.`, {
+      ...owner.details,
       harness: harnessId,
       available_harnesses: Object.keys(config.harnesses),
     });
   }
   if (!harness.enabled) {
-    throw new PlanPreviewError("HARNESS_UNAVAILABLE", `Subtask ${subtaskId}: harness ${JSON.stringify(harnessId)} is disabled.`, {
-      subtask_id: subtaskId,
+    throw new PlanPreviewError("HARNESS_UNAVAILABLE", `${owner.label}: harness ${JSON.stringify(harnessId)} is disabled.`, {
+      ...owner.details,
       harness: harnessId,
     });
   }
   return harness;
 }
 
-function requireModel(config: ConfigSnapshot, requested: string, subtaskId: string): Candidate {
+function requireModel(config: ConfigSnapshot, requested: string, owner: RouteOwner): Candidate {
   let modelId: string;
   try {
     modelId = resolveModelAlias(requested, config.aliases, config.models);
   } catch (error) {
-    throw new PlanPreviewError("MODEL_UNSUPPORTED", `Subtask ${subtaskId}: ${(error as Error).message}.`, { subtask_id: subtaskId });
+    throw new PlanPreviewError("MODEL_UNSUPPORTED", `${owner.label}: ${(error as Error).message}.`, { ...owner.details });
   }
   const model = Object.hasOwn(config.models, modelId) ? config.models[modelId] : undefined;
   if (!model) {
-    throw new PlanPreviewError("MODEL_UNSUPPORTED", `Subtask ${subtaskId}: unknown model ${JSON.stringify(requested)}.`, {
-      subtask_id: subtaskId,
+    throw new PlanPreviewError("MODEL_UNSUPPORTED", `${owner.label}: unknown model ${JSON.stringify(requested)}.`, {
+      ...owner.details,
       model: requested,
     });
   }
   if (!model.enabled) {
-    throw new PlanPreviewError("MODEL_UNSUPPORTED", `Subtask ${subtaskId}: model ${JSON.stringify(modelId)} is disabled.`, {
-      subtask_id: subtaskId,
+    throw new PlanPreviewError("MODEL_UNSUPPORTED", `${owner.label}: model ${JSON.stringify(modelId)} is disabled.`, {
+      ...owner.details,
       model: modelId,
     });
   }
-  const harness = requireHarness(config, model.harness, subtaskId);
+  const harness = requireHarness(config, model.harness, owner);
   return { modelId, model, harness };
 }
 
-/**
- * The best-ranked candidate that supports an explicit effort, so a candidate that cannot honour it is skipped and the search goes on;
- * with none able to, the best-ranked one is kept and `requireEffort` reports the unsupported effort.
- */
-function preferEffortCompatible(ranked: readonly Candidate[], effort: string | undefined): Candidate | undefined {
-  return ranked.find((candidate) => effort === undefined || candidate.model.efforts.includes(effort)) ?? ranked[0];
-}
-
-function requireEffort(candidate: Candidate, effort: string, subtaskId: string): string {
+function requireEffort(candidate: Candidate, effort: string, owner: RouteOwner): string {
   if (candidate.model.efforts.includes(effort)) return effort;
   throw new PlanPreviewError(
     "MODEL_UNSUPPORTED",
-    `Subtask ${subtaskId}: effort ${JSON.stringify(effort)} is not supported by model ${JSON.stringify(candidate.modelId)} ` +
+    `${owner.label}: effort ${JSON.stringify(effort)} is not supported by model ${JSON.stringify(candidate.modelId)} ` +
       `(supported: ${candidate.model.efforts.join(", ")}).`,
-    { subtask_id: subtaskId, model: candidate.modelId, effort, supported_efforts: candidate.model.efforts },
+    { ...owner.details, model: candidate.modelId, effort, supported_efforts: candidate.model.efforts },
   );
 }
 
-/** Weakest to strongest; an effort outside this list is never shifted by a complexity rule. */
-const EFFORT_ORDER: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-/** Built-in complexity rule for a preset without `effort_tiers`: fast caps the role's effort here, deep raises it to at least here. */
-const FAST_FALLBACK_EFFORT = "medium";
-const DEEP_FALLBACK_EFFORT = "high";
+/** An explicit route after validation: its model exists, is enabled, belongs to the named harness and supports the effort. */
+interface ResolvedRoute {
+  candidate: Candidate;
+  effort?: string;
+}
+
+function invalidRoute(owner: RouteOwner, message: string, details: Record<string, unknown> = {}): PlanPreviewError {
+  return new PlanPreviewError("INVALID_INPUT", `${owner.label}: ${message}`, { ...owner.details, ...details });
+}
+
+/**
+ * Validates one explicit route. A malformed entry is INVALID_INPUT; an unknown or disabled model, a model of another
+ * harness than the one named, and an effort the model does not support are MODEL_UNSUPPORTED.
+ */
+function resolveRoute(config: ConfigSnapshot, route: unknown, owner: RouteOwner): ResolvedRoute {
+  if (typeof route !== "object" || route === null || Array.isArray(route)) {
+    throw invalidRoute(owner, "a route must be an object { model, harness?, effort? }.");
+  }
+  const { harness, model, effort } = route as Record<string, unknown>;
+  if (!isNonBlankString(model)) throw invalidRoute(owner, "a route needs a model (ID or alias).", { missing: ["model"] });
+  for (const [field, value] of [["harness", harness], ["effort", effort]] as const) {
+    if (value !== undefined && !isNonBlankString(value)) throw invalidRoute(owner, `${field} must be a non-empty string.`, { key: field });
+  }
+  const unknownKeys = Object.keys(route).filter((key) => !(ROUTE_FIELDS as readonly string[]).includes(key));
+  if (unknownKeys.length > 0) {
+    throw invalidRoute(owner, `unknown route keys ${unknownKeys.join(", ")}; a route takes model, harness and effort.`, { keys: unknownKeys });
+  }
+  const candidate = requireModel(config, model.trim(), owner);
+  const namedHarness = isNonBlankString(harness) ? harness.trim() : undefined;
+  if (namedHarness !== undefined && namedHarness !== candidate.model.harness) {
+    throw new PlanPreviewError(
+      "MODEL_UNSUPPORTED",
+      `${owner.label}: model ${JSON.stringify(candidate.modelId)} belongs to harness ${JSON.stringify(candidate.model.harness)}, ` +
+        `not ${JSON.stringify(namedHarness)}.`,
+      { ...owner.details, model: candidate.modelId, harness: namedHarness },
+    );
+  }
+  return { candidate, ...(isNonBlankString(effort) ? { effort: requireEffort(candidate, effort.trim(), owner) } : {}) };
+}
+
+/**
+ * Plan-level routes keyed by canonical role. A key that names no role in the registry, and two keys that resolve to one
+ * role, are INVALID_INPUT; each route is then validated by {@link resolveRoute}.
+ */
+function resolvePlanRoutes(config: ConfigSnapshot, routes: unknown): Map<string, ResolvedRoute> {
+  const resolved = new Map<string, ResolvedRoute>();
+  if (routes === undefined) return resolved;
+  if (typeof routes !== "object" || routes === null || Array.isArray(routes)) {
+    throw new PlanPreviewError("INVALID_INPUT", "routes must be an object mapping a role to { model, harness?, effort? }.", { field: "routes" });
+  }
+  const keyByRole = new Map<string, string>();
+  for (const [key, route] of Object.entries(routes)) {
+    const role = resolveRoleId(key);
+    const field = `routes.${key}`;
+    if (!Object.hasOwn(ROLES, role)) {
+      throw new PlanPreviewError("INVALID_INPUT", `routes names an unknown role ${JSON.stringify(key)}.`,
+        { field, role: key, available_roles: Object.keys(ROLES) });
+    }
+    const earlier = keyByRole.get(role);
+    if (earlier !== undefined) {
+      throw new PlanPreviewError("INVALID_INPUT",
+        `routes keys ${JSON.stringify(earlier)} and ${JSON.stringify(key)} both name the role ${JSON.stringify(role)}; keep one.`,
+        { field, role, keys: [earlier, key] });
+    }
+    keyByRole.set(role, key);
+    resolved.set(role, resolveRoute(config, route, { label: `Route ${key}`, details: { field, role } }));
+  }
+  return resolved;
+}
+
+/**
+ * Folds a subtask's direct `harness` / `model` / `effort` and its `override` into one explicit choice. A field given in both
+ * places must name the same value (model aliases resolve first); anything else is INVALID_INPUT with the conflicting pair.
+ */
+function normalizeExplicitRoute(config: ConfigSnapshot, subtask: PlanSubtaskInput): NormalizedSubtask {
+  const { harness, model, effort, override, ...rest } = subtask;
+  const owner = subtaskOwner(subtask.id);
+  if (override !== undefined && (typeof override !== "object" || override === null || Array.isArray(override))) {
+    throw invalidRoute(owner, "override must be an object { harness?, model?, effort? }.", { field: "override" });
+  }
+  const direct: Record<string, unknown> = { harness, model, effort };
+  const legacy: Record<string, unknown> = { ...override };
+  const merged: { harness?: string; model?: string; effort?: string } = {};
+  for (const field of ROUTE_FIELDS) {
+    for (const [value, path] of [[direct[field], field], [legacy[field], `override.${field}`]] as const) {
+      if (value !== undefined && !isNonBlankString(value)) throw invalidRoute(owner, `${path} must be a non-empty string.`, { field: path });
+    }
+    const [own, aliased] = [direct[field], legacy[field]] as Array<string | undefined>;
+    const comparable = (value: string): string => field === "model" ? canonicalModelId(config, value.trim()) : value.trim();
+    if (own !== undefined && aliased !== undefined && comparable(own) !== comparable(aliased)) {
+      throw invalidRoute(owner, `${field} ${JSON.stringify(own)} conflicts with override.${field} ${JSON.stringify(aliased)}; name it once.`,
+        { field, conflict: { field, value: own, override: aliased } });
+    }
+    const chosen = own ?? aliased;
+    if (chosen !== undefined) merged[field] = chosen.trim();
+  }
+  return { ...rest, ...(Object.keys(merged).length > 0 ? { override: merged } : {}) };
+}
 
 /** The complexity that steers routing: "standard" for an exempt judging role, a missing value or an unknown one. */
-function effectiveComplexity(subtask: PlanSubtaskInput, roleId: string): "fast" | "deep" | "standard" {
+function effectiveComplexity(subtask: Pick<PlanSubtaskInput, "task_type" | "complexity">, roleId: string): "fast" | "deep" | "standard" {
   if (COMPLEXITY_EXEMPT_ROLES.has(roleId) || COMPLEXITY_EXEMPT_ROLES.has(resolveRoleId(subtask.task_type))) return "standard";
   return subtask.complexity === "fast" || subtask.complexity === "deep" ? subtask.complexity : "standard";
 }
 
-interface ComplexityRoute {
-  role: PresetRole;
-  /** "preset": the preset's own effort_tiers entry; "fallback": the built-in effort shift. */
-  source: "preset" | "fallback";
+/** Everything one preview's routing reads: fixed for the whole plan, so equal questions always get equal answers. */
+interface RoutingContext {
+  config: ConfigSnapshot;
+  health: Record<string, HarnessHealth> | undefined;
+  text: typeof en;
+  /** Caller exclusions (canonical model IDs) and live cooldowns. */
+  filters: RoutingFilters;
+  /** Plan-level routes by canonical role. */
+  routes: ReadonlyMap<string, ResolvedRoute>;
+  /** Pool picks of this preview, so peers asking the same question share one answer. */
+  memo: PoolSelectionMemo;
+}
+
+/** What narrows one row's routing beyond the subtask itself. */
+interface RowRouting {
+  /** The row's normalized `requires`; pool picks must satisfy it. */
+  requires?: SubtaskRequirements;
+  /** Vendor families the row should be independent of. A known vendor outside the set is preferred, never required. */
+  avoidVendors?: ReadonlySet<string>;
+  /** Models (canonical IDs) the pool must not pick for this row. */
+  avoidModels?: ReadonlySet<string>;
+  /**
+   * Accept only an independent pool pick: ready, of a known vendor outside `avoidVendors`, and passing this check. When no
+   * candidate qualifies the row is not routed at all (undefined), so the caller decides what a weaker pick means.
+   */
+  independentOnly?: (candidate: PoolCandidate) => boolean;
+  /** An explicit route that outranks the plan's `routes[role]` (a tournament `candidate_routes` entry). */
+  route?: ResolvedRoute;
+  /** Skip the plan's `routes[role]`: used for a tournament candidate that must differ from the seeded first one. */
+  ignorePlanRoute?: boolean;
+}
+
+function poolCandidateOf(candidate: PoolCandidate): Candidate {
+  return { modelId: candidate.modelId, model: candidate.model, harness: candidate.harness };
 }
 
 /**
- * The route a "fast" or "deep" subtask takes instead of its role's standard route: the preset's `effort_tiers` entry when it
- * has one and it is usable, else a built-in effort shift on the role's own model (fast never raises, deep never lowers).
- * Undefined means the standard route stays.
+ * The pool's pick for a row, best first. Without extra constraints it is the memoized top candidate; an explicit effort
+ * prefers a candidate that supports it, and `avoidModels` / `independentOnly` filter the ranking.
  */
-function complexityRoute(
-  config: ConfigSnapshot, tiers: PresetConfig["effort_tiers"], roleId: string, role: PresetRole, complexity: "fast" | "deep",
-  usable: (candidate: Candidate) => boolean, notes: string[], text: typeof en, presetId: string,
-): ComplexityRoute | undefined {
-  const tier = tiers && Object.hasOwn(tiers, roleId) ? tiers[roleId]?.[complexity] : undefined;
-  if (tier) {
-    let modelId: string | undefined;
-    try {
-      modelId = resolveModelAlias(tier.model ?? role.model, config.aliases, config.models);
-    } catch {
-      modelId = undefined;
-    }
-    const candidate = modelId === undefined ? undefined : isUsable(config, modelId);
-    const effort = tier.effort ?? role.effort;
-    const harness = tier.harness ?? (tier.model === undefined ? role.harness : undefined);
-    if (candidate && (harness === undefined || candidate.model.harness === harness) && candidate.model.efforts.includes(effort) && usable(candidate)) {
-      return { role: { harness: candidate.model.harness, model: candidate.modelId, effort }, source: "preset" };
-    }
-    notes.push(text.complexityRouteUnavailable(roleId, complexity, presetId));
-    return undefined;
-  }
-  let modelId: string;
-  try {
-    modelId = resolveModelAlias(role.model, config.aliases, config.models);
-  } catch {
-    return undefined;
-  }
-  const model = Object.hasOwn(config.models, modelId) ? config.models[modelId] : undefined;
-  const target = complexity === "fast" ? FAST_FALLBACK_EFFORT : DEEP_FALLBACK_EFFORT;
-  const current = EFFORT_ORDER.indexOf(role.effort);
-  const wanted = EFFORT_ORDER.indexOf(target);
-  if (!model?.efforts.includes(target) || current < 0) return undefined;
-  // The shift applies to the role's own model only while that route is available: a replacement for an offline or failed pick
-  // must keep the preset's effort instead of inheriting an effort shifted for the route it replaces.
-  const own = isUsable(config, modelId);
-  if (!own || !usable(own)) return undefined;
-  const shifts = complexity === "fast" ? current > wanted : current < wanted;
-  return shifts ? { role: { ...role, effort: target }, source: "fallback" } : undefined;
+function pickFromPool(
+  context: RoutingContext, subtask: Pick<PlanSubtaskInput, "task_type" | "complexity">, mode: RunMode, row: RowRouting,
+  options: { harnessOnly?: string; effort?: string } = {},
+): PoolCandidate | undefined {
+  const roleId = resolveRoleId(subtask.task_type);
+  const complexity = effectiveComplexity(subtask, roleId);
+  const query = {
+    roleId, mode, ...(row.requires ? { requires: row.requires } : {}), ...(complexity === "standard" ? {} : { complexity }),
+    ...(row.avoidVendors && row.avoidVendors.size > 0 ? { avoidVendors: row.avoidVendors } : {}),
+    ...(options.harnessOnly !== undefined ? { harnessOnly: options.harnessOnly } : {}),
+  };
+  const avoidModels = row.avoidModels ?? new Set<string>();
+  if (avoidModels.size === 0 && row.independentOnly === undefined && options.effort === undefined) return context.memo.select(query);
+  const avoidVendors = row.avoidVendors ?? new Set<string>();
+  const ranked = rankPoolCandidates({ config: context.config, health: context.health, filters: context.filters, ...query })
+    .filter((candidate) => !avoidModels.has(candidate.modelId))
+    .filter((candidate) => row.independentOnly === undefined || (candidate.readiness !== "unavailable" &&
+      isKnownVendor(candidate.vendor) && !avoidVendors.has(candidate.vendor) && row.independentOnly(candidate)));
+  // A candidate that cannot honour an explicit effort is skipped; with none able to, the best one stays and `requireEffort` reports it.
+  return ranked.find((candidate) => options.effort === undefined || candidate.model.efforts.includes(options.effort)) ?? ranked[0];
 }
 
-function selectModel(
-  config: ConfigSnapshot,
-  presetRoles: Record<string, PresetRole>,
-  presetId: string,
-  subtask: PlanSubtaskInput,
-  mode: RunMode,
-  health: Record<string, HarnessHealth> | undefined,
-  text: typeof en,
-  routing: RoutingFilters,
-  presetTiers?: PresetConfig["effort_tiers"],
-): Selection {
+/**
+ * The row's route when the pool holds nothing eligible for it (operator policy, an enforced role floor, `requires`, a
+ * cooldown or `avoid_roles` rule every model out): the best enabled candidate, so the row is still shown and the preview
+ * flags exactly what blocks it instead of reporting an empty catalog. A subtask that pins an effort prefers a candidate
+ * that supports it, so the row reports the real blocker (a floor, a policy) rather than an unsupported effort; when no
+ * candidate supports the effort the best one is still returned and the effort check names it.
+ */
+function closestCandidate(
+  context: RoutingContext, taskType: string, mode: RunMode, harnessOnly?: string, effort?: string,
+): Candidate | undefined {
+  const { config, health, filters } = context;
+  const all = rankCandidates(config, taskType, mode, health, { ...filters, requires: undefined, ignoreOperatorPolicy: true }, harnessOnly);
+  const supporting = effort === undefined ? [] : all.filter((candidate) => candidate.model.efforts.includes(effort));
+  const ranked = supporting.length > 0 ? supporting : all;
+  return ranked.find((candidate) => isProbeReady(health, candidate) && !activeFailure(candidate, filters)) ?? ranked[0];
+}
+
+function assertRouteSandbox(context: RoutingContext, candidate: Candidate, mode: RunMode, owner: RouteOwner): void {
+  if (isAllowedBySandboxPolicy(context.config, candidate, mode, context.health)) return;
+  const route = `${candidate.model.harness}/${candidate.modelId}`;
+  throw new PlanPreviewError(
+    "SANDBOX_POLICY_VIOLATION",
+    mode === "readonly"
+      ? `${owner.label}: driver ${candidate.harness.driver} cannot guarantee safe readonly execution (${route}).`
+      : `${owner.label}: unsandboxed write operations are disabled by allow_unsandboxed_write = false (${route}).`,
+    { ...owner.details, model: candidate.modelId, harness: candidate.model.harness, mode },
+  );
+}
+
+/**
+ * Routes one row, strictly in this order:
+ *  1. the subtask's own harness / model ("override");
+ *  2. the plan's `routes[role]`, or the row's own explicit route ("route"), whose effort the subtask's effort may refine;
+ *  3. the model pool ("pool"; "override" when the subtask pinned the effort of the pool's pick).
+ * An explicit route (1, 2) is never replaced: when it cannot run, the preview reports why on the row. Returns undefined
+ * only when `row.independentOnly` found no independent pick.
+ */
+function selectModel(context: RoutingContext, subtask: NormalizedSubtask, mode: RunMode, row: RowRouting = {}): Selection | undefined {
+  const { config, health, text, filters } = context;
   const override = subtask.override ?? {};
-  // An explicit override is the caller's choice: it is never filtered here, the plan flags it when its envelope does not fit.
-  const filters: RoutingFilters = override.model || override.harness ? { ...routing, requires: undefined } : routing;
-  const notes: string[] = [];
-  const roleId = Object.hasOwn(presetRoles, subtask.task_type) ? subtask.task_type : resolveRoleId(subtask.task_type);
-  const presetRole = Object.hasOwn(presetRoles, roleId) ? presetRoles[roleId] : undefined;
-  // A lighter or deeper route applies only to the preset's own pick: an explicit model or harness override leaves it alone.
+  const owner = subtaskOwner(subtask.id);
+  const roleId = resolveRoleId(subtask.task_type);
   const complexity = effectiveComplexity(subtask, roleId);
-  /** Installed, authenticated (when probed) and not cooling down. */
-  const isReadyCandidate = (candidate: Candidate): boolean => {
-    const probe = healthForCandidate(health?.[candidate.model.harness], candidate);
-    return (!health || Boolean(probe?.installed && probe.auth_status !== "unauthenticated")) && !activeFailure(candidate, filters);
-  };
-  const readyCandidates = (): Candidate[] => rankCandidates(config, subtask.task_type, mode, health, filters).filter(isReadyCandidate);
-  // The lighter or deeper route is taken only when it is healthy and can honour an explicit effort; otherwise the standard route stays,
-  // so a tier model's effort never lands on a replacement and an effort-only override never fails on a tier model that lacks it.
-  const tierUsable = (candidate: Candidate): boolean => isAllowedBySandboxPolicy(config, candidate, mode, health) &&
-    satisfiesRequires(candidate, mode, health, filters.requires) && !excluded(candidate, filters, override.harness) &&
-    isInstalled(health, candidate) !== false &&
-    healthForCandidate(health?.[candidate.model.harness], candidate)?.auth_status !== "unauthenticated" &&
-    !activeFailure(candidate, filters) &&
-    (override.effort === undefined || candidate.model.efforts.includes(override.effort));
-  const tiered = presetRole && complexity !== "standard" && !override.model && !override.harness
-    ? complexityRoute(config, presetTiers, roleId, presetRole, complexity, tierUsable, notes, text, presetId)
-    : undefined;
-  const role = tiered?.role ?? presetRole;
-  const rawPresetCandidate = role ? isUsable(config, resolveModelAlias(role.model, config.aliases, config.models)) : undefined;
-  const safePreset = rawPresetCandidate && isAllowedBySandboxPolicy(config, rawPresetCandidate, mode, health)
-    ? rawPresetCandidate
-    : undefined;
-  const capablePreset = safePreset && satisfiesRequires(safePreset, mode, health, filters.requires);
-  const presetCandidate = safePreset && capablePreset && !excluded(safePreset, filters, override.harness) ? safePreset : undefined;
-  if (role && safePreset && !capablePreset && filters.requires && !excluded(safePreset, filters, override.harness)) {
-    const missing = envelopeSatisfiesRequirements(candidateEnvelope(safePreset, mode, health) ?? UNKNOWN_ENVELOPE, filters.requires).missing;
-    notes.push(text.presetLacksCapability(subtask.task_type, presetId, role.model, missing.join(", ") || "not ready"));
-  }
-  if (role && !rawPresetCandidate) {
-    notes.push(text.disabledModel(subtask.task_type, presetId, role.model));
-  } else if (role && rawPresetCandidate && !safePreset) {
-    const fallback = mode === "readonly" ? text.unsafeReadonly : text.unsafeWrite;
-    notes.push(fallback(subtask.task_type, presetId, role.model));
-  }
+  const planRoute = row.route ?? (row.ignorePlanRoute ? undefined : context.routes.get(roleId));
 
   let base: Candidate;
-  let source: SelectionSource;
-  /** Set when a replacement for an unavailable preset pick keeps the role's effort because the replacement supports it. */
-  let preservedEffort: string | undefined;
+  let source: PlanRouteSource;
+  let routeEffort: string | undefined;
+  let poolEmpty = false;
   if (override.model) {
-    base = requireModel(config, override.model, subtask.id);
+    base = requireModel(config, override.model, owner);
     if (override.harness && override.harness !== base.model.harness) {
       throw new PlanPreviewError(
         "MODEL_UNSUPPORTED",
@@ -1008,93 +1302,69 @@ function selectModel(
         { subtask_id: subtask.id, model: base.modelId, harness: override.harness },
       );
     }
-    if (!isAllowedBySandboxPolicy(config, base, mode, health)) {
-      const message = mode === "readonly"
-        ? `Subtask ${subtask.id}: driver ${base.harness.driver} cannot guarantee safe readonly execution (${base.model.harness}/${base.modelId}).`
-        : `Subtask ${subtask.id}: unsandboxed write operations are disabled by allow_unsandboxed_write = false (${base.model.harness}/${base.modelId}).`;
-      throw new PlanPreviewError(
-        "SANDBOX_POLICY_VIOLATION",
-        message,
-        { subtask_id: subtask.id, model: base.modelId, harness: base.model.harness, mode },
-      );
-    }
+    assertRouteSandbox(context, base, mode, owner);
     source = "override";
   } else if (override.harness) {
-    const harness = requireHarness(config, override.harness, subtask.id);
-    if (!isAllowedGuarantee(config, mode, securityGuaranteeFor(harness.driver, mode, health?.[override.harness]))) {
+    const harness = requireHarness(config, override.harness, owner);
+    if (!sandboxAllows(config, mode, securityGuaranteeFor(harness.driver, mode, health?.[override.harness]))) {
       throw new PlanPreviewError(
         "SANDBOX_POLICY_VIOLATION",
         `Subtask ${subtask.id}: harness ${JSON.stringify(override.harness)} ${sandboxViolationReason(mode)}.`,
         { subtask_id: subtask.id, harness: override.harness, mode },
       );
     }
-    if (presetCandidate && presetCandidate.model.harness === override.harness &&
-        activeFailure(presetCandidate, filters)?.scope !== "model") {
-      base = presetCandidate;
-    } else {
-      const ranked = rankCandidates(config, subtask.task_type, mode, health, filters, override.harness);
-      if (ranked.length === 0) {
-        throw new PlanPreviewError("MODEL_UNSUPPORTED", `Subtask ${subtask.id}: harness ${JSON.stringify(override.harness)} has no enabled models.`, {
-          subtask_id: subtask.id,
-          harness: override.harness,
-        });
-      }
-      base = ranked[0];
+    // The plan's route for the role serves a harness-only choice when it already lives on that harness.
+    const onHarness = planRoute?.candidate.model.harness === override.harness ? planRoute : undefined;
+    const pooled = onHarness ? undefined : pickFromPool(context, subtask, mode, { ...row, independentOnly: undefined },
+      { harnessOnly: override.harness, effort: override.effort });
+    const chosen = onHarness?.candidate ?? (pooled ? poolCandidateOf(pooled) : closestCandidate(context, subtask.task_type, mode, override.harness, override.effort));
+    if (!chosen) {
+      throw new PlanPreviewError("MODEL_UNSUPPORTED", `Subtask ${subtask.id}: harness ${JSON.stringify(override.harness)} has no enabled models.`, {
+        subtask_id: subtask.id,
+        harness: override.harness,
+      });
     }
+    base = chosen;
+    routeEffort = onHarness?.effort;
     source = "override";
-  } else if (presetCandidate) {
-    const degradation = activeFailure(presetCandidate, filters);
-    const missing = isInstalled(health, presetCandidate) === false;
-    const unauthenticated = !missing &&
-      healthForCandidate(health?.[presetCandidate.model.harness], presetCandidate)?.auth_status === "unauthenticated";
-    // A healthy preset pick that cannot honour the requested effort yields to a ready model that can; with none, the pick stays
-    // and `requireEffort` reports the unsupported effort.
-    const lacksEffort = override.effort !== undefined && !presetCandidate.model.efforts.includes(override.effort);
-    let replacement: Candidate | undefined;
-    if (degradation || missing || unauthenticated) replacement = preferEffortCompatible(readyCandidates(), override.effort);
-    else if (lacksEffort) replacement = readyCandidates().find((candidate) => candidate.model.efforts.includes(override.effort!));
-    if (replacement) {
-      const presetHarness = presetCandidate.model.harness;
-      notes.push(degradation ? text.recentFailure(degradation, true)
-        : missing ? text.missingPresetHarness(presetHarness, presetId)
-          : unauthenticated ? text.unauthenticatedPresetHarness(presetHarness, presetId)
-            : text.presetLacksEffort(presetCandidate.modelId, override.effort!, presetId));
-      base = replacement;
-      source = "catalog_match";
-      if (role && replacement.model.efforts.includes(role.effort)) preservedEffort = role.effort;
-    } else {
-      base = presetCandidate;
-      source = tiered?.source === "fallback" ? "fallback" : "preset";
-    }
+  } else if (planRoute) {
+    base = planRoute.candidate;
+    assertRouteSandbox(context, base, mode, owner);
+    routeEffort = planRoute.effort;
+    source = "route";
   } else {
-    const ranked = rankCandidates(config, subtask.task_type, mode, health, filters);
-    if (ranked.length === 0) {
+    const pick = pickFromPool(context, subtask, mode, row, { effort: override.effort });
+    if (!pick && row.independentOnly !== undefined) return undefined;
+    const chosen = pick ? poolCandidateOf(pick) : closestCandidate(context, subtask.task_type, mode, undefined, override.effort);
+    if (!chosen) {
       throw new PlanPreviewError("HARNESS_UNAVAILABLE", "No enabled models are available in the catalog.", {
         subtask_id: subtask.id, no_enabled_models: true,
       });
     }
-    base = preferEffortCompatible(ranked.filter(isReadyCandidate), override.effort) ?? preferEffortCompatible(ranked, override.effort)!;
-    source = "catalog_match";
-    // A catalog replacement for an unavailable preset pick keeps the role's effort whenever the replacement supports it.
-    if (role && base.model.efforts.includes(role.effort)) preservedEffort = role.effort;
+    base = chosen;
+    poolEmpty = pick === undefined;
+    // Pinning the effort of a pool pick is the subtask's own choice of how the row runs.
+    source = override.effort !== undefined ? "override" : "pool";
   }
 
+  const notes: string[] = [];
   const active = activeFailure(base, filters);
   if (active) notes.push(text.recentFailure(active, false));
-  const presetEffort = presetCandidate && presetCandidate.modelId === base.modelId ? role?.effort : undefined;
-  const keptEffort = presetEffort ?? preservedEffort;
-  const routedEffort = keptEffort ?? base.model.default_effort;
-  const effort = override.effort !== undefined
-    ? requireEffort(base, override.effort, subtask.id)
-    : subtask.delta_review === true && mode === "readonly" ? rightSizedDeltaEffort(routedEffort, base.model.efforts) : routedEffort;
-  if (override.effort !== undefined) source = "override";
-  // F10a: a right-sized delta row keeps its routed effort, so a run that still holds a round-1 lineage can restore it.
-  const rightSized = override.effort === undefined && subtask.delta_review === true && mode === "readonly" && effort !== routedEffort;
+  // Without an explicit effort every route runs at the effort the pool would give its model for this role: the model's
+  // default, lifted to the role's effort floor, shifted by complexity and kept under `defaults.max_effort`.
+  // A model with no acceptable effort short of `max` is never picked by the pool; one named by the caller (or the last-resort
+  // fallback on an empty pool) keeps the effort its own card declares, and the admission gate judges it.
+  const routedEffort = routeEffort ??
+    resolvePoolEffort(roleId, base.model, complexity === "standard" ? undefined : complexity, config.defaults.max_effort) ??
+    base.model.default_effort;
+  const pinned = override.effort !== undefined;
+  const rightSizes = !pinned && subtask.delta_review === true && mode === "readonly";
+  const effort = pinned ? requireEffort(base, override.effort!, owner)
+    : rightSizes ? rightSizedDeltaEffort(routedEffort, base.model.efforts) : routedEffort;
   return {
-    ...base, effort, source, notes,
-    effortInherited: override.effort === undefined && keptEffort === undefined,
-    ...(presetRole ? { presetRoleEffort: presetRole.effort } : {}),
-    ...(rightSized ? { baseEffort: routedEffort } : {}),
+    ...base, effort, source, notes, effortPinned: pinned, ...(poolEmpty ? { poolEmpty } : {}),
+    // F10a: a right-sized delta row keeps its routed effort, so a run that still holds a round-1 lineage can restore it.
+    ...(rightSizes && effort !== routedEffort ? { baseEffort: routedEffort } : {}),
   };
 }
 
@@ -1150,8 +1420,12 @@ function pickAlternatives(
   text: typeof en,
   filters: RoutingFilters,
   reviewVendors?: ReviewVendors,
+  /** Applied before the list is capped: a candidate it rejects (at its suggested effort) is never offered. */
+  keep?: (candidate: Candidate, effort: string) => boolean,
 ): PlanAlternative[] {
   const keywords = keywordsForRole(taskType);
+  const suggestedEffort = (candidate: Candidate): string => suggestedRouteEffort(config, taskType, candidate.model);
+  const floorStatus = (candidate: Candidate): RoleFloorEvaluation => evaluateRoleFloor(taskType, candidate, judgedEffort(config, taskType, candidate));
   const strict = reviewVendors?.strictIndependent === true;
   const chosenVendor = reviewVendors ? normalizeVendorLabel(reviewVendors.chosen) : undefined;
   const authorVendors = normalizedVendorSet(reviewVendors?.authors.keys());
@@ -1164,12 +1438,9 @@ function pickAlternatives(
     return !harnessHealth || (harnessHealth.installed && harnessHealth.auth_status !== "unauthenticated");
   };
   /** Strict mode offers only a candidate whose harness is probed, enabled, installed and logged in (no probes at all: offline planning). */
-  const isStrictlyReady = (candidate: Candidate): boolean => {
-    if (!health) return true;
-    const probe = healthForCandidate(health[candidate.model.harness], candidate);
-    return probe !== undefined && probe.enabled && probe.installed && probe.auth_status !== "unauthenticated";
-  };
-  const alternatives = ranked.flatMap((candidate) => {
+  const isStrictlyReady = (candidate: Candidate): boolean => isStrictlyReadyCandidate(health, candidate);
+  const alternatives = ranked.flatMap((candidate): Array<{ candidate: Candidate; priority: number }> => {
+    if (keep && !keep(candidate, judgedEffort(config, taskType, candidate))) return [];
     const relevant = countHits(candidate.model.best_for, keywords) > 0 || candidate.model.tier === chosen.model.tier;
     if (reviewVendors) {
       if (strict && !isStrictlyReady(candidate)) return [];
@@ -1182,14 +1453,18 @@ function pickAlternatives(
     }
     if (!relevant) return [];
     return [{ candidate, priority: candidate.model.harness !== chosen.model.harness ? 2 : 3 }];
-  }).sort((a, b) => Number(!isReady(a.candidate)) - Number(!isReady(b.candidate)) || a.priority - b.priority);
-  return alternatives.slice(0, MAX_ALTERNATIVES).map(({ candidate }) => ({
+  }).map((entry) => ({ ...entry, floor: floorStatus(entry.candidate) }))
+    // Independence (priority) stays first; within a bucket a floor-compliant model leads.
+    .sort((a, b) => Number(!isReady(a.candidate)) - Number(!isReady(b.candidate)) || a.priority - b.priority ||
+      Number(!a.floor.ok) - Number(!b.floor.ok));
+  return alternatives.slice(0, MAX_ALTERNATIVES).map(({ candidate, floor }) => ({
     harness: candidate.model.harness,
     model: candidate.modelId,
-    effort: candidate.model.default_effort,
+    effort: suggestedEffort(candidate),
     tier: candidate.model.tier,
     cost_tier: candidate.model.cost_tier,
-    reason: alternativeReason(chosen, candidate, text),
+    reason: floor.ok ? alternativeReason(chosen, candidate, text) : `${alternativeReason(chosen, candidate, text)}, below role floor`,
+    ...(floor.ok ? {} : { below_role_floor: true as const }),
   }));
 }
 
@@ -1231,7 +1506,29 @@ export function pickStrictIndependentAlternatives(input: RefusalAlternativesInpu
     { chosen: inferVendorFamily(model, harness.driver, harness.default_upstream_provider), authors, strictIndependent: true });
 }
 
-/** Alternatives from vendors other than the chosen model's (and the host's), for design consultations. */
+/**
+ * Whether a consultation replacement keeps the advisor's quality: it meets the role's floor at its suggested effort, and for a
+ * floored role that prefers the deep tier it is itself deep, so a frontier advisor is never traded for a weaker model just to
+ * add a vendor. Roles without a floor accept any candidate.
+ */
+function isFloorAdequateReplacement(taskType: string, candidate: Candidate, effort: string): boolean {
+  // A structured avoid_roles hit disqualifies a replacement for any role, floored or not.
+  if (!evaluateRoleFloor(taskType, candidate, effort).ok) return false;
+  if (!roleQualityFloor(taskType)) return true;
+  return preferredTierForRole(taskType) !== "deep" || candidate.model.tier === "deep";
+}
+
+/**
+ * A pick a consultation may offer as a replacement: with health probes it must be enabled, installed, logged in and probed
+ * (an unprobed model is never advertised as ready); without probes (offline planning) every candidate qualifies.
+ */
+function isStrictlyReadyCandidate(health: Record<string, HarnessHealth> | undefined, candidate: Candidate): boolean {
+  if (!health) return true;
+  const probe = healthForCandidate(health[candidate.model.harness], candidate);
+  return probe !== undefined && probe.enabled && probe.installed && probe.auth_status !== "unauthenticated";
+}
+
+/** Alternatives from vendors other than the chosen model's (and the host's), for design consultations; never below the role's floor. */
 function crossVendorAlternatives(
   config: ConfigSnapshot,
   chosen: Candidate,
@@ -1243,7 +1540,9 @@ function crossVendorAlternatives(
   avoidVendors: ReadonlyMap<string, number>,
 ): PlanAlternative[] {
   const chosenVendor = inferVendorFamily(chosen.model, chosen.harness.driver, chosen.harness.default_upstream_provider);
-  return pickAlternatives(config, chosen, taskType, mode, health, text, filters, { chosen: chosenVendor, authors: avoidVendors })
+  return pickAlternatives(config, chosen, taskType, mode, health, text, filters, { chosen: chosenVendor, authors: avoidVendors },
+    // Readiness is checked before the list is capped, so a not-ready model never crowds out a ready one.
+    (candidate, effort) => isStrictlyReadyCandidate(health, candidate) && isFloorAdequateReplacement(taskType, candidate, effort))
     .filter((alternative) => {
       const candidate = isUsable(config, alternative.model);
       if (!candidate) return false;
@@ -1274,6 +1573,11 @@ interface RuntimeAlternativeInput {
   errorDetails?: Record<string, unknown>;
   /** Access the failed subtask needs; replacements whose envelope does not satisfy it are never suggested. */
   requires?: SubtaskRequirements;
+  /**
+   * `defaults.enforce_role_floors`: a replacement that breaches the (named) role's verdict floor, or lists the role in its
+   * structured `avoid_roles`, is dropped instead of being ranked last, because the runner would refuse it at admission anyway.
+   */
+  dropBelowRoleFloor?: boolean;
 }
 
 export function suggestRuntimeAlternatives(rawInput: RuntimeAlternativeInput): PlanAlternative[] {
@@ -1323,13 +1627,22 @@ export function suggestRuntimeAlternatives(rawInput: RuntimeAlternativeInput): P
     const reason = preferredDelivery ? "Supports larger prompts via " + DRIVER_METADATA[harness.driver].promptDelivery :
       otherHarness ? "Role fit on another harness" : "Role fit on the same harness";
     const independent = independentFrom.size > 0 && isKnownVendor(family) && !independentFrom.has(family);
-    return [{ id, score, preferredRoute, preferredDelivery, independent, alternative: {
-      harness: model.harness, model: id, effort: model.default_effort, tier: model.tier, cost_tier: model.cost_tier,
-      reason: `${reason} (${role}, ${harness.driver}, ${guarantee})`,
+    const effort = suggestedRouteEffort(config, role, model);
+    const judged = nativeRouteEffort(harness, model, effort);
+    // The runner refuses a route outside the operator's routing policy at admission, so it is never offered as a replacement.
+    if (!evaluateOperatorPolicy(config, candidate, judged).ok) return [];
+    const floor = evaluateRoleFloor(role, candidate, judged);
+    const meetsFloor = floor.ok;
+    if (input.dropBelowRoleFloor === true && input.role !== undefined && !meetsFloor && (isVerdictFloorRole(role) || floor.avoidedByRole)) return [];
+    return [{ id, score, preferredRoute, preferredDelivery, independent, meetsFloor, alternative: {
+      harness: model.harness, model: id, effort, tier: model.tier, cost_tier: model.cost_tier,
+      reason: `${reason} (${role}, ${harness.driver}, ${guarantee})${meetsFloor ? "" : ", below role floor"}`,
+      ...(meetsFloor ? {} : { below_role_floor: true as const }),
     } }];
   });
+  // Within one independence bucket a model that meets the role's quality floor ranks first.
   return candidates.sort((a, b) => Number(b.preferredDelivery) - Number(a.preferredDelivery) ||
-    Number(b.independent) - Number(a.independent) ||
+    Number(b.independent) - Number(a.independent) || Number(b.meetsFloor) - Number(a.meetsFloor) ||
     Number(b.preferredRoute) - Number(a.preferredRoute) || b.score - a.score || a.id.localeCompare(b.id))
     .slice(0, 3).map(({ alternative }) => alternative);
 }
@@ -1423,7 +1736,7 @@ export function delegationAvailability(input: DelegationAvailabilityInput): Dele
     }
     // A confirmed sandbox-policy block never lifts by waiting, so it outranks a cooldown and keeps the stop non-retryable.
     if (requiredModes.length > 0 && !requiredModes.some((mode) =>
-      isAllowedGuarantee(config, mode, securityGuaranteeFor(candidate.harness.driver, mode, probe)))) {
+      sandboxAllows(config, mode, securityGuaranteeFor(candidate.harness.driver, mode, probe)))) {
       block(harnessId, "sandbox_policy");
       continue;
     }
@@ -1488,11 +1801,6 @@ function renderRow(item: PlanPreviewItem, showWave: boolean, planTags: readonly 
     prosAndRisks,
   ];
   return `| ${cells.map(escapeCell).join(" | ")} |`;
-}
-
-function securityGuaranteeFor(driver: DriverKind, mode: RunMode, health?: HarnessHealth): SecurityGuarantee {
-  // A driver without a registered adapter gets the most conservative guarantee.
-  return health?.security_guarantees?.[mode] ?? DRIVER_SECURITY_GUARANTEES[driver]?.[mode] ?? "unsandboxed";
 }
 
 // ---------------------------------------------------------------------------
@@ -1696,6 +2004,36 @@ function isRepoRelativePattern(pattern: string): boolean {
   return !unified.startsWith("/") && !/^[A-Za-z]:/.test(unified) && !unified.split("/").includes("..");
 }
 
+function invalidAngles(subtaskId: string, message: string, details: Record<string, unknown> = {}): PlanPreviewError {
+  return new PlanPreviewError("INVALID_INPUT", `Subtask ${JSON.stringify(subtaskId)}: ${message}`,
+    { subtask_id: subtaskId, field: "angles", ...details });
+}
+
+/**
+ * The subtask's tournament angles, trimmed, or undefined when it has none. Refuses angles on a subtask that is not a tournament,
+ * a list whose length differs from `candidates`, and any entry that is blank or longer than `MAX_TOURNAMENT_ANGLE_CHARS`.
+ */
+function trimmedAngles(subtask: Pick<PlanSubtaskInput, "id" | "angles" | "candidates">): string[] | undefined {
+  const { id, angles, candidates } = subtask;
+  if (angles === undefined) return undefined;
+  if ((candidates ?? 1) < 2) throw invalidAngles(id, "angles require candidates >= 2.", { candidates });
+  if (!Array.isArray(angles) || !angles.every((entry) => typeof entry === "string")) {
+    throw invalidAngles(id, "angles must be a list of strings, one per candidate.");
+  }
+  if (angles.length !== candidates) {
+    throw invalidAngles(id, `angles length (${angles.length}) must match candidates (${candidates})`, { angles_length: angles.length, candidates });
+  }
+  return angles.map((entry, position) => {
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) throw invalidAngles(id, `angles[${position}] must not be empty.`, { index: position });
+    if (trimmed.length > MAX_TOURNAMENT_ANGLE_CHARS) {
+      throw invalidAngles(id, `angles[${position}] must be at most ${MAX_TOURNAMENT_ANGLE_CHARS} characters (got ${trimmed.length}).`,
+        { index: position, length: trimmed.length, max_chars: MAX_TOURNAMENT_ANGLE_CHARS });
+    }
+    return trimmed;
+  });
+}
+
 function validateCounts(subtask: PlanSubtaskInput): void {
   const { id, shards, candidates, judge_permutations: permutations, diversity } = subtask;
   if (shards !== undefined && (!Number.isInteger(shards) || shards < 1 || shards > MAX_SHARDS)) {
@@ -1717,12 +2055,85 @@ function validateCounts(subtask: PlanSubtaskInput): void {
   if (diversity !== undefined && !(TOURNAMENT_DIVERSITIES as readonly string[]).includes(diversity)) {
     throw subtaskError(id, `diversity must be one of ${TOURNAMENT_DIVERSITIES.join(", ")}.`, { diversity });
   }
+  trimmedAngles(subtask);
   if (subtask.complexity !== undefined && !(COMPLEXITY_LEVELS as readonly string[]).includes(subtask.complexity)) {
     throw subtaskError(id, `complexity must be one of ${COMPLEXITY_LEVELS.join(", ")}.`, { field: "complexity", complexity: subtask.complexity });
   }
   if (subtask.delta_review !== undefined && typeof subtask.delta_review !== "boolean") {
     throw new PlanPreviewError("INVALID_INPUT", `Subtask ${JSON.stringify(id)}: delta_review must be true or false.`,
       { subtask_id: id, field: "delta_review", delta_review: subtask.delta_review });
+  }
+  if (subtask.optional !== undefined && typeof subtask.optional !== "boolean") {
+    throw invalidOptional(id, "optional must be true or false.", { optional: subtask.optional });
+  }
+  validateCandidateRoutes(subtask);
+}
+
+function invalidOptional(subtaskId: string, message: string, details: Record<string, unknown> = {}): PlanPreviewError {
+  return new PlanPreviewError("INVALID_INPUT", `Subtask ${JSON.stringify(subtaskId)}: ${message}`,
+    { subtask_id: subtaskId, field: "optional", ...details });
+}
+
+/**
+ * `candidate_routes` belongs to a tournament and gives every candidate one route: refused on any other subtask, on a value
+ * that is not a list, and on a list whose length differs from `candidates`. The routes themselves are resolved at routing.
+ */
+function validateCandidateRoutes(
+  subtask: Pick<PlanSubtaskInput, "id" | "candidates" | "candidate_routes" | "harness" | "model" | "override">,
+): void {
+  const { id, candidates, candidate_routes: routes } = subtask;
+  if (routes === undefined) return;
+  const invalid = (message: string, details: Record<string, unknown> = {}): PlanPreviewError =>
+    new PlanPreviewError("INVALID_INPUT", `Subtask ${JSON.stringify(id)}: ${message}`, { subtask_id: id, field: "candidate_routes", ...details });
+  if ((candidates ?? 1) < 2) throw invalid("candidate_routes require a tournament (candidates >= 2).", { candidates });
+  if (!Array.isArray(routes)) throw invalid("candidate_routes must be a list of { model, harness?, effort? }, one per candidate.");
+  if (routes.length !== candidates) {
+    throw invalid(`candidate_routes length (${routes.length}) must match candidates (${candidates}).`,
+      { candidate_routes_length: routes.length, candidates });
+  }
+  const named = [subtask.harness, subtask.model, subtask.override?.harness, subtask.override?.model].some((value) => value !== undefined);
+  if (named) {
+    throw invalid("candidate_routes cannot be combined with a harness or model named on the same subtask (harness, model, override): " +
+      "the subtask's own route would outrank every candidate's.");
+  }
+}
+
+/**
+ * `optional: true` marks a result nothing waits for, so it is allowed only on an independent readonly leaf: refused on a
+ * write subtask, a tournament, a judge or a verdict gate, a generated workflow stage, and any subtask another one names in
+ * `depends_on`, `inputs` or `cwd_from`.
+ */
+function validateOptionalSubtasks(
+  subtasks: readonly NormalizedSubtask[], generatedIds: ReadonlySet<string>, expanded: Pick<ExpandedPlan, "items" | "references">,
+): void {
+  // A reference may name a requested ID or any expanded one (`a#1`, `a@2`, `a.judge`, `a.judge#2`); both map back to the requested subtask.
+  const originOf = new Map(expanded.items.map((item) => [item.id, item.origin]));
+  const requestedId = (reference: string): string => (expanded.references.has(reference) ? reference : originOf.get(reference) ?? reference);
+  const readerOf = new Map<string, string>();
+  for (const subtask of subtasks) {
+    const targets = [...(subtask.depends_on ?? []), ...(subtask.inputs ?? []).map((edge) => edge.from), ...(subtask.cwd_from ? [subtask.cwd_from] : [])];
+    for (const target of targets) {
+      const origin = requestedId(target);
+      if (!readerOf.has(origin)) readerOf.set(origin, subtask.id);
+    }
+  }
+  for (const subtask of subtasks) {
+    if (subtask.optional !== true) continue;
+    const { id } = subtask;
+    if (generatedIds.has(id)) throw invalidOptional(id, "a generated workflow stage cannot be optional.");
+    if ((subtask.mode ?? defaultModeForRole(subtask.task_type)) === "write") {
+      throw invalidOptional(id, "optional is allowed only on a readonly subtask; a write subtask's result is always needed.", { mode: "write" });
+    }
+    if ((subtask.candidates ?? 1) > 1) throw invalidOptional(id, "a tournament cannot be optional.", { candidates: subtask.candidates });
+    if (resolveRoleId(subtask.task_type) === "judge" || subtask.output === "verdict" || subtask.output === "judge") {
+      throw invalidOptional(id, "a judge or a verdict gate cannot be optional: its result decides whether the plan may integrate.",
+        { task_type: subtask.task_type, ...(subtask.output ? { output: subtask.output } : {}) });
+    }
+    const reader = readerOf.get(id);
+    if (reader !== undefined) {
+      throw invalidOptional(id, `subtask ${JSON.stringify(reader)} depends on it (depends_on, inputs or cwd_from), so it is not an independent leaf.`,
+        { referenced_by: reader });
+    }
   }
 }
 
@@ -1802,6 +2213,7 @@ interface ExpandedPlan {
 
 function expandTournament(
   base: ExpandedSubtask, count: number, diversity: TournamentDiversity, permutations: 1 | 2, plan: ExpandedPlan,
+  angles?: readonly string[], candidateRoutes?: readonly PlanRouteInput[],
 ): void {
   const candidateIds = Array.from({ length: count }, (_unused, position) => `${base.id}@${position + 1}`);
   const judgeIds = permutations === 2 ? [`${base.id}.judge`, `${base.id}.judge#2`] : [`${base.id}.judge`];
@@ -1811,6 +2223,8 @@ function expandTournament(
     mode: "write", generatedMode: base.mode === undefined, output: base.output ?? "patch_report",
     ...(forced ? { isolation: "worktree" as const, isolationForced: "candidate" as const } : {}),
     tournament: { group: base.id, candidateIndex: position + 1 },
+    ...(angles?.[position] !== undefined ? { approach_angle: angles[position] } : {}),
+    ...(candidateRoutes?.[position] !== undefined ? { candidateRoute: candidateRoutes[position] } : {}),
   }));
   // Judges are fresh nodes: they inherit neither the candidates' override nor their prompt, only what they judge against.
   const judges = judgeIds.map((id, position): ExpandedSubtask => ({
@@ -1827,12 +2241,13 @@ function expandTournament(
 }
 
 /** Splits shards into `<id>#<n>` and tournaments into `<id>@<n>` + `<id>.judge`; write shards are forced into worktrees. */
-function expandSubtasks(subtasks: readonly PlanSubtaskInput[]): ExpandedPlan {
+function expandSubtasks(subtasks: readonly NormalizedSubtask[]): ExpandedPlan {
   const plan: ExpandedPlan = { items: [], references: new Map(), multiItem: new Map(), tournaments: [] };
-  for (const { shards, candidates, diversity, judge_permutations: permutations, ...subtask } of subtasks) {
+  for (const { shards, candidates, angles, diversity, judge_permutations: permutations, candidate_routes: candidateRoutes, ...subtask } of subtasks) {
     const base: ExpandedSubtask = { ...subtask, origin: subtask.id };
     if (candidates !== undefined && candidates > 1) {
-      expandTournament(base, candidates, diversity ?? "vendor", permutations ?? 1, plan);
+      expandTournament(base, candidates, diversity ?? "vendor", permutations ?? 1, plan, trimmedAngles({ id: subtask.id, angles, candidates }),
+        candidateRoutes);
       continue;
     }
     if (shards === undefined || shards === 1) {
@@ -2060,7 +2475,7 @@ function driverForLabel(label: string): DriverKind | undefined {
  * Maps a free-form vendor label ("zai", "Claude", "codex", "agy") to the catalog's vendor family; unknown labels stay as typed.
  * A driver kind or binary name maps through that driver's native vendor first, so "codex" means "openai".
  */
-function normalizeHostVendor(value: string | undefined): string | undefined {
+export function normalizeHostVendor(value: string | undefined): string | undefined {
   const label = value?.trim().toLowerCase();
   if (!label) return undefined;
   const driver = driverForLabel(label);
@@ -2070,7 +2485,7 @@ function normalizeHostVendor(value: string | undefined): string | undefined {
   return inferVendorFamily({ harness: label, cli_model: label }, "pi");
 }
 
-interface SelectedSubtask { subtask: PlanSubtaskInput; mode: RunMode; category?: string; vendor: string }
+interface SelectedSubtask { subtask: PlanSubtaskInput & { workflowNode?: boolean }; mode: RunMode; category?: string; vendor: string }
 
 /**
  * A plan is a design consultation when asked for explicitly, or (intent omitted) when it pairs concurrent readonly
@@ -2134,7 +2549,10 @@ function upstreamProducers(id: string, links: ReadonlyMap<string, ResolvedLinks>
   return { all: [...all], direct: [...direct] };
 }
 
-const UNIFIED_DELTA_REVIEW_ID = new RegExp(`(?:^|\\.)${UNIFIED_REVIEW_NODE_ID}_r\\d+$`);
+/** An ultraplan explorer node: `explore_<n>`, optionally namespaced by a deliverable (`<deliverable>.explore_<n>`). */
+const EXPLORER_NODE_ID = /(?:^|\.)explore_\d+$/;
+
+const UNIFIED_DELTA_REVIEW_ID =new RegExp(`(?:^|\\.)${UNIFIED_REVIEW_NODE_ID}_r\\d+$`);
 
 /**
  * The single combined reviewer of `review_mode: "unified"`: the workflow's own node (`unified_review`, `<id>.unified_review`)
@@ -2152,17 +2570,29 @@ function producerIndependence(vendor: string, producerVendors: readonly string[]
   return producerVendors.includes(vendor) ? "same" : undefined;
 }
 
-/** Readonly advisors only; repo recon and other support roles are the host's own legwork. */
-function advisoryIndexes(selected: SelectedSubtask[]): number[] {
-  return selected.flatMap(({ mode, category }, index) => mode === "readonly" && category !== "support" ? [index] : []);
+/** Roles that give a design consultation its independent perspectives; research, reviews of work, judges and support do not. */
+const CONSULT_ADVISOR_ROLES: ReadonlySet<string> = new Set(["architecture", "second_opinion", "security", "root_cause"]);
+
+/**
+ * Readonly consultation advisors only: a subtask whose role is an advisor role, or a node a consultation workflow generated.
+ * A research, ui_review, spec_review or judge row is the host's own legwork or a verdict on work, so its vendor is not checked.
+ */
+function advisoryIndexes(selected: SelectedSubtask[], consultWorkflow: boolean): number[] {
+  return selected.flatMap(({ subtask, mode, category }, index) => {
+    if (mode !== "readonly" || category === "support") return [];
+    const advisor = CONSULT_ADVISOR_ROLES.has(resolveRoleId(subtask.task_type)) ||
+      (consultWorkflow && subtask.workflowNode === true);
+    return advisor ? [index] : [];
+  });
 }
 
-function aliasOrSelf(requested: string, aliases: ConfigSnapshot["aliases"], models: ConfigSnapshot["models"]): string {
-  try {
-    return resolveModelAlias(requested, aliases, models);
-  } catch {
-    return requested; // A cyclic alias is reported by selectModel.
+/** Known vendors that two or more advisors share: each such advisor adds no independent perspective. */
+function duplicatedAdvisorVendors(advisorVendors: readonly string[]): Set<string> {
+  const counts = new Map<string, number>();
+  for (const vendor of advisorVendors) {
+    if (isKnownVendor(vendor)) counts.set(vendor, (counts.get(vendor) ?? 0) + 1);
   }
+  return new Set([...counts].flatMap(([vendor, count]) => count >= 2 ? [vendor] : []));
 }
 
 function summarizeTimeouts(defaults: ConfigSnapshot["defaults"]): PlanTimeoutSummary {
@@ -2862,33 +3292,126 @@ function computeWaveFloors(config: ConfigSnapshot, itemsByWave: readonly (readon
   });
 }
 
+const DEFAULT_PLAN_WIND_DOWN_RATIO = 0.9;
+const MIN_WIND_DOWN_RATIO = 0.5;
+const MAX_WIND_DOWN_RATIO = 0.99;
+const MAX_PLAN_JOBS = 1_000;
+const MAX_PLAN_WALL_CLOCK_SEC = 604_800;
+const MAX_PLAN_OUTPUT_TOKENS = 100_000_000;
+const MAX_PLAN_COST_USD = 10_000;
+const MAX_KILL_AFTER_FAILURES = 50;
+const PLAN_BUDGET_KEYS: ReadonlySet<string> = new Set([
+  "max_jobs", "max_wall_clock_sec", "max_output_tokens", "max_cost_usd", "wind_down_ratio",
+]);
+
+function invalidBudget(field: string, message: string, value: unknown): PlanPreviewError {
+  return new PlanPreviewError("INVALID_INPUT", `${field} ${message}`, { field, value });
+}
+
+function integerInRange(field: string, value: unknown, min: number, max: number): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw invalidBudget(field, `must be an integer from ${min} to ${max}.`, value);
+  }
+  return value;
+}
+
+function numberInRange(field: string, value: unknown, min: number, max: number, minExclusive = false): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value) || (minExclusive ? value <= min : value < min) || value > max) {
+    throw invalidBudget(field, `must be a number ${minExclusive ? "above" : "from"} ${min} and at most ${max}.`, value);
+  }
+  return value;
+}
+
+/** A caller's limit against the operator's cap (0 = no cap): the caller inherits an active cap and may only go below it. */
+function tightenOnly(field: string, capField: string, requested: number | undefined, cap: number | undefined): number | undefined {
+  const active = cap !== undefined && cap > 0 ? cap : undefined;
+  if (requested === undefined) return active;
+  if (active !== undefined && requested > active) {
+    throw new PlanPreviewError("SANDBOX_POLICY_VIOLATION",
+      `${field} (${requested}) is above the operator cap defaults.${capField} (${active}); a plan budget can only be tightened.`,
+      { field, requested, operator_cap: active, operator_setting: `defaults.${capField}` });
+  }
+  return requested;
+}
+
+/**
+ * The plan budget and circuit-breaker threshold in force: the caller's request validated and checked against the operator's
+ * `defaults`. An omitted limit inherits an active default cap; a limit above a cap is refused with SANDBOX_POLICY_VIOLATION.
+ * `budget.wind_down_ratio` is always tighten-only against `defaults.plan_wind_down_ratio` (or the built-in default when unset),
+ * even when no operator cap is active: a ratio later than that is refused too, an earlier one is accepted.
+ * Limits without a default (`max_output_tokens`) are free.
+ */
+export function resolvePlanBudget(
+  input: Pick<BuildPlanPreviewInput, "budget" | "kill_after_consecutive_failures">, defaults: ConfigSnapshot["defaults"],
+): { budget_policy?: PlanBudgetPolicy; kill_after_consecutive_failures?: number } {
+  const request: unknown = input.budget;
+  if (request !== undefined && (typeof request !== "object" || request === null || Array.isArray(request))) {
+    throw invalidBudget("budget", "must be an object.", request);
+  }
+  const budget = (request ?? {}) as PlanBudgetRequest;
+  const unknownKey = Object.keys(budget).find((key) => !PLAN_BUDGET_KEYS.has(key));
+  if (unknownKey !== undefined) {
+    throw invalidBudget("budget", `has an unknown field ${JSON.stringify(unknownKey)}; allowed: ${[...PLAN_BUDGET_KEYS].join(", ")}.`, unknownKey);
+  }
+  const requestedJobs = integerInRange("budget.max_jobs", budget.max_jobs, 1, MAX_PLAN_JOBS);
+  const requestedWallClock = integerInRange("budget.max_wall_clock_sec", budget.max_wall_clock_sec, 1, MAX_PLAN_WALL_CLOCK_SEC);
+  const requestedTokens = integerInRange("budget.max_output_tokens", budget.max_output_tokens, 1, MAX_PLAN_OUTPUT_TOKENS);
+  const requestedCost = numberInRange("budget.max_cost_usd", budget.max_cost_usd, 0, MAX_PLAN_COST_USD, true);
+  const requestedRatio = numberInRange("budget.wind_down_ratio", budget.wind_down_ratio, MIN_WIND_DOWN_RATIO, MAX_WIND_DOWN_RATIO);
+  const requestedKill = integerInRange("kill_after_consecutive_failures", input.kill_after_consecutive_failures, 1, MAX_KILL_AFTER_FAILURES);
+
+  const maxJobs = tightenOnly("budget.max_jobs", "max_jobs_per_plan", requestedJobs, defaults.max_jobs_per_plan);
+  const maxWallClock = tightenOnly("budget.max_wall_clock_sec", "max_wall_clock_sec_per_plan", requestedWallClock, defaults.max_wall_clock_sec_per_plan);
+  const maxCost = tightenOnly("budget.max_cost_usd", "max_cost_usd_per_plan", requestedCost, defaults.max_cost_usd_per_plan);
+  const kill = tightenOnly("kill_after_consecutive_failures", "max_consecutive_plan_failures", requestedKill, defaults.max_consecutive_plan_failures);
+
+  const defaultRatio = defaults.plan_wind_down_ratio ?? DEFAULT_PLAN_WIND_DOWN_RATIO;
+  // Always tighten-only, whether or not an operator cap is active: an agent can never push the wind-down later than the operator set it.
+  if (requestedRatio !== undefined && requestedRatio > defaultRatio) {
+    throw new PlanPreviewError("SANDBOX_POLICY_VIOLATION",
+      `budget.wind_down_ratio (${requestedRatio}) is later than the operator's defaults.plan_wind_down_ratio (${defaultRatio}); ` +
+        "a plan can only wind down earlier, never later.",
+      { field: "budget.wind_down_ratio", requested: requestedRatio, operator_cap: defaultRatio, operator_setting: "defaults.plan_wind_down_ratio" });
+  }
+  const limits = {
+    ...(maxJobs !== undefined ? { max_jobs: maxJobs } : {}),
+    ...(maxWallClock !== undefined ? { max_wall_clock_sec: maxWallClock } : {}),
+    ...(requestedTokens !== undefined ? { max_output_tokens: requestedTokens } : {}),
+    ...(maxCost !== undefined ? { max_cost_usd: maxCost } : {}),
+  };
+  return {
+    ...(Object.keys(limits).length > 0 ? { budget_policy: { ...limits, wind_down_ratio: requestedRatio ?? defaultRatio } } : {}),
+    ...(kill !== undefined && kill > 0 ? { kill_after_consecutive_failures: kill } : {}),
+  };
+}
+
 export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResult {
   const { config, healthByHarness: health } = input;
   const text = messages[input.locale ?? config.defaults.locale ?? "en"];
-  const presetId = input.preset?.trim() || DEFAULT_PRESET;
-  const preset = Object.hasOwn(config.presets, presetId) ? config.presets[presetId] : undefined;
-  if (!preset || !preset.enabled) {
-    const available = Object.entries(config.presets).filter(([, value]) => value.enabled).map(([id]) => id);
-    throw new PlanPreviewError(
-      "PLAN_NOT_FOUND",
-      `Preset ${JSON.stringify(presetId)} ${preset ? "is disabled" : "does not exist"}. Available presets: ${available.join(", ") || "none"}.`,
-      { preset: presetId, available_presets: available },
-    );
-  }
+  // A retired `preset` is accepted and reported, never an error and never a route: routing reads routes, overrides and the pool only.
+  const deprecation = legacyPresetDeprecation(
+    { preset: input.preset, include_preset_roles: input.include_preset_roles }, ["preset", "include_preset_roles"]);
   if (input.auto_advance !== undefined && typeof input.auto_advance !== "boolean") {
     throw new PlanPreviewError("PLAN_REQUIRED", "auto_advance must be true or false.", { auto_advance: input.auto_advance });
   }
+  const planBudget = resolvePlanBudget(input, config.defaults);
   const workflow = input.workflow === undefined ? undefined : expandWorkflowSubtasks(input.workflow, input.subtasks);
   const rawRequested = workflow?.subtasks ?? input.subtasks ?? [];
   const intent = input.intent ?? workflow?.inferredIntent;
   validateSubtasks(rawRequested, "requested");
+  const planRoutes = resolvePlanRoutes(config, input.routes);
   for (const subtask of rawRequested) {
     validateCounts(subtask);
     validateLinks(subtask);
   }
   const locale = input.locale ?? config.defaults.locale ?? "en";
   for (const subtask of rawRequested) assertSubtaskRequiresAllowed(subtask, input);
-  const plan = expandSubtasks(rawRequested);
+  // Direct `harness` / `model` / `effort` fold into `override` once, so the rest of the preview reads one explicit choice.
+  const requested = rawRequested.map((subtask) => normalizeExplicitRoute(config, subtask));
+  const plan = expandSubtasks(requested);
+  validateOptionalSubtasks(requested, new Set(workflow?.generatedIds ?? []), plan);
   validateSubtasks(plan.items, "expanded");
   const generatedIds = new Set(workflow?.generatedIds ?? []);
   for (const item of plan.items) {
@@ -2920,8 +3443,48 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
   const tournaments = new Map(plan.tournaments.map((group) => [group.id, group]));
   // Aliases resolve to canonical IDs once, so every ranking and availability check compares like with like.
   const filters: RoutingFilters = { ...input, excludeModels: canonicalModelIds(config, input.excludeModels) };
+  // An unidentified host vendor cannot be compared with anything, so it is treated as not provided.
+  const normalizedHostVendor = normalizeHostVendor(input.host_vendor);
+  const hostVendor = isKnownVendor(normalizedHostVendor) ? normalizedHostVendor : undefined;
 
-  const explicitModels = [...new Set(subtasks.flatMap(({ override }) => override?.model ? [aliasOrSelf(override.model, config.aliases, config.models)] : []))];
+  const vendorOf = (candidate: Candidate): string =>
+    inferVendorFamily(candidate.model, candidate.harness.driver, candidate.harness.default_upstream_provider);
+
+  // Explicit routes of the plan are resolved once, up front, so a bad model, harness or effort fails before any routing.
+  /** Each tournament candidate's own route (`candidate_routes`), keyed by its expanded ID. */
+  const candidateRoutes = new Map<string, ResolvedRoute>();
+  for (const subtask of subtasks) {
+    if (subtask.candidateRoute === undefined) continue;
+    const index = subtask.tournament?.candidateIndex ?? 0;
+    candidateRoutes.set(subtask.id, resolveRoute(config, subtask.candidateRoute, {
+      label: `Subtask ${subtask.origin} candidate_routes[${index - 1}]`,
+      details: { subtask_id: subtask.origin, field: "candidate_routes", candidate_index: index },
+    }));
+  }
+  for (const group of plan.tournaments) {
+    if (group.diversity === "same") continue;
+    const resolved = group.candidates.flatMap((id) => candidateRoutes.has(id) ? [candidateRoutes.get(id)!.candidate] : []);
+    if (resolved.length < 2) continue;
+    const seen = new Set<string>();
+    for (const candidate of resolved) {
+      const key = group.diversity === "model" ? candidate.modelId : vendorOf(candidate);
+      if (seen.has(key) && (group.diversity === "model" || isKnownVendor(key))) {
+        throw new PlanPreviewError("INVALID_INPUT",
+          `Subtask ${JSON.stringify(group.id)}: candidate_routes repeat ${group.diversity === "model" ? "the model" : "the vendor"} ${JSON.stringify(key)} ` +
+            `but diversity is ${JSON.stringify(group.diversity)}; route every candidate to a different ${group.diversity}, or set diversity "same".`,
+          { subtask_id: group.id, field: "candidate_routes", diversity: group.diversity, repeated: key });
+      }
+      seen.add(key);
+    }
+  }
+
+  // Models and harnesses the plan names itself bypass the caller's exclusions and must stay selectable after a timeout.
+  const unpinnedRoles = new Set(subtasks.flatMap((subtask) => subtask.override?.model || subtask.override?.harness ? [] : [resolveRoleId(subtask.task_type)]));
+  const explicitModels = [...new Set([
+    ...subtasks.flatMap(({ override }) => override?.model ? [canonicalModelId(config, override.model)] : []),
+    ...[...planRoutes].flatMap(([role, route]) => unpinnedRoles.has(role) ? [route.candidate.modelId] : []),
+    ...[...candidateRoutes.values()].map((route) => route.candidate.modelId),
+  ])];
   const explicitHarnesses = [...new Set(subtasks.flatMap(({ override }) => override?.harness && !override.model ? [override.harness] : []))];
   const delegation = delegationAvailability({
     config, healthByHarness: health, runtimeDegradations: input.runtimeDegradations,
@@ -2936,8 +3499,6 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     );
   }
 
-  const vendorOf = (candidate: Candidate): string =>
-    inferVendorFamily(candidate.model, candidate.harness.driver, candidate.harness.default_upstream_provider);
   /** Installed, authenticated (when probed) and not cooling down: a pick a diversity rule may rely on. */
   const isReady = (candidate: Candidate): boolean => {
     if (activeFailure(candidate, filters)) return false;
@@ -2945,56 +3506,94 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     const probe = healthForCandidate(health[candidate.model.harness], candidate);
     return Boolean(probe?.installed && probe.auth_status !== "unauthenticated");
   };
-  /** Enabled models of the given vendors, plus every model of unknown vendor (it may be any of them). */
-  const modelsOfVendors = (vendors: ReadonlySet<string>): string[] => Object.keys(config.models).filter((modelId) => {
-    const candidate = isUsable(config, modelId);
-    if (!candidate) return false;
-    const vendor = vendorOf(candidate);
-    return vendors.has(vendor) || !isKnownVendor(vendor);
-  });
+  const routingContext: RoutingContext = {
+    config, health, text, filters, routes: planRoutes, memo: new PoolSelectionMemo({ config, health, filters }),
+  };
+  /** What narrows one row beyond its subtask: its `requires` (the pool pick must be capable), then whatever the caller adds. */
+  const rowFor = (subtask: ExpandedSubtask, row: RowRouting = {}): RowRouting =>
+    ({ ...(subtask.requires !== undefined ? { requires: subtask.requires } : {}), ...row });
   /**
-   * One routing attempt with extra models avoided; undefined when it fails or breaks `accept`. A pick that is not ready (not
-   * installed, not logged in, or no health record at all while others were probed) is searched past: its harness is avoided and
-   * routing is retried, so a ready independent route is found whenever one exists.
+   * Routes one row through `selectModel` (subtask override -> plan route -> pool). Exclusions or cooldowns that remove every
+   * candidate are a delegation hard stop, not a routing hiccup. Undefined only when `row.independentOnly` found no pick.
    */
-  const trySelect = (subtask: ExpandedSubtask, mode: RunMode, avoidModels: readonly string[], accept: (pick: Selection) => boolean):
-    Selection | undefined => {
-    const avoided = new Set([...(filters.excludeModels ?? []), ...avoidModels]);
-    for (;;) {
-      const routing: RoutingFilters = { ...filters, excludeModels: [...avoided] };
-      let selection: Selection;
-      try {
-        selection = selectModel(config, preset.roles, presetId, subtask, mode, health, text, routing, preset.effort_tiers);
-      } catch (cause) {
-        if (cause instanceof PlanPreviewError) return undefined;
-        throw cause;
-      }
-      if (isReady(selection)) return accept(selection) ? selection : undefined;
-      const sizeBefore = avoided.size;
-      for (const [modelId, model] of Object.entries(config.models)) {
-        if (model.harness === selection.model.harness) avoided.add(modelId);
-      }
-      if (avoided.size === sizeBefore) return undefined;
+  /** The hard stop for a row nothing can run: every enabled model is blocked for the row's own mode (a mode runnable elsewhere in the plan does not hide it). */
+  const assertRowDelegation = (subtask: ExpandedSubtask, mode: RunMode): void => {
+    const rowDelegation = delegation.state === "exhausted" ? delegation : delegationAvailability({
+      config, healthByHarness: health, runtimeDegradations: input.runtimeDegradations,
+      excludeHarnesses: filters.excludeHarnesses, excludeModels: filters.excludeModels, explicitModels, explicitHarnesses, modes: [mode],
+    });
+    if (rowDelegation.state !== "exhausted") return;
+    throw new PlanPreviewError(
+      "DELEGATION_UNAVAILABLE",
+      delegation.state === "exhausted"
+        ? "All enabled delegation models are unavailable. Stop main work and notify the user."
+        : `All enabled delegation models are unavailable for subtask ${subtask.id} (${mode}). Stop main work and notify the user.`,
+      { all_delegation_models_unavailable: true, subtask_id: subtask.id, blocked_by_harness: rowDelegation.blocked_by_harness,
+        ...(rowDelegation.earliest_retry_at ? { earliest_retry_at: rowDelegation.earliest_retry_at } : {}) },
+    );
+  };
+  const routeRow = (subtask: ExpandedSubtask, mode: RunMode, row: RowRouting): Selection | undefined => {
+    let selection: Selection | undefined;
+    try {
+      selection = selectModel(routingContext, subtask, mode, row);
+    } catch (cause) {
+      // Exclusions or cooldowns that remove every candidate are a delegation hard stop, not a routing hiccup.
+      if (cause instanceof PlanPreviewError && cause.structured.details?.no_enabled_models === true) assertRowDelegation(subtask, mode);
+      throw cause;
     }
+    // An empty pool shows the closest model so a plan-local diagnostic can name what blocks it; with every model blocked it is a hard stop.
+    if (selection?.poolEmpty) assertRowDelegation(subtask, mode);
+    return selection;
   };
-  const fromNewVendor = (used: ReadonlySet<string>) => (pick: Selection): boolean => {
-    const vendor = vendorOf(pick);
-    return isKnownVendor(vendor) && !used.has(vendor);
+  /** Routes one row; `requires` narrow the pool pick, and with no capable candidate the row is still routed and flagged below. */
+  const selectRow = (subtask: ExpandedSubtask, mode: RunMode, row: RowRouting = {}): Selection => {
+    const selection = routeRow(subtask, mode, rowFor(subtask, { ...row, independentOnly: undefined }));
+    if (selection === undefined) {
+      throw new PlanPreviewError("HARNESS_UNAVAILABLE", `No route is available for subtask ${subtask.id}.`, { subtask_id: subtask.id });
+    }
+    return selection;
   };
+  /**
+   * An independent route for the row: a ready model of a known vendor outside `avoid` that also passes `accept`. Undefined when
+   * none exists, or when an explicit route (override, `routes[role]`, candidate route) names a vendor in `avoid`: an explicit
+   * route is never replaced, so the caller falls back to ordinary routing and its own diagnostics.
+   */
+  const selectIndependent = (subtask: ExpandedSubtask, mode: RunMode, avoid: ReadonlySet<string>, accept: (candidate: PoolCandidate) => boolean = () => true,
+    row: RowRouting = {}): Selection | undefined => {
+    if (avoid.size === 0) return undefined;
+    const selection = routeRow(subtask, mode, rowFor(subtask, { ...row, avoidVendors: avoid, independentOnly: accept }));
+    if (selection === undefined) return undefined;
+    const vendor = vendorOf(selection);
+    return isKnownVendor(vendor) && !avoid.has(vendor) && isReady(selection) ? selection : undefined;
+  };
+  /** A capable, ready route on a model none of `usedModels` runs, or undefined when the pool only offers a repeat. */
+  const selectDistinctModel = (subtask: ExpandedSubtask, mode: RunMode, usedModels: readonly string[]): Selection | undefined => {
+    // Looking for a model the earlier candidates did not use, so the plan's `routes[role]` (which they already took) is not consulted.
+    const selection = routeRow(subtask, mode, rowFor(subtask, { avoidModels: new Set(usedModels), ignorePlanRoute: true }));
+    return selection !== undefined && !usedModels.includes(selection.modelId) && isReady(selection) &&
+      satisfiesRequires(selection, mode, health, subtask.requires) ? selection : undefined;
+  };
+  /** Ordinary routing that prefers (never requires) a vendor outside `avoid`. */
+  const selectAvoiding = (subtask: ExpandedSubtask, mode: RunMode, avoid: ReadonlySet<string>): Selection =>
+    selectRow(subtask, mode, avoid.size > 0 ? { avoidVendors: avoid } : {});
 
   const picksByGroup = new Map<string, { models: string[]; vendors: string[] }>();
-  /** Candidate 1 routes normally; later ones avoid the vendors (or at least the models) already picked, warning when they cannot. */
+  /**
+   * Candidate 1 routes normally; later ones take their own `candidate_routes` entry, or avoid the vendors (or at least the
+   * models) already picked, warning when they cannot. A `routes[role]` entry for the author role seeds candidate 1 and
+   * serves every candidate that has no distinct alternative (or whose diversity is "same"); the diversity search skips it.
+   */
   const selectCandidate = (subtask: ExpandedSubtask, mode: RunMode, group: TournamentGroup, index: number): Selection => {
     const picks = picksByGroup.get(group.id) ?? { models: [], vendors: [] };
     picksByGroup.set(group.id, picks);
-    const diverse = index > 1 && group.diversity !== "same";
+    const route = candidateRoutes.get(subtask.id);
+    const diverse = route === undefined && index > 1 && group.diversity !== "same";
     let selection: Selection | undefined;
     if (diverse && group.diversity === "vendor") {
-      const used = new Set(picks.vendors);
-      selection = trySelect(subtask, mode, modelsOfVendors(used), fromNewVendor(used));
+      selection = selectIndependent(subtask, mode, new Set(picks.vendors), undefined, { ignorePlanRoute: true });
     }
-    if (diverse) selection ??= trySelect(subtask, mode, picks.models, (pick) => !picks.models.includes(pick.modelId));
-    selection ??= selectRow(subtask, mode);
+    if (diverse) selection ??= selectDistinctModel(subtask, mode, picks.models);
+    selection ??= selectRow(subtask, mode, route ? { route } : {});
     const vendor = vendorOf(selection);
     if (diverse && picks.models.includes(selection.modelId)) {
       selection.notes.push(text.tournamentSameModel(subtask.id, selection.modelId));
@@ -3005,46 +3604,10 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     picks.vendors.push(vendor);
     return selection;
   };
-  /** A judge prefers a vendor none of its candidates use; otherwise routing is ordinary and the self-review check flags it. */
+  /** A judge avoids every vendor its candidates use; when no independent route exists routing is ordinary and the self-review check flags it. */
   const selectJudge = (subtask: ExpandedSubtask, mode: RunMode, group: TournamentGroup): Selection => {
     const used = new Set(picksByGroup.get(group.id)?.vendors ?? []);
-    return trySelect(subtask, mode, modelsOfVendors(used), fromNewVendor(used)) ?? selectRow(subtask, mode);
-  };
-
-  /** Routes one row; with `requires`, only capable ready candidates compete, and when none exists the row is routed as if it had none and flagged below. */
-  const selectRow = (subtask: ExpandedSubtask, mode: RunMode): Selection => {
-    if (subtask.requires === undefined) return selectRowWith(subtask, mode, filters);
-    try {
-      return selectRowWith(subtask, mode, { ...filters, requires: subtask.requires });
-    } catch (cause) {
-      if (cause instanceof PlanPreviewError && cause.structured.details?.no_enabled_models === true) return selectRowWith(subtask, mode, filters);
-      throw cause;
-    }
-  };
-  const selectRowWith = (subtask: ExpandedSubtask, mode: RunMode, routing: RoutingFilters): Selection => {
-    try {
-      return selectModel(config, preset.roles, presetId, subtask, mode, health, text, routing, preset.effort_tiers);
-    } catch (cause) {
-      // Exclusions or cooldowns that remove every candidate are a delegation hard stop, not a routing hiccup.
-      if (cause instanceof PlanPreviewError && cause.structured.details?.no_enabled_models === true) {
-        // Judged for this row's own mode: one runnable mode elsewhere in the plan must not hide a row nothing can run.
-        const rowDelegation = delegation.state === "exhausted" ? delegation : delegationAvailability({
-          config, healthByHarness: health, runtimeDegradations: input.runtimeDegradations,
-          excludeHarnesses: filters.excludeHarnesses, excludeModels: filters.excludeModels, explicitModels, explicitHarnesses, modes: [mode],
-        });
-        if (rowDelegation.state === "exhausted") {
-          throw new PlanPreviewError(
-            "DELEGATION_UNAVAILABLE",
-            delegation.state === "exhausted"
-              ? "All enabled delegation models are unavailable. Stop main work and notify the user."
-              : `All enabled delegation models are unavailable for subtask ${subtask.id} (${mode}). Stop main work and notify the user.`,
-            { all_delegation_models_unavailable: true, subtask_id: subtask.id, blocked_by_harness: rowDelegation.blocked_by_harness,
-              ...(rowDelegation.earliest_retry_at ? { earliest_retry_at: rowDelegation.earliest_retry_at } : {}) },
-          );
-        }
-      }
-      throw cause;
-    }
+    return selectIndependent(subtask, mode, used) ?? selectAvoiding(subtask, mode, used);
   };
 
   /** Enabled, ready harnesses whose envelope in `mode` satisfies `requires`, in config order. */
@@ -3072,10 +3635,10 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     const producers = producersById.get(subtask.id);
     const terminalReviews = producers ? producers.direct.filter(isReviewNode) : [];
     for (const used of producers ? [vendorsOf(producers.all), vendorsOf(terminalReviews), vendorsOf(producers.direct)] : []) {
-      const pick = used.size > 0 ? trySelect(subtask, mode, modelsOfVendors(used), fromNewVendor(used)) : undefined;
+      const pick = selectIndependent(subtask, mode, used);
       if (pick) return pick;
     }
-    return selectRow(subtask, mode);
+    return selectAvoiding(subtask, mode, producers ? vendorsOf(producers.all) : new Set<string>());
   };
   /** Modes by subtask ID, to find the authors (writers) upstream of a review. */
   const modeById = new Map(subtasks.map((subtask) => [subtask.id, subtask.mode ?? defaultModeForRole(subtask.task_type)] as const));
@@ -3088,27 +3651,77 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
    */
   const selectUnifiedReview = (subtask: ExpandedSubtask, mode: RunMode): Selection => {
     const used = reviewedVendorsOf(subtask.id);
-    return (used.size > 0 ? trySelect(subtask, mode, modelsOfVendors(used), fromNewVendor(used)) : undefined) ?? selectRow(subtask, mode);
+    return selectIndependent(subtask, mode, used) ?? selectAvoiding(subtask, mode, used);
   };
   /** Unified reviews whose final route is not independent of the reviewed authors and/or cannot take the job now. */
   const unifiedBlocked = new Map<string, { vendor: string; reviewed: string[]; independent: boolean; unavailable?: string }>();
   const authorVendors = new Map<string, number>();
   const scopeByItemId = new Map(subtasks.map((subtask) => [subtask.id, subtask.scope] as const));
+  // Advisors of a design consultation are known before routing, so each one can steer clear of the host's vendor and its peers' vendors.
+  const unrouted = subtasks.map((subtask) => ({
+    subtask, mode: subtask.mode ?? defaultModeForRole(subtask.task_type), category: categoryById.get(subtask.id), vendor: "",
+  }));
+  const advisorIds = new Set(isDesignConsultation(unrouted, intent, ancestors)
+    ? advisoryIndexes(unrouted, intent === "design_consult" || input.workflow?.kind === "design_consult").map((index) => subtasks[index].id)
+    : []);
+  const routedAdvisorVendors = new Set<string>();
+  /** Explorers of one ultraplan (or one deliverable's ultraplan) spread across vendors: the vendors already taken, by pipeline. */
+  const explorerVendors = new Map<string, Set<string>>();
+  const explorerPipelineOf = (subtask: ExpandedSubtask): string | undefined =>
+    subtask.workflowNode === true && EXPLORER_NODE_ID.test(subtask.origin) ? subtask.origin.replace(EXPLORER_NODE_ID, "") : undefined;
+  /** A generated critic or verifier (a second opinion on upstream work) that is no review node but still judges its producers. */
+  const isGeneratedChecker = (subtask: ExpandedSubtask): boolean => subtask.workflowNode === true &&
+    resolveRoleId(subtask.task_type) === "second_opinion" && links.get(subtask.id)!.dependsOn.length > 0;
+  /** The stage a `per_deliverable` node shares with the same node of every peer deliverable ("implement" for "m1.implement"). */
+  const peerStageOf = (subtask: ExpandedSubtask): string | undefined => {
+    const deliverables = workflow?.deliverables;
+    if (deliverables?.layout !== "per_deliverable" || subtask.deliverablesNode !== true) return undefined;
+    const owner = deliverables.ids.find((id) => subtask.origin.startsWith(`${id}.`));
+    return owner === undefined ? undefined : subtask.origin.slice(owner.length + 1);
+  };
+  /** Peers of one stage run on one route, so the first peer's route (pool pick or `routes[role]`) serves the whole stage. */
+  const peerSelections = new Map<string, Selection>();
+  /** A readonly review with no `depends_on`: its independence is judged against the plan's write authors, not against producers. */
+  const isStandaloneReview = (subtask: ExpandedSubtask, mode: RunMode): boolean =>
+    isReviewNode(subtask.id) && mode !== "write" && links.get(subtask.id)!.dependsOn.length === 0;
+  /** The route for one row: tournament seats, deliverables and unified reviews, advisors, explorers and checkers each avoid the vendors they must be independent of. */
+  const chooseRoute = (subtask: ExpandedSubtask, mode: RunMode): Selection => {
+    const role = subtask.tournament;
+    const group = role ? tournaments.get(role.group) : undefined;
+    if (group && role?.candidateIndex !== undefined) return selectCandidate(subtask, mode, group, role.candidateIndex);
+    if (group && role?.judgePermutation !== undefined) return selectJudge(subtask, mode, group);
+    // A deliverables review, and the single combined reviewer of a unified workflow, route to a vendor none of their producers use.
+    const unifiedReview = isUnifiedReviewNode(subtask);
+    if ((subtask.deliverablesNode === true || unifiedReview) && isReviewNode(subtask.id) &&
+        subtask.override?.model === undefined && subtask.override?.harness === undefined) {
+      return unifiedReview ? selectUnifiedReview(subtask, mode) : selectDeliverableReview(subtask, mode);
+    }
+    if (advisorIds.has(subtask.id)) {
+      return selectAvoiding(subtask, mode, new Set([...(hostVendor ? [hostVendor] : []), ...routedAdvisorVendors]));
+    }
+    const pipeline = explorerPipelineOf(subtask);
+    if (pipeline !== undefined) return selectAvoiding(subtask, mode, explorerVendors.get(pipeline) ?? new Set<string>());
+    if (isReviewNode(subtask.id) || isGeneratedChecker(subtask)) {
+      // A reviewer with no upstream edge is judged against the plan's write authors, so it prefers a vendor none of them used.
+      const avoid = isStandaloneReview(subtask, mode) ? new Set(authorVendors.keys()) : vendorsOf(upstreamProducers(subtask.id, links, isReviewNode).all);
+      return selectAvoiding(subtask, mode, avoid);
+    }
+    return selectRow(subtask, mode);
+  };
   const routeSubtask = (subtask: ExpandedSubtask) => {
     const mode = subtask.mode ?? defaultModeForRole(subtask.task_type);
     const category = categoryById.get(subtask.id);
-    const role = subtask.tournament;
-    const group = role ? tournaments.get(role.group) : undefined;
-    // A deliverables review, and the single combined reviewer of a unified workflow, route to a vendor none of their producers use.
     const unifiedReview = isUnifiedReviewNode(subtask);
-    const crossVendorReview = (subtask.deliverablesNode === true || unifiedReview) && isReviewNode(subtask.id) &&
-      subtask.override?.model === undefined && subtask.override?.harness === undefined && subtask.requires === undefined;
-    const selection = group && role?.candidateIndex !== undefined ? selectCandidate(subtask, mode, group, role.candidateIndex)
-      : group && role?.judgePermutation !== undefined ? selectJudge(subtask, mode, group)
-        : crossVendorReview ? (unifiedReview ? selectUnifiedReview(subtask, mode) : selectDeliverableReview(subtask, mode))
-          : selectRow(subtask, mode);
+    const stage = peerStageOf(subtask);
+    const peerKey = stage === undefined ? undefined : `${stage}\u0000${mode}\u0000${JSON.stringify(subtask.requires ?? null)}`;
+    const peerPick = peerKey === undefined ? undefined : peerSelections.get(peerKey);
+    const selection = peerPick ? { ...peerPick, notes: [...peerPick.notes] } : chooseRoute(subtask, mode);
+    if (peerKey !== undefined && peerPick === undefined) peerSelections.set(peerKey, selection);
     const vendor = vendorOf(selection);
     vendorById.set(subtask.id, vendor);
+    if (advisorIds.has(subtask.id) && isKnownVendor(vendor)) routedAdvisorVendors.add(vendor);
+    const pipeline = explorerPipelineOf(subtask);
+    if (pipeline !== undefined && isKnownVendor(vendor)) explorerVendors.set(pipeline, new Set([...(explorerVendors.get(pipeline) ?? []), vendor]));
     if (unifiedReview && isReviewNode(subtask.id)) {
       const reviewed = reviewedVendorsOf(subtask.id);
       // Even an explicit override is held to this: a unified review on an author's (or an unknown) vendor is not independent.
@@ -3122,29 +3735,71 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     return { subtask, mode, category, selection, vendor, isAuthor, wave: waveById.get(subtask.id)! };
   };
   // Routing runs in dependency order (stable within a wave), so a review always sees the vendors of every producer and upstream
-  // author, whatever order subtasks[] declares them in; the result keeps the declared order.
+  // author, whatever order subtasks[] declares them in; a standalone review goes after the writers of its wave so it sees their
+  // vendors too. The result keeps the declared order.
   const routedById = new Map<string, ReturnType<typeof routeSubtask>>();
-  for (const subtask of [...subtasks].sort((first, second) => waveById.get(first.id)! - waveById.get(second.id)!)) {
+  const routingTurn = (subtask: ExpandedSubtask): number => isStandaloneReview(subtask, subtask.mode ?? defaultModeForRole(subtask.task_type)) ? 1 : 0;
+  for (const subtask of [...subtasks].sort((first, second) =>
+    waveById.get(first.id)! - waveById.get(second.id)! || routingTurn(first) - routingTurn(second))) {
     routedById.set(subtask.id, routeSubtask(subtask));
   }
   const selected = subtasks.map((subtask) => routedById.get(subtask.id)!);
-  // An unidentified host vendor cannot be compared with anything, so it is treated as not provided.
-  const normalizedHostVendor = normalizeHostVendor(input.host_vendor);
-  const hostVendor = isKnownVendor(normalizedHostVendor) ? normalizedHostVendor : undefined;
   const designConsultation = isDesignConsultation(selected, intent, ancestors);
-  const advisory = designConsultation ? advisoryIndexes(selected) : [];
-  const advisoryVendors = new Set(advisory.map((index) => selected[index].vendor));
-  const collapsedVendor = advisory.length >= 2 && advisoryVendors.size === 1 ? selected[advisory[0]].vendor : undefined;
-  const consultWarnings = new Map<number, string>();
+  const consultWorkflow = intent === "design_consult" || input.workflow?.kind === "design_consult";
+  const advisory = designConsultation ? advisoryIndexes(selected, consultWorkflow) : [];
+  // Both a full collapse (every advisor on one vendor) and a partial one (two of three share a vendor) are flagged.
+  const advisorVendors = advisory.map((index) => selected[index].vendor);
+  const duplicatedVendors = advisory.length >= 2 ? duplicatedAdvisorVendors(advisorVendors) : new Set<string>();
+  // Independent coverage counts only known vendors other than the host's: an unknown vendor may be anyone's, and a host-vendor
+  // advisor adds no independent perspective, so neither turns a single-independent-vendor plan into a "partial" one.
+  const independentAdvisorVendors = new Set(advisorVendors.filter((vendor) => isKnownVendor(vendor) && vendor !== hostVendor));
+  const partialDuplication = independentAdvisorVendors.size > 1;
+  /** Vendors a replacement for the advisor at `position` must avoid: its own, the host's, and every other advisor's known one. */
+  const consultAvoidVendors = (position: number, vendor: string): Map<string, number> => {
+    const avoid = new Map<string, number>([[vendor, 1]]);
+    if (hostVendor) avoid.set(hostVendor, 1);
+    for (const index of advisory) {
+      const other = selected[index].vendor;
+      if (index !== position && isKnownVendor(other)) avoid.set(other, 1);
+    }
+    return avoid;
+  };
+  /** Floor-filtered replacements from an unused non-host vendor for the advisor at `position`. */
+  const consultReplacements = (position: number): PlanAlternative[] => {
+    const { subtask, mode, selection, vendor } = selected[position];
+    const rowFilters: RoutingFilters = subtask.requires ? { ...filters, requires: subtask.requires } : filters;
+    return crossVendorAlternatives(config, selection, subtask.task_type, mode, health, text, rowFilters, consultAvoidVendors(position, vendor));
+  };
+  /** True when at least one ready, floor-compliant model of an unused non-host vendor can replace the advisor at `position`. */
+  const hasReadyReplacement = (position: number): boolean => consultReplacements(position).length > 0;
+  /** `alternatives` set only when the consult check already decided them (a scarcity case with no ready replacement). */
+  const consultWarnings = new Map<number, { message: string; alternatives?: PlanAlternative[] }>();
   for (const index of advisory) {
+    const advisorVendor = selected[index].vendor;
     // An advisor of unknown vendor may be the host's vendor or another advisor's, so it never counts as independent.
-    if (!isKnownVendor(selected[index].vendor)) {
-      consultWarnings.set(index, text.designConsultUnknownVendor);
-    } else if (hostVendor !== undefined && selected[index].vendor === hostVendor) {
-      // Every advisor that repeats the host's vendor adds no independent perspective, even when others differ.
-      consultWarnings.set(index, text.designConsultHostVendor(hostVendor));
-    } else if (collapsedVendor !== undefined) {
-      consultWarnings.set(index, text.designConsultSameVendor(collapsedVendor));
+    if (!isKnownVendor(advisorVendor)) {
+      consultWarnings.set(index, { message: text.designConsultUnknownVendor });
+    } else if (hostVendor !== undefined && advisorVendor === hostVendor) {
+      // Every advisor that repeats the host's vendor adds no independent perspective, even when others differ. When no ready,
+      // floor-compliant model of an unused non-host vendor exists, telling the host to switch would point at nothing.
+      consultWarnings.set(index, hasReadyReplacement(index)
+        ? { message: text.designConsultHostVendor(hostVendor) }
+        : { message: text.designConsultScarceHostVendor(hostVendor), alternatives: [] });
+    } else if (duplicatedVendors.has(advisorVendor)) {
+      // A further vendor is worth asking for only when a ready model of it meets the role's floor; otherwise switching would
+      // trade a stronger advisor for a weaker one, so the route is kept and only noted. A partial duplication keeps its own
+      // wording and only for floored roles; a full collapse of the independent coverage always gets the scarcity wording.
+      const noReplacement = !hasReadyReplacement(index);
+      if (partialDuplication) {
+        const keepStronger = roleQualityFloor(selected[index].subtask.task_type) !== undefined && noReplacement;
+        consultWarnings.set(index, keepStronger
+          ? { message: text.designConsultKeptStronger(advisorVendor), alternatives: [] }
+          : { message: text.designConsultSameVendor(advisorVendor, true) });
+      } else {
+        consultWarnings.set(index, noReplacement
+          ? { message: text.designConsultScarceVendor(advisorVendor), alternatives: [] }
+          : { message: text.designConsultSameVendor(advisorVendor, false) });
+      }
     }
   }
   // Only writers that may run at the same time can conflict; a writer ordered before another by depends_on never counts.
@@ -3216,6 +3871,11 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
 
     if (selection.model.cost_tier === "premium") warnings.push(text.premium);
     if (securityGuarantee === "unsandboxed") warnings.push(text.unsandboxed);
+    // A readonly Antigravity run cannot switch configured MCP servers off; it is still allowed (ORCH_DEPTH blocks recursion).
+    if (mode === "readonly" && selection.harness.driver === "antigravity" &&
+        (harnessHealth?.mcp_isolation ?? DRIVER_METADATA.antigravity.mcpIsolation) === "none") {
+      warnings.push(text.readonlyMcpVisible(DRIVER_METADATA.antigravity.label));
+    }
     if (DRIVER_METADATA[selection.harness.driver]?.contract === "experimental") {
       warnings.push(text.experimental(selection.harness.driver));
     }
@@ -3244,17 +3904,40 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     if (independence === "same") warnings.push(text.selfReview(vendor));
     else if (independence === "unverified") warnings.push(text.selfReviewUnverified);
     const consultWarning = consultWarnings.get(position);
-    if (consultWarning) warnings.push(consultWarning);
+    if (consultWarning) warnings.push(consultWarning.message);
     const alternatives = consultWarning
-      ? crossVendorAlternatives(config, selection, subtask.task_type, mode, health, text, rowFilters,
-        new Map([[vendor, 1], ...(hostVendor ? [[hostVendor, 1] as [string, number]] : [])]))
+      ? consultWarning.alternatives ?? consultReplacements(position)
       : pickAlternatives(config, selection, subtask.task_type, mode, health, text, rowFilters, reviewVendors);
 
-    // Warn-only hints: none of them changes routing or blocks the plan.
-    if (selection.source === "override" && selection.effortInherited && selection.presetRoleEffort !== undefined &&
-        selection.presetRoleEffort !== selection.effort && INHERITED_EFFORT_HINT_LEVELS.has(selection.effort)) {
-      warnings.push(text.inheritedEffort(subtask.task_type, selection.modelId, selection.effort, selection.presetRoleEffort));
+    // The same gate the runner applies before a spawn: the operator's routing policy judges every row, the role's quality
+    // floor every row except an unchanged preset pick (the operator's intent).
+    const admission = admitRoute({
+      config, role: subtask.task_type, candidate: selection, effort: selection.effort, selectionSource: selection.source,
+    });
+    // The effort the gate judged: the CLI's native one when the model name pins its own.
+    const judgedRowEffort = admission.effort;
+    const floorBreach = admission.floor && !admission.floor.ok ? admission.floor : undefined;
+    // The hard block covers the verdict roles (those with a tier floor) and any role the model lists in avoid_roles.
+    const enforceFloor = admission.floorBlocked;
+    const route = `${selection.model.harness}/${selection.modelId}`;
+    if (!admission.policy.ok) {
+      warnings.push(text.operatorPolicyBlocked(route, judgedRowEffort, admission.policy.violations.map(({ policy, reason }) => `${policy}: ${reason}`)));
     }
+    if (admission.implicitMax) warnings.push(text.implicitMaxBlocked(route));
+    if (admission.policy.effortAvoided) warnings.push(text.effortAvoided(route, judgedRowEffort));
+    if (floorBreach) {
+      if (floorBreach.tierBelow || floorBreach.effortBelow) {
+        // Any explicit choice (override, plan route, candidate route) is reported as one; only an unchanged pool pick is a fallback.
+        const belowFloor = selection.source !== "pool" ? text.overrideBelowRoleFloor : text.fallbackBelowRoleFloor;
+        warnings.push(belowFloor(subtask.task_type, route, `tier ${selection.model.tier}, effort ${judgedRowEffort}`,
+          describeFloorRequirement(subtask.task_type), enforceFloor));
+      }
+      if (floorBreach.avoidedNotes.length > 0) warnings.push(text.roleAvoidedModel(subtask.task_type, route, floorBreach.avoidedNotes));
+      if (floorBreach.avoidedByRole) warnings.push(text.roleAvoidedByRole(subtask.task_type, route, enforceFloor));
+    }
+    const missingCapabilities = [...(capability && !capability.ok ? capability.missing : []), ...admission.missingCapabilities];
+
+    // Warn-only hints: none of them changes routing or blocks the plan.
     // The complexity that actually steered routing: an exempt role ignores "deep", so it keeps this warning.
     if (mode === "write" && selection.model.tier === "deep" && effectiveComplexity(subtask, subtask.task_type) !== "deep" && subtask.prompt !== undefined &&
         subtask.prompt.length < SHORT_WRITE_PROMPT_CHARS) {
@@ -3272,6 +3955,13 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
       subtask, mode, subtask.workflowNode ? workflowCriteriaForNode(input.workflow, subtask.origin) : [],
     );
     if (unboundedChecker) warnings.push(text.boundedCheckerScope(subtask.id, unboundedChecker));
+    const skillHintWarning = previewSkillHintWarning({
+      role: subtask.task_type, mode: config.defaults.role_personas, roles: config.roles, harnessId: selection.model.harness, runMode: mode,
+      skills: harnessEcosystemEnvelopes(
+        { driver: selection.harness.driver, ecosystemEnvelopes: DRIVER_ECOSYSTEM_ENVELOPES[selection.harness.driver] }, selection.harness,
+      )[mode].skills,
+    });
+    if (skillHintWarning) warnings.push(skillHintWarning);
 
     const tournament = subtask.tournament;
     return {
@@ -3287,6 +3977,7 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
       model_display_name: selection.model.display_name,
       cli_model: selection.model.cli_model,
       effort: selection.effort,
+      ...(judgedRowEffort !== selection.effort ? { native_effort: judgedRowEffort } : {}),
       mode,
       mode_source: subtask.mode && !subtask.generatedMode ? "user" : "default",
       isolation,
@@ -3298,11 +3989,13 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
       security_guarantee: securityGuarantee,
       ...(envelope ? { execution_envelope: envelope } : {}),
       ...(requires ? { requires: structuredClone(requires) } : {}),
-      ...(capability && !capability.ok ? {
-        launchable: false as const, blocked_reason: "CAPABILITY_MISMATCH" as const, missing_capabilities: [...capability.missing],
+      ...((capability && !capability.ok) || !admission.ok ? {
+        launchable: false as const, blocked_reason: "CAPABILITY_MISMATCH" as const, missing_capabilities: missingCapabilities,
       } : {}),
       selection_source: selection.source,
       ...(subtask.override?.effort !== undefined ? { effort_pinned: true as const } : {}),
+      ...(subtask.optional === true ? { optional: true as const } : {}),
+      ...(peerStageOf(subtask) !== undefined ? { peer_group: peerStageOf(subtask) } : {}),
       ...(selection.baseEffort !== undefined ? { base_effort: selection.baseEffort } : {}),
       ...(harnessHealth ? { harness_auth_status: harnessHealth.auth_status, harness_installed: harnessHealth.installed } : {}),
       is_stale: selection.model.is_stale,
@@ -3320,12 +4013,17 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
       ...(subtask.prompt !== undefined ? { prompt: subtask.prompt } : {}),
       ...(tournament ? { tournament_group: tournament.group } : {}),
       ...(tournament?.candidateIndex !== undefined ? { candidate_index: tournament.candidateIndex } : {}),
+      ...(tournament?.candidateIndex !== undefined && subtask.approach_angle !== undefined ? { approach_angle: subtask.approach_angle } : {}),
       ...(tournament?.judgePermutation !== undefined ? {
         is_judge: true, judge_candidates: [...(tournament.judgeCandidates ?? [])], judge_permutation: tournament.judgePermutation,
       } : {}),
       ...(slicing ? { suggested_slicing: slicing.advice } : {}),
+      ...(floorBreach ? { role_floor: { ok: false as const, reasons: [...floorBreach.reasons] } } : {}),
     };
   });
+
+  const belowFloorIds = items.flatMap((item) => item.role_floor ? [item.id] : []);
+  if (belowFloorIds.length > 0) planWarnings.push(text.roleFloorPlan(belowFloorIds));
 
   const itemsByWave = waves.map((_ids, index) => items.filter((item) => item.wave === index + 1));
   const waveFloors = computeWaveFloors(config, itemsByWave);
@@ -3406,7 +4104,7 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
     planWarnings.push(text.delegationExhausted(blocked));
   }
   // Plan-wide availability is not enough: every row must itself be allowed to run under the sandbox policy.
-  const unrunnableRows = items.filter((item) => !isAllowedGuarantee(config, item.mode, item.security_guarantee));
+  const unrunnableRows = items.filter((item) => !sandboxAllows(config, item.mode, item.security_guarantee));
   const capabilityRows = items.filter((item) => item.blocked_reason === "CAPABILITY_MISMATCH");
   const delegationBlocked = exhausted || unrunnableRows.length > 0;
   const launchable = !delegationBlocked && capabilityRows.length === 0;
@@ -3416,8 +4114,7 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
 
   return {
     plan_id: `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
-    preset: presetId,
-    preset_description: preset.description,
+    ...(deprecation ? { deprecations: [deprecation] } : {}),
     config_revision: config.revision,
     created_at: new Date().toISOString(),
     parallel_write_detected: parallelWrite,
@@ -3437,6 +4134,7 @@ export function buildPlanPreview(input: BuildPlanPreviewInput): PlanPreviewResul
         candidates: [...group.candidates], judge_ids: [...group.judges], diversity: group.diversity, cost_multiplier: group.candidates.length,
       }])),
     } : {}),
+    ...planBudget,
     ...(input.excludeHarnesses ? { exclude_harnesses: [...input.excludeHarnesses] } : {}),
     ...(filters.excludeModels ? { exclude_models: [...filters.excludeModels] } : {}),
     ...(explicitHarnesses.length > 0 ? { explicit_harnesses: explicitHarnesses } : {}),

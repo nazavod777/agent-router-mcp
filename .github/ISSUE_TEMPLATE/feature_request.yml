@@ -27,7 +27,7 @@ body:
       label: Area
       options:
         - New CLI harness / driver
-        - Model catalog or presets
+        - Model catalog, model pool, or routing policy
         - MCP tools
         - agrmcp CLI
         - Settings UI

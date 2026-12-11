@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { AntigravityAdapter } from "../../src/adapters/antigravity.js";
 import { ClaudeAdapter } from "../../src/adapters/claude.js";
 import { CodexAdapter, nativeSubagentArgs, toStrictCodexOutputSchema } from "../../src/adapters/codex.js";
 import { DshAdapter } from "../../src/adapters/dsh.js";
@@ -77,6 +78,10 @@ describe("readonly extra_args hardening", () => {
       ["--dangerously-skip-permissions"], ["--allow-dangerously-skip-permissions"], ["--permission-mode", "bypassPermissions"],
       ["--permission-mode=acceptEdits"], ["--tools", "Bash"], ["--allowedTools", "Bash"], ["--allowed-tools=Bash"],
       ["--mcp-config", "servers.json"], ["--settings", "{}"], ["--disallowed-tools", "Read"], ["--disallowedTools=Read"],
+      ["--plugin-dir", "/opt/plugin"], ["--plugin-dir=/opt/plugin"], ["--agents", "{}"], ["--agents={}"], ["--agent", "writer"],
+      ["--agent=writer"], ["--betas", "beta-one"], ["--betas=beta-one"], ["--setting-sources", "user,project"],
+      ["--setting-sources=user"], ["--worktree"], ["--worktree=feature"], ["-w"], ["-w=feature"], ["--resume", "sess-1"],
+      ["--resume=sess-1"], ["-r"], ["-r=sess-1"],
     ]],
     ["codex", new CodexAdapter(), [
       ["-s", "danger-full-access"], ["-sdanger-full-access"], ["--sandbox=workspace-write"], ["--dangerously-bypass-approvals-and-sandbox"],
@@ -85,7 +90,12 @@ describe("readonly extra_args hardening", () => {
       ["--config=approval_policy=\"never\""], ["-c", 'profiles.work.sandbox_mode="danger-full-access"'],
     ]],
     ["dsh", new DshAdapter(), [["--permission-mode", "workspace-write"], ["--approval-policy=never"], ["--patch", "mine.yml"]]],
-    ["pi", new PiAdapter(), [["--export", "session.html"], ["--export=session.html"], ["--tools", "bash"]]],
+    ["pi", new PiAdapter(), [["--export", "session.html"], ["--export=session.html"], ["--tools", "bash"], ["--skill", "/skills/review"], ["--skill=/skills/review"]]],
+    ["antigravity", new AntigravityAdapter(), [
+      ["--dangerously-skip-permissions"], ["--dangerously-allow-all"], ["--yolo"], ["--tools", "shell"], ["--allowed-tools=shell"],
+      ["--allowedTools", "shell"], ["--plugin", "x"], ["--plugin-dir=/opt/plugin"], ["--agent", "writer"], ["--agents={}"],
+      ["--mcp-config", "servers.json"], ["--add-dir=/etc"], ["--mode", "accept-edits"], ["--settings={}"], ["--disable-slash-commands"],
+    ]],
   ];
 
   for (const [name, adapter, forbidden] of cases) {
@@ -103,6 +113,13 @@ describe("readonly extra_args hardening", () => {
     const harmless = ["-c", 'model_verbosity="low"', "-c", 'developer_instructions="keep sandbox_mode=read-only"', "--skip-git-repo-check"];
     const invocation = await build(new CodexAdapter(), request("codex", "readonly", harmless));
     expect(invocation.args).toEqual(expect.arrayContaining(harmless));
+  });
+
+  it("claude, pi and antigravity do not mistake a longer flag for a newly forbidden one", async () => {
+    const claudeArgs = ["--agent-note", "--resume-hint", "-wx", "--betas-note"];
+    expect((await build(new ClaudeAdapter(), request("claude", "readonly", claudeArgs))).args).toEqual(expect.arrayContaining(claudeArgs));
+    expect((await build(new PiAdapter(), request("pi", "readonly", ["--skills-x"]))).args).toContain("--skills-x");
+    expect((await build(new AntigravityAdapter(), request("antigravity", "readonly", ["--yolo-note"]))).args).toContain("--yolo-note");
   });
 
   it("claude does not mistake a longer flag for a forbidden one", async () => {
